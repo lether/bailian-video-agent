@@ -7,8 +7,9 @@ from sqlalchemy import select
 
 from .. import config
 from ..engine import archive
+from ..harness.guardrails import ConfirmationRequired
 from ..media import ffmpeg
-from ..models import Asset, Shot, Storyboard
+from ..models import Asset, Shot, Storyboard, jload
 from . import registry
 
 
@@ -31,6 +32,18 @@ async def compose_video(ctx, args):
         clips.append(a.path)
     if missing:
         return {"error": f"以下镜头尚无可用产物，请先生成: {missing}"}
+
+    # 核查闸门：未通过 review 的镜头不得混入成片（force 需用户确认豁免）
+    unreviewed = [s.idx for s in shots if jload(s.last_review_json, {}).get("pass") is not True]
+    if unreviewed and not ctx.confirm_override:
+        if args.get("force"):
+            raise ConfirmationRequired("review_override", {
+                "unreviewed_shots": unreviewed,
+                "message": "以下镜头未通过核查，强制合成需要用户确认。",
+            })
+        return {"error": f"核查闸门：镜头 {unreviewed} 未通过 review_video 核查。"
+                         "请先核查、不合格则重生成；确需强制合成传 force=true（将触发用户确认）。",
+                "blocked_shots": unreviewed}
 
     audio_path = None
     if args.get("audio_asset_id"):
@@ -64,6 +77,7 @@ registry.register(
         "storyboard_id": {"type": "string"},
         "audio_asset_id": {"type": "string", "description": "配乐音频素材"},
         "resolution": {"type": "string", "enum": ["480P", "720P", "1080P"]},
+        "force": {"type": "boolean", "description": "跳过核查闸门（触发用户确认）"},
         "description": {"type": "string"},
     }, "required": ["storyboard_id"]},
     compose_video,

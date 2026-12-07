@@ -4,11 +4,14 @@ from __future__ import annotations
 import base64
 import json
 import tempfile
+import time
 from pathlib import Path
+
+from sqlalchemy import select
 
 from .. import config
 from ..media import ffmpeg
-from ..models import Asset, Shot, jload
+from ..models import Asset, Shot, jdump, jload
 from ..providers import llm
 from . import registry
 
@@ -55,6 +58,17 @@ async def review_video(ctx, args):
             model=config.default_model("vision"), stream=False, temperature=0.2,
         )
     verdict = _parse_verdict(resp["text"])
+    # 核查结论落库：compose 闸门与改稿决策的结构化依据
+    record = {**verdict, "asset_id": a.id, "reviewed_at": time.time()}
+    targets = []
+    if args.get("shot_id"):
+        s = ctx.db.get(Shot, args["shot_id"])
+        if s is not None:
+            targets.append(s)
+    targets += ctx.db.scalars(select(Shot).where(Shot.chosen_asset_id == a.id)).all()
+    for s in {id(x): x for x in targets}.values():
+        s.last_review_json = jdump(record)
+    ctx.db.flush()
     return {"asset_id": a.id, **verdict}
 
 

@@ -36,6 +36,25 @@ def init_db():
     SessionLocal = sessionmaker(bind=_engine, expire_on_commit=False)
     from . import models  # noqa: F401  确保表已注册
     Base.metadata.create_all(_engine)
+    _migrate()
+
+
+# 增量迁移：旧库补新列（create_all 不改已有表）
+_MIGRATIONS = [
+    ("projects", "progress_md", "TEXT DEFAULT ''"),
+    ("sessions", "tokens_used", "INTEGER DEFAULT 0"),
+    ("shots", "last_review_json", "TEXT DEFAULT '{}'"),
+]
+
+
+def _migrate():
+    from sqlalchemy import text
+    with _engine.connect() as conn:
+        for table, col, ddl in _MIGRATIONS:
+            cols = [r[1] for r in conn.execute(text(f"PRAGMA table_info({table})"))]
+            if col not in cols:
+                conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}"))
+        conn.commit()
 
 
 @contextmanager

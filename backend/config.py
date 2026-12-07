@@ -21,6 +21,9 @@ API_BASE = os.getenv("BV_API_BASE", "https://dashscope.aliyuncs.com/api/v1")
 
 MAX_STEPS = int(os.getenv("BV_MAX_STEPS", "25"))          # 单轮工具调用步数上限
 HISTORY_WINDOW = 40                                       # 上下文保留的最近消息条数
+CONTEXT_TOKEN_LIMIT = int(os.getenv("BV_CONTEXT_TOKEN_LIMIT", "24000"))  # 上下文估算 token 压缩阈值
+SESSION_TOKEN_BUDGET = int(os.getenv("BV_SESSION_TOKEN_BUDGET", "200000"))  # 会话累计 token 告警线
+SUBAGENT_MAX_STEPS = int(os.getenv("BV_SUBAGENT_MAX_STEPS", "8"))  # 子代理步数上限
 CONFIRM_THRESHOLD_CENTS = int(os.getenv("BV_CONFIRM_THRESHOLD_CENTS", "500"))  # 单笔确认闸口
 MAX_AUTO_RETRY = 2                                        # 单分镜自动重试上限
 SUBMIT_RETRY = 5                                          # 提交退避重试上限

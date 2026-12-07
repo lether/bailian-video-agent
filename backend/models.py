@@ -50,6 +50,7 @@ class Project(Base):
     budget_cents: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)  # None=不设预算
     spent_cents: Mapped[int] = mapped_column(Integer, default=0)
     policy_json: Mapped[str] = mapped_column(Text, default="{}")  # {"auto_mode": bool}
+    progress_md: Mapped[str] = mapped_column(Text, default="")  # 项目级进度档案（跨会话续跑）
     created_at: Mapped[float] = mapped_column(Float, default=_now)
 
 
@@ -61,6 +62,7 @@ class Session(Base):
     status: Mapped[str] = mapped_column(String(30), default="idle")  # idle/running/awaiting_confirmation
     ctx_summary: Mapped[str] = mapped_column(Text, default="")
     pending_json: Mapped[str] = mapped_column(Text, default="")  # 挂起中的工具调用（闸口）
+    tokens_used: Mapped[int] = mapped_column(Integer, default=0)  # 会话累计 token（监控用）
     created_at: Mapped[float] = mapped_column(Float, default=_now)
 
 
@@ -103,6 +105,7 @@ class Shot(Base):
     chosen_asset_id: Mapped[Optional[str]] = mapped_column(String(36), nullable=True)
     status: Mapped[str] = mapped_column(String(20), default="pending")  # pending/generating/done/failed
     attempts: Mapped[int] = mapped_column(Integer, default=0)
+    last_review_json: Mapped[str] = mapped_column(Text, default="{}")  # 最近核查结论（compose 闸门依据）
 
 
 class Asset(Base):

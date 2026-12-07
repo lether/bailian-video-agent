@@ -40,6 +40,8 @@ async def chat(
     if tools:
         body["tools"] = tools
         body["tool_choice"] = "auto"
+    if stream:
+        body["stream_options"] = {"include_usage": True}
 
     async with httpx.AsyncClient(timeout=httpx.Timeout(300, connect=15)) as client:
         if not stream:
@@ -50,11 +52,13 @@ async def chat(
                 {"id": tc["id"], "name": tc["function"]["name"], "arguments": tc["function"]["arguments"]}
                 for tc in (msg.get("tool_calls") or [])
             ]
-            return {"text": msg.get("content") or "", "tool_calls": calls}
+            return {"text": msg.get("content") or "", "tool_calls": calls,
+                    "usage": data.get("usage") or {}}
 
         # 流式：累积 content 与 tool_calls 分片
         text_parts: list[str] = []
         calls: dict[int, dict] = {}
+        usage: dict = {}
         async with client.stream("POST", f"{config.LLM_BASE}/chat/completions", headers=_headers(), json=body) as resp:
             if resp.status_code != 200:
                 raw = await resp.aread()
@@ -71,6 +75,8 @@ async def chat(
                     continue
                 if chunk.get("error"):
                     raise from_response(chunk["error"].get("code"), chunk["error"].get("message"))
+                if chunk.get("usage"):
+                    usage = chunk["usage"]
                 for choice in chunk.get("choices", []):
                     delta = choice.get("delta") or {}
                     if delta.get("content"):
@@ -87,7 +93,8 @@ async def chat(
                             slot["name"] += fn["name"]
                         if fn.get("arguments"):
                             slot["arguments"] += fn["arguments"]
-        return {"text": "".join(text_parts), "tool_calls": [calls[i] for i in sorted(calls)]}
+        return {"text": "".join(text_parts), "tool_calls": [calls[i] for i in sorted(calls)],
+                "usage": usage}
 
 
 def _check(resp: httpx.Response) -> dict:

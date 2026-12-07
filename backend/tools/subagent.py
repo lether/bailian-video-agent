@@ -1,0 +1,61 @@
+"""子代理分治（6.7）：隔离上下文的子 Loop，只读工具子集，无计费能力。
+
+主 Loop 只接收结论摘要，子任务的中间工具结果不污染主上下文。
+适用：并行核查多镜头、独立拉片分析、素材检索汇总。
+"""
+from __future__ import annotations
+
+import json
+
+from .. import config
+from ..providers import llm
+from . import registry
+
+# 只读/分析类工具子集：不含 generate_*/compose 等副作用与计费工具
+SUB_TOOLS = ["asset_list", "task_status", "review_video", "fetch_video_frames",
+             "estimate_cost", "load_skill"]
+
+SUB_SYSTEM = """你是视频创作项目的子代理，只负责完成派发的单个子任务。
+可用工具为只读分析类（核查/拉片/检索/查进度），不能提交生成或合成。
+完成后用中文输出结论摘要（要点式，≤300字），不要输出过程流水账。"""
+
+
+async def spawn_subagent(ctx, args):
+    task = args["task"]
+    schemas = [s for s in registry.openai_schemas() if s["function"]["name"] in SUB_TOOLS]
+    messages = [
+        {"role": "system", "content": SUB_SYSTEM},
+        {"role": "user", "content": task},
+    ]
+    steps = 0
+    for _ in range(config.SUBAGENT_MAX_STEPS):
+        resp = await llm.chat(messages, tools=schemas, stream=False)
+        steps += 1
+        if not resp["tool_calls"]:
+            return {"summary": resp["text"], "steps": steps}
+        messages.append({
+            "role": "assistant", "content": resp["text"] or "",
+            "tool_calls": [
+                {"id": tc["id"], "type": "function",
+                 "function": {"name": tc["name"], "arguments": tc["arguments"]}}
+                for tc in resp["tool_calls"]
+            ],
+        })
+        # 子 Loop 同样单步单调用
+        call = resp["tool_calls"][0]
+        try:
+            result = await registry.dispatch(ctx.db, ctx.session, call)
+        except Exception as e:  # 子代理内闸口不挂起主会话，直接结构化回传
+            result = {"error": str(e)}
+        messages.append({"role": "tool", "tool_call_id": call["id"],
+                         "content": json.dumps(result, ensure_ascii=False)[:4000]})
+    return {"summary": "子代理步数耗尽，未产出最终结论；请拆小任务后重试。", "steps": steps}
+
+
+registry.register(
+    "spawn_subagent", "派发隔离子任务给子代理（独立上下文、只读工具）：并行核查/拉片分析/检索汇总，返回结论摘要。",
+    {"type": "object", "properties": {
+        "task": {"type": "string", "description": "子任务描述，含所需 asset_id/task_id 等引用"},
+    }, "required": ["task"]},
+    spawn_subagent,
+)

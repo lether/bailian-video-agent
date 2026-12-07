@@ -77,7 +77,7 @@ def _is_vision(messages: list[dict]) -> bool:
     return False
 
 
-async def chat(messages, tools=None, model=None, stream=True, on_token=None, temperature=0.7) -> dict:
+async def _chat(messages, tools=None, model=None, stream=True, on_token=None, temperature=0.7) -> dict:
     # 视觉请求：核查 / 拉片
     if _is_vision(messages):
         text = json.dumps({"pass": True, "issues": [], "suggestion": ""}, ensure_ascii=False)
@@ -139,6 +139,11 @@ async def chat(messages, tools=None, model=None, stream=True, on_token=None, tem
     # 用户消息
     user_text = str(last.get("content", ""))
     if sb is None:
+        # 跨会话续跑：新会话无工具历史时，优先读项目进度档案（6.3）
+        sys0 = str(messages[0].get("content", "")) if messages else ""
+        marker = "# 进度档案（跨会话续跑）\n"
+        if marker in sys0:
+            return _text("【Mock】跨会话进度档案：\n" + sys0.split(marker, 1)[1].strip()[:600])
         return _call("storyboard_create", {
             "title": user_text[:30] or "Mock 短片",
             "shots": [
@@ -164,3 +169,12 @@ async def chat(messages, tools=None, model=None, stream=True, on_token=None, tem
     if nxt:
         return _call("generate_video", {"shot_id": nxt["shot_id"]})
     return _call("compose_video", {"storyboard_id": sb["storyboard_id"], "description": "Mock 成片"})
+
+
+async def chat(messages, tools=None, model=None, stream=True, on_token=None, temperature=0.7) -> dict:
+    """包装 _chat：补 usage 供 token 监控（与真实 Provider 返回结构一致）。"""
+    res = await _chat(messages, tools=tools, model=model, stream=stream,
+                      on_token=on_token, temperature=temperature)
+    prompt_est = sum(len(str(m.get("content") or "")) for m in messages) // 2
+    res["usage"] = {"total_tokens": prompt_est + len(res.get("text", "")) // 2}
+    return res

@@ -1,0 +1,114 @@
+"""Harness 八大机制补全后的回归：schema 校验 / 核查闸门 / 单调用 / 进度 / token / 子代理。"""
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from backend.harness import loop
+from backend.harness.guardrails import ConfirmationRequired
+from backend.models import Asset, Shot, Storyboard, jdump
+from backend.providers import llm
+from backend.tools import registry
+
+
+async def test_schema_type_validation(db, session):
+    r = await registry.dispatch(db, session, {
+        "id": "t1", "name": "generate_video",
+        "arguments": json.dumps({"prompt": "测试", "duration": "abc"}),
+    })
+    assert "类型错误" in r["error"]
+    r = await registry.dispatch(db, session, {
+        "id": "t2", "name": "compose_video",
+        "arguments": json.dumps({"storyboard_id": "x", "resolution": "4K"}),
+    })
+    assert "取值非法" in r["error"]
+
+
+async def test_compose_review_gate(db, project, session):
+    sb = Storyboard(project_id=project.id, version=1, status="confirmed")
+    db.add(sb)
+    db.flush()
+    db.add(Asset(id="dummy-asset", project_id=project.id, kind="video",
+                 source="generated", path="/nonexistent.mp4"))
+    shot = Shot(storyboard_id=sb.id, idx=0, prompt="测试镜头",
+                chosen_asset_id="dummy-asset", status="done")
+    db.add(shot)
+    db.flush()
+
+    call = {"id": "c1", "name": "compose_video", "arguments": json.dumps({"storyboard_id": sb.id})}
+    r = await registry.dispatch(db, session, call)
+    assert r.get("blocked_shots") == [0]  # 未核查 → 闸门拦截
+
+    call["arguments"] = json.dumps({"storyboard_id": sb.id, "force": True})
+    with pytest.raises(ConfirmationRequired) as ei:
+        await registry.dispatch(db, session, call)
+    assert ei.value.reason == "review_override"  # force → 挂起等用户确认
+
+    shot.last_review_json = jdump({"pass": True, "issues": []})
+    db.flush()
+    # 核查通过后闸门放行（dummy 素材后续 ffmpeg 失败属预期，关键是不再被闸门拦截）
+    with pytest.raises(Exception) as ei2:
+        await registry.dispatch(db, session, {
+            "id": "c2", "name": "compose_video", "arguments": json.dumps({"storyboard_id": sb.id})})
+    assert "核查闸门" not in str(ei2.value)
+
+
+async def test_single_call_deferral(db, session, monkeypatch):
+    calls = iter([
+        {"text": "", "usage": {}, "tool_calls": [
+            {"id": "a1", "name": "estimate_cost", "arguments": "{}"},
+            {"id": "a2", "name": "estimate_cost", "arguments": "{}"},
+        ]},
+        {"text": "完成", "tool_calls": [], "usage": {}},
+    ])
+
+    async def fake_chat(messages, **kw):
+        return next(calls)
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    await loop.run_turn(db, session.id, "测试单调用")
+    from backend.models import Message
+    from sqlalchemy import select
+    tools = db.scalars(select(Message).where(Message.session_id == session.id,
+                                             Message.role == "tool")).all()
+    results = [json.loads(m.content_json)["result"] for m in tools]
+    assert len(results) == 2
+    assert "顺延" in results[1]  # 第二个调用被结构化顺延
+    assert "顺延" not in results[0]
+
+
+async def test_progress_and_token_tracking(db, project, session, monkeypatch):
+    async def fake_chat(messages, **kw):
+        return {"text": "好的", "tool_calls": [], "usage": {"total_tokens": 123}}
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    await loop.run_turn(db, session.id, "做一个短片")
+    db.refresh(session)
+    db.refresh(project)
+    assert session.tokens_used == 123
+    assert "进度档案" in project.progress_md
+    assert "下一步建议" in project.progress_md
+
+
+async def test_subagent_isolated_context(db, session, monkeypatch):
+    seen = {}
+
+    async def fake_chat(messages, **kw):
+        seen["messages"] = messages
+        seen["tools"] = [t["function"]["name"] for t in kw.get("tools") or []]
+        return {"text": "核查结论：全部通过", "tool_calls": [], "usage": {}}
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    r = await registry.dispatch(db, session, {
+        "id": "s1", "name": "spawn_subagent",
+        "arguments": json.dumps({"task": "核查素材 x 是否符合要求"}),
+    })
+    assert r["summary"] == "核查结论：全部通过"
+    # 上下文隔离：子 Loop 只看到子任务 system+user，不含主会话历史
+    assert len(seen["messages"]) == 2
+    assert "子代理" in seen["messages"][0]["content"]
+    # 只读工具子集：无计费/副作用工具
+    assert "generate_video" not in seen["tools"]
+    assert "compose_video" not in seen["tools"]
+    assert "review_video" in seen["tools"]

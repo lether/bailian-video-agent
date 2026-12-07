@@ -29,6 +29,9 @@ SYSTEM_PROMPT = """你是 Bailian Video Manage Agent，一个基于阿里云百�
 - 领域知识按需 load_skill 加载（万相提示词规范 / 分镜工艺 / 百炼防坑），不要凭记忆猜模型参数。
 - 模型选择读 estimate_cost 返回的注册表信息：草稿用快速档，交付用标准/精品档；用户指定优先。
 - 内容审核拦截（CONTENT_BLOCKED）不得原参数重试，参考 Skill 的合规替代方案。
+- 每步只执行一个工具调用（单步单调用约束），不要并行发起多个计费/副作用工具。
+- compose_video 有核查闸门：每个镜头必须先 review_video 通过；不合格先重生成再复验。
+- 并行核查/独立拉片等子任务用 spawn_subagent（隔离上下文、只读工具），主会话只接收结论摘要。
 - 回复用中文，简洁、面向创作者；关键节点（分镜确认/花费/失败）必须明确告知。"""
 
 
@@ -106,11 +109,14 @@ def _sanitize_window(msgs: list[dict]) -> list[dict]:
 
 
 def build(db, session, project) -> list[dict]:
-    system = "\n\n".join([
+    blocks = [
         SYSTEM_PROMPT,
         "# 可用 Skills（用 load_skill 加载全文）\n" + skills.summary(),
         _registry_block(db, project),
-    ])
+    ]
+    if project.progress_md:
+        blocks.append("# 进度档案（跨会话续跑）\n" + project.progress_md)
+    system = "\n\n".join(blocks)
     msgs = [{"role": "system", "content": system}]
     if session.ctx_summary:
         msgs.append({"role": "system", "content": "# 早前会话摘要\n" + session.ctx_summary})
@@ -119,14 +125,29 @@ def build(db, session, project) -> list[dict]:
     return msgs
 
 
+def _est_tokens(msgs: list[dict]) -> int:
+    """粗估 token：中文约 1 字/1 token，混合文本按字符数/2 保守估算。"""
+    total = 0
+    for m in msgs:
+        c = m.get("content")
+        if isinstance(c, str):
+            total += len(c) // 2
+        elif isinstance(c, list):
+            total += sum(len(p.get("text", "")) // 2 for p in c if isinstance(p, dict))
+        for tc in m.get("tool_calls") or []:
+            total += len(json.dumps(tc, ensure_ascii=False)) // 2
+    return total
+
+
 async def maybe_compress(db, session):
-    """滚动压缩：历史超阈值时把窗口外的旧消息摘要写回 ctx_summary（原文保留可追溯）。"""
+    """滚动压缩：消息条数或估算 token 超阈值时，把窗口外旧消息摘要写回 ctx_summary。"""
     from ..providers import llm
 
     rows = db.scalars(
         select(Message).where(Message.session_id == session.id).order_by(Message.id)
     ).all()
-    if len(rows) <= config.HISTORY_WINDOW * 2:
+    history = _history_messages(db, session.id)
+    if len(rows) <= config.HISTORY_WINDOW * 2 and _est_tokens(history) <= config.CONTEXT_TOKEN_LIMIT:
         return
     old = rows[:-config.HISTORY_WINDOW]
     transcript = "\n".join(

@@ -7,7 +7,7 @@ import logging
 from .. import config
 from ..models import Message, Project, Session, jdump, jload
 from ..providers import llm
-from . import context, events
+from . import context, events, progress
 from .guardrails import ConfirmationRequired
 
 log = logging.getLogger("bv.loop")
@@ -89,7 +89,16 @@ async def _continue(db, session, project, messages: list[dict]):
             session.status = "idle"
             _save_message(db, session.id, "assistant", {"text": f"[模型调用失败] {e}"})
             events.emit(db, session.id, "message_done", {"text": f"[模型调用失败] {e}", "error": True})
+            progress.update(db, project, session)
             return
+
+        # token 监控：累计会话用量，超预算线告警
+        usage = resp.get("usage") or {}
+        session.tokens_used += int(usage.get("total_tokens") or 0)
+        if session.tokens_used > config.SESSION_TOKEN_BUDGET:
+            events.push(session.id, "token_budget_warning", {
+                "tokens_used": session.tokens_used, "budget": config.SESSION_TOKEN_BUDGET,
+            })
 
         if resp["tool_calls"]:
             _save_message(db, session.id, "assistant", {
@@ -103,27 +112,32 @@ async def _continue(db, session, project, messages: list[dict]):
                     for tc in resp["tool_calls"]
                 ],
             })
-            for call in resp["tool_calls"]:
+            for i, call in enumerate(resp["tool_calls"]):
                 events.emit(db, session.id, "tool_call", {
                     "id": call["id"], "name": call["name"], "arguments": call["arguments"][:1000],
                 })
-                try:
-                    result = await registry.dispatch(db, session, call)
-                except ConfirmationRequired as cr:
-                    # 挂起：状态落库，用户确认后从断点续跑
-                    session.status = "awaiting_confirmation"
-                    session.pending_json = jdump({
-                        "call": call, "reason": cr.reason, "detail": cr.detail,
-                    })
-                    db.flush()
-                    events.emit(db, session.id, "confirmation_request", {
-                        "reason": cr.reason, "detail": cr.detail,
-                        "tool": call["name"], "arguments": call["arguments"][:1000],
-                    })
-                    return
-                except Exception as e:
-                    log.exception("工具 %s 执行失败", call["name"])
-                    result = {"error": str(e)}
+                if i > 0:
+                    # 单步单调用约束（6.5）：多余调用结构化顺延，不并行执行副作用
+                    result = {"error": "单步单调用约束：本调用被顺延，请在下一步重新发起（每步只执行一个工具）。"}
+                else:
+                    try:
+                        result = await registry.dispatch(db, session, call)
+                    except ConfirmationRequired as cr:
+                        # 挂起：状态落库，用户确认后从断点续跑
+                        session.status = "awaiting_confirmation"
+                        session.pending_json = jdump({
+                            "call": call, "reason": cr.reason, "detail": cr.detail,
+                        })
+                        db.flush()
+                        events.emit(db, session.id, "confirmation_request", {
+                            "reason": cr.reason, "detail": cr.detail,
+                            "tool": call["name"], "arguments": call["arguments"][:1000],
+                        })
+                        progress.update(db, project, session)
+                        return
+                    except Exception as e:
+                        log.exception("工具 %s 执行失败", call["name"])
+                        result = {"error": str(e)}
                 result_str = _truncate(json.dumps(result, ensure_ascii=False))
                 _save_message(db, session.id, "tool", {
                     "tool_call_id": call["id"], "name": call["name"], "result": result_str,
@@ -136,6 +150,7 @@ async def _continue(db, session, project, messages: list[dict]):
             session.status = "idle"
             _save_message(db, session.id, "assistant", {"text": resp["text"]})
             events.emit(db, session.id, "message_done", {"text": resp["text"]})
+            progress.update(db, project, session)
             return
 
     # 步数耗尽：交代进展，不静默
@@ -143,3 +158,4 @@ async def _continue(db, session, project, messages: list[dict]):
     text = "本轮工具调用步数已达上限。以上为已完成的进展，请告诉我下一步如何继续。"
     _save_message(db, session.id, "assistant", {"text": text})
     events.emit(db, session.id, "message_done", {"text": text, "steps_exhausted": True})
+    progress.update(db, project, session)

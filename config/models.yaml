@@ -1,0 +1,85 @@
+# 模型注册表：模型 ID / 能力 / 单价 / 限流集中维护，勿在代码中硬编码。
+# 价格单位：分（cents）。上线前以百炼控制台实际价格核对，预估默认留 10% 余量。
+defaults:
+  reasoning: qwen3.7-plus        # 主推理（Agent Loop）
+  reasoning_strong: qwen4-max    # 复杂规划
+  fast: qwen3.8-flash            # 意图分类 / 摘要压缩
+  vision: qwen3.7-plus           # 视觉核查 / 拉片
+  video: wan3.0-video            # 视频生成-标准
+  video_fast: wan3.0-video-prime # 视频生成-快速档
+  video_edit: wan2.7-videoedit   # 视频编辑
+  image: qwen-image-3.0-pro      # 图像生成-精品
+  image_draft: z-image-turbo     # 图像生成-草稿
+
+models:
+  # ---------- LLM（OpenAI 兼容接口） ----------
+  qwen3.7-plus:
+    type: llm
+    vision: true
+  qwen4-max:
+    type: llm
+    vision: true
+  qwen3.8-flash:
+    type: llm
+    vision: false
+
+  # ---------- 视频生成（DashScope 异步任务） ----------
+  wan3.0-video:
+    type: video
+    endpoint: video-generation   # /services/aigc/video-generation/video-synthesis
+    capabilities: [t2v, i2v, r2v]
+    durations: [2, 30]           # [min, max] 秒
+    resolutions: [480P, 720P, 1080P]
+    price_per_second_cents: {480P: 30, 720P: 60, 1080P: 100}
+    rpm: 300
+    flags: {audio: true, watermark: false}
+  wan3.0-video-prime:
+    type: video
+    endpoint: video-generation
+    capabilities: [t2v, i2v, r2v]
+    durations: [2, 30]
+    resolutions: [480P, 720P, 1080P]
+    price_per_second_cents: {480P: 30, 720P: 60, 1080P: 100}
+    rpm: 300
+    flags: {audio: true, watermark: false}
+  wan2.7-videoedit:
+    type: video
+    endpoint: video-generation
+    capabilities: [edit]
+    durations: [2, 10]
+    resolutions: [720P, 1080P]
+    price_per_second_cents: {720P: 60, 1080P: 100}
+    rpm: 300
+  happyhorse-1.1-t2v:
+    type: video
+    endpoint: video-generation
+    capabilities: [t2v]
+    durations: [3, 15]
+    resolutions: [720P, 1080P]
+    price_per_second_cents: {720P: 60, 1080P: 100}
+    rpm: 300
+  happyhorse-1.1-i2v:
+    type: video
+    endpoint: video-generation
+    capabilities: [i2v]
+    durations: [3, 15]
+    resolutions: [720P, 1080P]
+    price_per_second_cents: {720P: 60, 1080P: 100}
+    rpm: 300
+
+  # ---------- 图像生成 ----------
+  qwen-image-3.0-pro:
+    type: image
+    endpoint: multimodal         # 同步 multimodal-generation 协议
+    price_per_image_cents: 20
+    rpm: 60
+  wan2.7-image-pro:
+    type: image
+    endpoint: image-synthesis    # 异步 image-synthesis 协议
+    price_per_image_cents: 20
+    rpm: 60
+  z-image-turbo:
+    type: image
+    endpoint: image-synthesis
+    price_per_image_cents: 10
+    rpm: 60

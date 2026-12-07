@@ -1,0 +1,155 @@
+"""ORM 数据模型：状态外置的事实源（对应技术规划第 6 节）。"""
+from __future__ import annotations
+
+import json
+import time
+import uuid
+from typing import Optional
+
+from sqlalchemy import Float, ForeignKey, Integer, String, Text
+from sqlalchemy.orm import Mapped, mapped_column
+
+from .db import Base
+
+
+def _uuid() -> str:
+    return uuid.uuid4().hex
+
+
+def _now() -> float:
+    return time.time()
+
+
+def jload(s: str | None, default=None):
+    if not s:
+        return default if default is not None else {}
+    return json.loads(s)
+
+
+def jdump(obj) -> str:
+    return json.dumps(obj, ensure_ascii=False)
+
+
+# ---- 任务状态机 ----
+QUEUED = "QUEUED"
+SUBMITTING = "SUBMITTING"
+POLLING = "POLLING"
+DOWNLOADING = "DOWNLOADING"
+ARCHIVED = "ARCHIVED"          # 终态：成功
+FAILED = "FAILED"              # 终态：失败
+CONTENT_BLOCKED = "CONTENT_BLOCKED"  # 终态：内容审核拦截，不做原参数重试
+TIMEOUT = "TIMEOUT"
+CANCELLED = "CANCELLED"
+TERMINAL = {ARCHIVED, FAILED, CONTENT_BLOCKED, TIMEOUT, CANCELLED}
+
+
+class Project(Base):
+    __tablename__ = "projects"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    name: Mapped[str] = mapped_column(String(200))
+    budget_cents: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)  # None=不设预算
+    spent_cents: Mapped[int] = mapped_column(Integer, default=0)
+    policy_json: Mapped[str] = mapped_column(Text, default="{}")  # {"auto_mode": bool}
+    created_at: Mapped[float] = mapped_column(Float, default=_now)
+
+
+class Session(Base):
+    __tablename__ = "sessions"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), index=True)
+    title: Mapped[str] = mapped_column(String(200), default="新会话")
+    status: Mapped[str] = mapped_column(String(30), default="idle")  # idle/running/awaiting_confirmation
+    ctx_summary: Mapped[str] = mapped_column(Text, default="")
+    pending_json: Mapped[str] = mapped_column(Text, default="")  # 挂起中的工具调用（闸口）
+    created_at: Mapped[float] = mapped_column(Float, default=_now)
+
+
+class Message(Base):
+    __tablename__ = "messages"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    session_id: Mapped[str] = mapped_column(ForeignKey("sessions.id"), index=True)
+    role: Mapped[str] = mapped_column(String(20))  # user/assistant/tool
+    content_json: Mapped[str] = mapped_column(Text)  # {"text":..., "tool_calls":..., "tool_call_id":..., "name":...}
+    created_at: Mapped[float] = mapped_column(Float, default=_now)
+
+
+class Event(Base):
+    __tablename__ = "events"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    session_id: Mapped[str] = mapped_column(ForeignKey("sessions.id"), index=True)
+    type: Mapped[str] = mapped_column(String(40))
+    payload_json: Mapped[str] = mapped_column(Text, default="{}")
+    created_at: Mapped[float] = mapped_column(Float, default=_now)
+
+
+class Storyboard(Base):
+    __tablename__ = "storyboards"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), index=True)
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    spec_json: Mapped[str] = mapped_column(Text, default="{}")  # {"title","total_duration","style",...}
+    status: Mapped[str] = mapped_column(String(20), default="draft")  # draft/confirmed/executing/done
+    created_at: Mapped[float] = mapped_column(Float, default=_now)
+
+
+class Shot(Base):
+    __tablename__ = "shots"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    storyboard_id: Mapped[str] = mapped_column(ForeignKey("storyboards.id"), index=True)
+    idx: Mapped[int] = mapped_column(Integer)
+    prompt: Mapped[str] = mapped_column(Text)
+    refs_json: Mapped[str] = mapped_column(Text, default="[]")    # [asset_id]
+    params_json: Mapped[str] = mapped_column(Text, default="{}")  # {"duration","resolution","mode","model"}
+    chosen_asset_id: Mapped[Optional[str]] = mapped_column(String(36), nullable=True)
+    status: Mapped[str] = mapped_column(String(20), default="pending")  # pending/generating/done/failed
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+
+
+class Asset(Base):
+    __tablename__ = "assets"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), index=True)
+    kind: Mapped[str] = mapped_column(String(10))     # image/video/audio
+    source: Mapped[str] = mapped_column(String(15))   # upload/generated/composed
+    path: Mapped[str] = mapped_column(Text)           # 本地绝对路径（永久化，不依赖百炼 URL）
+    thumb_path: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    tags_json: Mapped[str] = mapped_column(Text, default="[]")
+    description: Mapped[str] = mapped_column(Text, default="")
+    meta_json: Mapped[str] = mapped_column(Text, default="{}")  # 原始 URL/宽高/时长等过程信息
+    created_at: Mapped[float] = mapped_column(Float, default=_now)
+
+
+class Task(Base):
+    __tablename__ = "tasks"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), index=True)
+    session_id: Mapped[Optional[str]] = mapped_column(String(36), nullable=True, index=True)
+    shot_id: Mapped[Optional[str]] = mapped_column(String(36), nullable=True)
+    idempotency_key: Mapped[str] = mapped_column(String(80), unique=True)
+    model_id: Mapped[str] = mapped_column(String(60))
+    kind: Mapped[str] = mapped_column(String(10))     # video/image
+    params_json: Mapped[str] = mapped_column(Text)    # 完整生成入参（含已解析的素材 URL）
+    provider_task_id: Mapped[Optional[str]] = mapped_column(String(80), nullable=True)
+    status: Mapped[str] = mapped_column(String(20), default=QUEUED, index=True)
+    attempt: Mapped[int] = mapped_column(Integer, default=0)
+    cost_est_cents: Mapped[int] = mapped_column(Integer, default=0)
+    cost_actual_cents: Mapped[int] = mapped_column(Integer, default=0)
+    error_code: Mapped[Optional[str]] = mapped_column(String(60), nullable=True)
+    error_msg: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    result_asset_id: Mapped[Optional[str]] = mapped_column(String(36), nullable=True)
+    next_poll_at: Mapped[float] = mapped_column(Float, default=0)
+    submitted_at: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    created_at: Mapped[float] = mapped_column(Float, default=_now)
+    updated_at: Mapped[float] = mapped_column(Float, default=_now, onupdate=_now)
+
+
+class Ledger(Base):
+    __tablename__ = "ledger"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), index=True)
+    task_id: Mapped[str] = mapped_column(String(36))
+    model_id: Mapped[str] = mapped_column(String(60))
+    spec_json: Mapped[str] = mapped_column(Text, default="{}")
+    est_cents: Mapped[int] = mapped_column(Integer, default=0)
+    actual_cents: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[float] = mapped_column(Float, default=_now)

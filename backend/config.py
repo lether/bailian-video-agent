@@ -1,0 +1,60 @@
+"""全局配置与模型注册表。所有百炼模型 ID / 单价 / 限流集中在 config/models.yaml。"""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+import yaml
+
+ROOT = Path(__file__).resolve().parent.parent
+DATA_DIR = Path(os.getenv("BV_DATA_DIR", str(ROOT / "data")))
+ASSETS_DIR = DATA_DIR / "assets"
+DB_PATH = DATA_DIR / "bv.sqlite3"
+SKILLS_DIR = ROOT / "skills"
+MODELS_YAML = ROOT / "config" / "models.yaml"
+
+DASHSCOPE_API_KEY = os.getenv("DASHSCOPE_API_KEY", "")
+# Mock 占位模式：显式开启，或未配置 API Key 时自动启用（全流程可离线跑通）
+MOCK = os.getenv("BV_MOCK", "").lower() in ("1", "true", "yes") or not DASHSCOPE_API_KEY
+LLM_BASE = os.getenv("BV_LLM_BASE", "https://dashscope.aliyuncs.com/compatible-mode/v1")
+API_BASE = os.getenv("BV_API_BASE", "https://dashscope.aliyuncs.com/api/v1")
+
+MAX_STEPS = int(os.getenv("BV_MAX_STEPS", "25"))          # 单轮工具调用步数上限
+HISTORY_WINDOW = 40                                       # 上下文保留的最近消息条数
+CONFIRM_THRESHOLD_CENTS = int(os.getenv("BV_CONFIRM_THRESHOLD_CENTS", "500"))  # 单笔确认闸口
+MAX_AUTO_RETRY = 2                                        # 单分镜自动重试上限
+SUBMIT_RETRY = 5                                          # 提交退避重试上限
+DOWNLOAD_RETRY = 3
+TASK_TIMEOUT_SEC = 30 * 60                                # 生成任务超时
+
+_registry: dict | None = None
+
+
+def registry() -> dict:
+    global _registry
+    if _registry is None:
+        with open(MODELS_YAML, encoding="utf-8") as f:
+            _registry = yaml.safe_load(f)
+    return _registry
+
+
+def get_model(model_id: str) -> dict:
+    m = registry()["models"].get(model_id)
+    if m is None:
+        raise KeyError(f"模型未注册: {model_id}（见 config/models.yaml）")
+    return {"id": model_id, **m}
+
+
+def default_model(role: str) -> str:
+    return registry()["defaults"][role]
+
+
+def estimate_video_cost_cents(model_id: str, duration: int, resolution: str) -> int:
+    m = get_model(model_id)
+    per_sec = m["price_per_second_cents"][resolution]
+    return int(per_sec * duration * 1.1)  # 预估留 10% 余量
+
+
+def estimate_image_cost_cents(model_id: str, n: int = 1) -> int:
+    m = get_model(model_id)
+    return int(m["price_per_image_cents"] * n * 1.1)

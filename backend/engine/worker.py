@@ -1,0 +1,230 @@
+"""任务引擎 Worker：队列 → 提交 → 自适应轮询 → 下载归档 → 重试/恢复。
+
+硬约束：
+- 提交幂等：provider_task_id 一旦落库，任何重启都只轮询不重建（防重复扣费）
+- 先落盘再确认：下载归档成功才置 ARCHIVED
+- 崩溃恢复：启动时扫描非终态任务，回到可续跑状态
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+
+from sqlalchemy import select
+
+from .. import config
+from ..db import session_scope
+from ..harness import events
+from ..models import (
+    ARCHIVED, CANCELLED, CONTENT_BLOCKED, DOWNLOADING, FAILED, POLLING, QUEUED,
+    SUBMITTING, TERMINAL, TIMEOUT, Ledger, Project, Shot, Task, jdump, jload,
+)
+from ..providers import generation
+from ..providers.errors import ProviderError
+from . import archive
+
+log = logging.getLogger("bv.engine")
+
+
+def _backoff(attempt: int) -> float:
+    return min(5 * (3 ** attempt), 120)
+
+
+class TaskEngine:
+    def __init__(self, tick_interval: float = 2.0):
+        self.tick_interval = tick_interval
+        self._task: asyncio.Task | None = None
+        self._stop = asyncio.Event()
+
+    async def start(self):
+        with session_scope() as db:
+            self.recover(db)
+        self._stop.clear()
+        self._task = asyncio.create_task(self._loop(), name="bv-task-engine")
+
+    async def stop(self):
+        self._stop.set()
+        if self._task:
+            self._task.cancel()
+            try:
+                await self._task
+            except asyncio.CancelledError:
+                pass
+
+    async def _loop(self):
+        while not self._stop.is_set():
+            try:
+                await self.tick_once()
+            except Exception:
+                log.exception("engine tick 异常")
+            try:
+                await asyncio.wait_for(self._stop.wait(), timeout=self.tick_interval)
+            except asyncio.TimeoutError:
+                pass
+
+    # ---- 崩溃恢复 ----
+    def recover(self, db):
+        rows = db.scalars(select(Task).where(Task.status.not_in(TERMINAL))).all()
+        for t in rows:
+            if t.status in (SUBMITTING, POLLING) and not t.provider_task_id:
+                # 未拿到 provider_task_id：回到队列，幂等键保证不会重复创建
+                t.status = QUEUED
+                t.next_poll_at = 0
+            elif t.status == SUBMITTING and t.provider_task_id:
+                t.status = POLLING
+        db.flush()
+
+    # ---- 单轮调度（测试可直接调用） ----
+    async def tick_once(self):
+        with session_scope() as db:
+            pending = db.scalars(
+                select(Task).where(Task.status.in_([QUEUED, POLLING, DOWNLOADING]))
+                .order_by(Task.created_at)
+            ).all()
+            ids = [t.id for t in pending]
+        for tid in ids:
+            with session_scope() as db:
+                t = db.get(Task, tid)
+                if t is None or t.status in TERMINAL:
+                    continue
+                try:
+                    if t.status == QUEUED and time.time() >= t.next_poll_at:
+                        await self._submit(db, t)
+                    elif t.status == POLLING and time.time() >= t.next_poll_at:
+                        await self._poll(db, t)
+                    elif t.status == DOWNLOADING and time.time() >= t.next_poll_at:
+                        await self._download(db, t)
+                except Exception as e:  # 单任务异常不影响其他任务
+                    log.exception("task %s 处理异常", tid)
+                    t.status = FAILED
+                    t.error_code = "ENGINE"
+                    t.error_msg = str(e)[:500]
+                    self._notify(db, t)
+
+    # ---- 提交 ----
+    async def _submit(self, db, t: Task):
+        if t.provider_task_id:  # 恢复场景：已有平台任务，绝不重建
+            t.status = POLLING
+            return
+        t.status = SUBMITTING
+        db.flush()
+        try:
+            result = await generation.submit(t.kind, t.model_id, jload(t.params_json))
+        except ProviderError as e:
+            t.attempt += 1
+            t.error_code, t.error_msg = e.code, e.message[:500]
+            if e.retryable and t.attempt < config.SUBMIT_RETRY:
+                t.status = QUEUED
+                t.next_poll_at = time.time() + _backoff(t.attempt)
+            else:
+                t.status = CONTENT_BLOCKED if e.code == CONTENT_BLOCKED else FAILED
+                self._notify(db, t)
+            return
+        t.provider_task_id = result["provider_task_id"]
+        t.submitted_at = time.time()
+        t.error_code = t.error_msg = None
+        if result["urls"]:  # 同步协议直接产出
+            params = jload(t.params_json)
+            params["_urls"] = result["urls"]
+            t.params_json = jdump(params)
+            t.status = DOWNLOADING
+            t.next_poll_at = 0
+        else:
+            t.status = POLLING
+            t.next_poll_at = time.time() + 5
+        self._notify(db, t)
+
+    # ---- 轮询 ----
+    async def _poll(self, db, t: Task):
+        if t.submitted_at and time.time() - t.submitted_at > config.TASK_TIMEOUT_SEC:
+            t.status = TIMEOUT
+            t.error_code = TIMEOUT
+            self._notify(db, t)
+            return
+        try:
+            r = await generation.poll(t.kind, t.provider_task_id)
+        except ProviderError as e:
+            if e.retryable:
+                t.next_poll_at = time.time() + _backoff(1)
+            else:
+                t.status = FAILED
+                t.error_code, t.error_msg = e.code, e.message[:500]
+                self._notify(db, t)
+            return
+        if r["status"] == "SUCCEEDED":
+            params = jload(t.params_json)
+            params["_urls"] = r["urls"]
+            t.params_json = jdump(params)
+            t.status = DOWNLOADING
+            t.next_poll_at = 0
+            self._notify(db, t)
+        elif r["status"] in ("FAILED", "UNKNOWN"):
+            code = (r.get("error_code") or "").lower()
+            t.status = CONTENT_BLOCKED if ("inspection" in code or "face" in code) else FAILED
+            t.error_code = r.get("error_code") or "FAILED"
+            t.error_msg = (r.get("error_msg") or "")[:500]
+            self._notify(db, t)
+        else:  # PENDING / RUNNING：自适应间隔
+            elapsed = time.time() - (t.submitted_at or time.time())
+            t.next_poll_at = time.time() + (5 if elapsed < 60 else 15)
+
+    # ---- 下载归档（先落盘再确认） ----
+    async def _download(self, db, t: Task):
+        params = jload(t.params_json)
+        urls = params.get("_urls") or []
+        if not urls:
+            t.status = FAILED
+            t.error_code = "NO_RESULT"
+            self._notify(db, t)
+            return
+        try:
+            assets = []
+            for url in urls:
+                a = await archive.archive_url(
+                    db, t.project_id, url, t.kind,
+                    description=params.get("description", ""),
+                    meta={"task_id": t.id, "model": t.model_id},
+                )
+                assets.append(a)
+        except Exception as e:
+            retries = params.get("_dl_retry", 0) + 1
+            params["_dl_retry"] = retries
+            t.params_json = jdump(params)
+            if retries >= config.DOWNLOAD_RETRY:
+                t.status = FAILED
+                t.error_code = "DOWNLOAD"
+                t.error_msg = str(e)[:500]
+                self._notify(db, t)
+            else:
+                t.next_poll_at = time.time() + _backoff(retries)
+            return
+
+        t.result_asset_id = assets[0].id
+        t.cost_actual_cents = t.cost_est_cents  # 按注册表公式计费，实际以账单为准
+        t.status = ARCHIVED
+        # 账本与项目花费
+        project = db.get(Project, t.project_id)
+        project.spent_cents += t.cost_actual_cents
+        led = db.scalars(select(Ledger).where(Ledger.task_id == t.id)).first()
+        if led:
+            led.actual_cents = t.cost_actual_cents
+        # 分镜联动
+        if t.shot_id:
+            shot = db.get(Shot, t.shot_id)
+            if shot:
+                shot.status = "done"
+                if not shot.chosen_asset_id:
+                    shot.chosen_asset_id = assets[0].id
+        self._notify(db, t, extra={"asset_ids": [a.id for a in assets]})
+
+    def _notify(self, db, t: Task, extra: dict | None = None):
+        events.emit(db, t.session_id, "task_update", {
+            "task_id": t.id, "status": t.status, "shot_id": t.shot_id,
+            "model_id": t.model_id, "error_code": t.error_code, "error_msg": t.error_msg,
+            "result_asset_id": t.result_asset_id, "cost_actual_cents": t.cost_actual_cents,
+            **(extra or {}),
+        })
+
+
+engine = TaskEngine()

@@ -1,0 +1,274 @@
+"""生成与任务工具：estimate_cost / generate_video / generate_image / task_status / task_cancel。
+
+计费工具铁律：
+- 先过闸口（预算 → 大额确认 → 分镜确认），再落任务
+- 幂等键拦截重复提交（防重复扣费）；失败终态后才允许新 attempt
+"""
+from __future__ import annotations
+
+import hashlib
+
+from sqlalchemy import select
+
+from .. import config
+from ..harness import guardrails
+from ..models import (
+    ARCHIVED, CANCELLED, CONTENT_BLOCKED, FAILED, QUEUED, TERMINAL, TIMEOUT,
+    Asset, Ledger, Shot, Storyboard, Task, jdump, jload,
+)
+from ..providers import upload
+from . import registry
+
+
+def _idem_key(spec: dict, attempt: int) -> str:
+    raw = jdump({"spec": spec, "attempt": attempt})
+    return hashlib.sha256(raw.encode()).hexdigest()[:64]
+
+
+def _find_existing(db, key: str) -> Task | None:
+    return db.scalars(select(Task).where(Task.idempotency_key == key)).first()
+
+
+async def _resolve_refs(ctx, ref_ids: list[str], model_id: str) -> list[str]:
+    urls = []
+    for aid in ref_ids:
+        a = ctx.db.get(Asset, aid)
+        if a is None or a.project_id != ctx.project.id:
+            raise ValueError(f"参考素材不存在: {aid}")
+        if a.kind != "image":
+            raise ValueError(f"参考素材必须是图片: {aid} 是 {a.kind}")
+        urls.append(await upload.resolve_asset_url(a, model_id))
+    return urls
+
+
+def _create_task(ctx, kind: str, model_id: str, params: dict, est: int,
+                 key: str, shot_id: str | None, description: str) -> Task:
+    params = {**params, "description": description}
+    t = Task(
+        project_id=ctx.project.id, session_id=ctx.session.id, shot_id=shot_id,
+        idempotency_key=key, model_id=model_id, kind=kind,
+        params_json=jdump(params), cost_est_cents=est, status=QUEUED,
+    )
+    ctx.db.add(t)
+    ctx.db.flush()
+    ctx.db.add(Ledger(project_id=ctx.project.id, task_id=t.id, model_id=model_id,
+                      spec_json=jdump({"kind": kind, **params.get("parameters", {})}),
+                      est_cents=est))
+    ctx.db.flush()
+    return t
+
+
+async def estimate_cost(ctx, args):
+    items_out, total = [], 0
+    for it in args["items"]:
+        kind = it.get("kind", "video")
+        if kind == "video":
+            model = it.get("model") or config.default_model("video")
+            est = config.estimate_video_cost_cents(model, it.get("duration", 5), it.get("resolution", "720P"))
+        else:
+            model = it.get("model") or config.default_model("image")
+            est = config.estimate_image_cost_cents(model, it.get("n", 1))
+        items_out.append({**it, "model": model, "est_cents": est})
+        total += est
+    models_info = [
+        {"id": mid, "type": m["type"], "capabilities": m.get("capabilities"),
+         "durations": m.get("durations"), "resolutions": m.get("resolutions"),
+         "price_per_second_cents": m.get("price_per_second_cents"),
+         "price_per_image_cents": m.get("price_per_image_cents")}
+        for mid, m in config.registry()["models"].items() if m["type"] in ("video", "image")
+    ]
+    return {"items": items_out, "total_est_cents": total,
+            "budget_cents": ctx.project.budget_cents,
+            "spent_cents": ctx.project.spent_cents,
+            "committed_cents": guardrails.committed_cents(ctx.db, ctx.project.id),
+            "available_models": models_info,
+            "note": "预估含 10% 余量，实际以账本为准。"}
+
+
+async def generate_video(ctx, args):
+    shot = None
+    if args.get("shot_id"):
+        shot = ctx.db.get(Shot, args["shot_id"])
+        if shot is None:
+            return {"error": f"分镜不存在: {args['shot_id']}"}
+        sb = ctx.db.get(Storyboard, shot.storyboard_id)
+        if sb.project_id != ctx.project.id:
+            return {"error": "分镜不属于本项目"}
+        sp = jload(shot.params_json)
+        prompt = args.get("prompt") or shot.prompt
+        mode = args.get("mode") or sp.get("mode", "t2v")
+        duration = args.get("duration") or sp.get("duration", 5)
+        resolution = args.get("resolution") or sp.get("resolution", "720P")
+        model = args.get("model") or sp.get("model") or config.default_model("video")
+        ref_ids = args.get("refs") or jload(shot.refs_json, [])
+    else:
+        prompt = args.get("prompt")
+        if not prompt:
+            return {"error": "无 shot_id 时必须提供 prompt"}
+        mode = args.get("mode", "t2v")
+        duration = args.get("duration", 5)
+        resolution = args.get("resolution", "720P")
+        model = args.get("model") or config.default_model("video")
+        ref_ids = args.get("refs", [])
+
+    m = config.get_model(model)
+    if m["type"] != "video":
+        return {"error": f"{model} 不是视频模型"}
+    if mode not in m.get("capabilities", []):
+        return {"error": f"{model} 不支持 {mode}，支持: {m.get('capabilities')}"}
+    dmin, dmax = m.get("durations", [2, 30])
+    duration = max(dmin, min(dmax, int(duration)))
+    if resolution not in m.get("resolutions", []):
+        return {"error": f"{model} 不支持 {resolution}，支持: {m.get('resolutions')}"}
+    if mode in ("i2v", "r2v") and not ref_ids:
+        return {"error": f"{mode} 模式必须提供参考图 refs"}
+
+    est = config.estimate_video_cost_cents(model, duration, resolution)
+    if not ctx.confirm_override:
+        guardrails.check_budget(ctx.db, ctx.project, est)
+        guardrails.check_amount_gate(ctx.db, ctx.project, est)
+        if shot is not None:
+            policy = jload(ctx.project.policy_json)
+            if sb.status == "draft" and not policy.get("auto_mode"):
+                raise guardrails.ConfirmationRequired("storyboard", {
+                    "storyboard_id": sb.id, "shot_idx": shot.idx,
+                    "message": "分镜尚未获用户确认，请先展示分镜并获得确认。",
+                })
+        if shot is not None and shot.attempts > config.MAX_AUTO_RETRY:
+            return {"error": f"镜{shot.idx} 已重试 {shot.attempts} 次达到上限，请调整提示词/参考图或与用户确认后再试。"}
+
+    ref_urls = await _resolve_refs(ctx, ref_ids, model)
+    input_dict: dict = {"prompt": prompt}
+    if mode == "i2v":
+        input_dict["img_url"] = ref_urls[0]
+    elif mode == "r2v":
+        input_dict["ref_images_url"] = ref_urls
+    parameters: dict = {"duration": duration, "resolution": resolution, "watermark": False}
+    if "audio" in args:
+        parameters["audio"] = bool(args["audio"])
+    params = {"input": input_dict, "parameters": parameters, "mode": mode}
+
+    attempt = shot.attempts if shot else 0
+    spec = {"kind": "video", "project": ctx.project.id, "shot": args.get("shot_id"),
+            "model": model, "prompt": prompt, "refs": sorted(ref_ids), "params": parameters, "mode": mode}
+    while True:
+        key = _idem_key(spec, attempt)
+        existing = _find_existing(ctx.db, key)
+        if existing is None:
+            break
+        if existing.status not in TERMINAL or existing.status == ARCHIVED:
+            return {"task_id": existing.id, "status": existing.status, "deduplicated": True,
+                    "est_cents": existing.cost_est_cents,
+                    "note": "相同生成请求已存在（幂等拦截），不会重复扣费。"}
+        attempt += 1  # 失败终态：允许新一次尝试
+
+    t = _create_task(ctx, "video", model, params, est, key,
+                     shot.id if shot else None, args.get("description", prompt[:80]))
+    if shot:
+        shot.status = "generating"
+        shot.attempts = attempt + 1
+        ctx.db.flush()
+    return {"task_id": t.id, "status": t.status, "est_cents": est, "model": model,
+            "note": "异步任务已入队，通常 1-5 分钟完成。完成后产物自动归档，用 task_status 查询进度。"}
+
+
+async def generate_image(ctx, args):
+    model = args.get("model") or config.default_model("image")
+    m = config.get_model(model)
+    if m["type"] != "image":
+        return {"error": f"{model} 不是图像模型"}
+    n = int(args.get("n", 1))
+    est = config.estimate_image_cost_cents(model, n)
+    if not ctx.confirm_override:
+        guardrails.check_budget(ctx.db, ctx.project, est)
+        guardrails.check_amount_gate(ctx.db, ctx.project, est)
+    ref_ids = args.get("refs", [])
+    ref_urls = await _resolve_refs(ctx, ref_ids, model)
+    parameters = {"n": n}
+    if args.get("size"):
+        parameters["size"] = args["size"]
+    params = {"prompt": args["prompt"], "ref_urls": ref_urls, "parameters": parameters}
+
+    attempt = 0
+    spec = {"kind": "image", "project": ctx.project.id,
+            "model": model, "prompt": args["prompt"], "refs": sorted(ref_ids), "params": parameters}
+    while True:
+        key = _idem_key(spec, attempt)
+        existing = _find_existing(ctx.db, key)
+        if existing is None:
+            break
+        if existing.status not in TERMINAL or existing.status == ARCHIVED:
+            return {"task_id": existing.id, "status": existing.status, "deduplicated": True,
+                    "est_cents": existing.cost_est_cents, "note": "相同生成请求已存在（幂等拦截）。"}
+        attempt += 1
+    t = _create_task(ctx, "image", model, params, est, key, None, args.get("description", args["prompt"][:80]))
+    return {"task_id": t.id, "status": t.status, "est_cents": est, "model": model,
+            "note": "异步任务已入队，完成后自动归档为素材。"}
+
+
+async def task_status(ctx, args):
+    t = ctx.db.get(Task, args["task_id"])
+    if t is None or t.project_id != ctx.project.id:
+        return {"error": f"任务不存在: {args['task_id']}"}
+    return {"task_id": t.id, "status": t.status, "kind": t.kind, "model_id": t.model_id,
+            "shot_id": t.shot_id, "result_asset_id": t.result_asset_id,
+            "cost_est_cents": t.cost_est_cents, "cost_actual_cents": t.cost_actual_cents,
+            "error_code": t.error_code, "error_msg": t.error_msg}
+
+
+async def task_cancel(ctx, args):
+    t = ctx.db.get(Task, args["task_id"])
+    if t is None or t.project_id != ctx.project.id:
+        return {"error": f"任务不存在: {args['task_id']}"}
+    if t.status in TERMINAL:
+        return {"error": f"任务已是终态 {t.status}，无法取消"}
+    was_submitted = t.provider_task_id is not None
+    t.status = CANCELLED
+    ctx.db.flush()
+    return {"ok": True, "task_id": t.id,
+            "note": "已标记取消。" + ("平台侧任务可能仍在执行并计费，本地不再跟踪。" if was_submitted else "未提交平台，不产生费用。")}
+
+
+registry.register(
+    "estimate_cost", "生成前成本预估（读模型注册表单价），返回分项/总额/预算状态与可用模型清单。",
+    {"type": "object", "properties": {
+        "items": {"type": "array", "items": {"type": "object", "properties": {
+            "kind": {"type": "string", "enum": ["video", "image"]},
+            "model": {"type": "string"}, "duration": {"type": "integer"},
+            "resolution": {"type": "string"}, "n": {"type": "integer"},
+        }}},
+    }, "required": ["items"]},
+    estimate_cost,
+)
+registry.register(
+    "generate_video", "提交视频生成异步任务（计费）。shot_id 基于分镜；或 prompt 直接生成。mode: t2v/i2v(首帧)/r2v(参考)。系统自动做预算/确认闸口与幂等拦截。",
+    {"type": "object", "properties": {
+        "shot_id": {"type": "string"}, "prompt": {"type": "string"},
+        "mode": {"type": "string", "enum": ["t2v", "i2v", "r2v"]},
+        "refs": {"type": "array", "items": {"type": "string"}, "description": "参考图 asset_id"},
+        "duration": {"type": "integer"}, "resolution": {"type": "string", "enum": ["480P", "720P", "1080P"]},
+        "model": {"type": "string"}, "audio": {"type": "boolean"},
+        "description": {"type": "string", "description": "产物描述，便于素材检索"},
+    }},
+    generate_video,
+)
+registry.register(
+    "generate_image", "提交图像生成异步任务（计费）：参考图、角色三视图、海报等。",
+    {"type": "object", "properties": {
+        "prompt": {"type": "string"},
+        "refs": {"type": "array", "items": {"type": "string"}},
+        "model": {"type": "string"}, "n": {"type": "integer"}, "size": {"type": "string"},
+        "description": {"type": "string"},
+    }, "required": ["prompt"]},
+    generate_image,
+)
+registry.register(
+    "task_status", "查询生成任务状态/产物/花费/错误。",
+    {"type": "object", "properties": {"task_id": {"type": "string"}}, "required": ["task_id"]},
+    task_status,
+)
+registry.register(
+    "task_cancel", "取消任务（排队中取消不计费；已提交平台的可能仍计费）。",
+    {"type": "object", "properties": {"task_id": {"type": "string"}}, "required": ["task_id"]},
+    task_cancel,
+)

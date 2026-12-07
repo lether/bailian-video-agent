@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Bailian Video Manage Agent</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">🎬 <span>BV Agent</span><small>百炼视频管理创作智能体</small></div>
+    <span id="mock-badge" class="badge badge-mock hidden">MOCK 占位模式</span>
+    <div class="topbar-right">
+      <select id="project-select" title="切换项目"></select>
+      <button id="btn-new-project" class="btn">＋ 项目</button>
+      <button id="btn-new-session" class="btn">＋ 会话</button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <!-- 对话区 -->
+    <section class="chat">
+      <div id="messages" class="messages"></div>
+
+      <div id="confirm-banner" class="confirm-banner hidden">
+        <div class="confirm-text">
+          <strong>⚠️ 需要你的确认</strong>
+          <p id="confirm-detail"></p>
+        </div>
+        <div class="confirm-actions">
+          <button id="btn-approve" class="btn btn-primary">批准执行</button>
+          <button id="btn-reject" class="btn">拒绝</button>
+        </div>
+      </div>
+
+      <div class="composer">
+        <label class="attach" title="上传素材附件">📎<input type="file" id="attach-input" multiple hidden /></label>
+        <textarea id="input" rows="2" placeholder="描述你的创作需求，例如：把这款凉鞋拍成买不起的奢侈品广告，15秒…（Enter 发送，Shift+Enter 换行）"></textarea>
+        <button id="btn-send" class="btn btn-primary">发送</button>
+      </div>
+      <div id="attach-list" class="attach-list"></div>
+    </section>
+
+    <!-- 右侧面板 -->
+    <aside class="side">
+      <div class="budget-card">
+        <div class="budget-head"><span>项目预算</span><span id="budget-text">-</span></div>
+        <div class="budget-bar"><div id="budget-fill"></div></div>
+      </div>
+      <nav class="tabs">
+        <button class="tab active" data-tab="storyboard">分镜</button>
+        <button class="tab" data-tab="assets">素材</button>
+        <button class="tab" data-tab="tasks">任务</button>
+        <button class="tab" data-tab="ledger">账本</button>
+        <button class="tab" data-tab="trace">Trace</button>
+      </nav>
+      <div class="panels">
+        <div id="panel-storyboard" class="panel active"></div>
+        <div id="panel-assets" class="panel">
+          <div class="panel-toolbar">
+            <button id="btn-upload" class="btn">⬆ 上传素材</button>
+            <input type="file" id="upload-input" hidden accept=".jpg,.jpeg,.png,.webp,.mp4,.mov,.webm,.mp3,.wav,.m4a" />
+          </div>
+          <div id="assets-grid" class="assets-grid"></div>
+        </div>
+        <div id="panel-tasks" class="panel"></div>
+        <div id="panel-ledger" class="panel"></div>
+        <div id="panel-trace" class="panel"></div>
+      </div>
+    </aside>
+  </main>
+
+  <!-- 素材预览 -->
+  <div id="modal" class="modal hidden">
+    <div class="modal-body">
+      <button id="modal-close" class="modal-close">✕</button>
+      <div id="modal-content"></div>
+      <div id="modal-meta" class="modal-meta"></div>
+    </div>
+  </div>
+
+  <div id="toasts" class="toasts"></div>
+  <script src="/app.js"></script>
+</body>
+</html>

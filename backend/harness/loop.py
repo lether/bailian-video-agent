@@ -1,0 +1,145 @@
+"""Agent Loop：规划 → 工具调用 → 观察 → 修正。支持闸口挂起 / 断点续跑。"""
+from __future__ import annotations
+
+import json
+import logging
+
+from .. import config
+from ..models import Message, Project, Session, jdump, jload
+from ..providers import llm
+from . import context, events
+from .guardrails import ConfirmationRequired
+
+log = logging.getLogger("bv.loop")
+
+MAX_TOOL_RESULT_CHARS = 4000
+
+
+def _save_message(db, session_id: str, role: str, content: dict):
+    db.add(Message(session_id=session_id, role=role, content_json=jdump(content)))
+    db.flush()
+
+
+def _truncate(s: str) -> str:
+    if len(s) <= MAX_TOOL_RESULT_CHARS:
+        return s
+    return s[:MAX_TOOL_RESULT_CHARS] + f"...(截断，全文 {len(s)} 字符已落库)"
+
+
+async def run_turn(db, session_id: str, user_text: str):
+    session = db.get(Session, session_id)
+    if session is None:
+        raise KeyError(f"会话不存在: {session_id}")
+    if session.status == "running":
+        raise RuntimeError("会话正在运行中，请等待本轮结束")
+    if session.status == "awaiting_confirmation":
+        raise RuntimeError("会话有待确认事项，请先调用确认接口")
+    project = db.get(Project, session.project_id)
+    session.status = "running"
+    _save_message(db, session_id, "user", {"text": user_text})
+    events.emit(db, session_id, "user_message", {"text": user_text})
+    await context.maybe_compress(db, session)
+    messages = context.build(db, session, project)
+    await _continue(db, session, project, messages)
+
+
+async def resume(db, session_id: str, approved: bool):
+    """闸口确认后续跑：执行/拒绝挂起的工具调用，然后继续 Loop。"""
+    from ..tools import registry
+
+    session = db.get(Session, session_id)
+    if session is None or session.status != "awaiting_confirmation":
+        raise RuntimeError("会话没有待确认事项")
+    pending = jload(session.pending_json)
+    call = pending["call"]
+    project = db.get(Project, session.project_id)
+    session.pending_json = ""
+    session.status = "running"
+    events.emit(db, session_id, "confirmation_resolved", {"approved": approved, "call": call["name"]})
+
+    if approved:
+        try:
+            result = await registry.dispatch(db, session, call, confirm_override=True)
+        except Exception as e:
+            result = {"error": str(e)}
+    else:
+        result = {"rejected": True, "message": "用户拒绝了本次执行。请调整方案（降低成本/换档位）或询问用户意向，不要原样重试。"}
+    result_str = _truncate(json.dumps(result, ensure_ascii=False))
+    _save_message(db, session_id, "tool", {
+        "tool_call_id": call["id"], "name": call["name"], "result": result_str,
+    })
+    events.emit(db, session_id, "tool_result", {"name": call["name"], "result": result_str[:500]})
+    messages = context.build(db, session, project)
+    await _continue(db, session, project, messages)
+
+
+async def _continue(db, session, project, messages: list[dict]):
+    from ..tools import registry
+
+    schemas = registry.openai_schemas()
+
+    async def on_token(t: str):
+        events.push(session.id, "agent_token", {"text": t})
+
+    for _step in range(config.MAX_STEPS):
+        try:
+            resp = await llm.chat(messages, tools=schemas, on_token=on_token)
+        except Exception as e:
+            log.exception("LLM 调用失败")
+            session.status = "idle"
+            _save_message(db, session.id, "assistant", {"text": f"[模型调用失败] {e}"})
+            events.emit(db, session.id, "message_done", {"text": f"[模型调用失败] {e}", "error": True})
+            return
+
+        if resp["tool_calls"]:
+            _save_message(db, session.id, "assistant", {
+                "text": resp["text"], "tool_calls": resp["tool_calls"],
+            })
+            messages.append({
+                "role": "assistant", "content": resp["text"] or "",
+                "tool_calls": [
+                    {"id": tc["id"], "type": "function",
+                     "function": {"name": tc["name"], "arguments": tc["arguments"]}}
+                    for tc in resp["tool_calls"]
+                ],
+            })
+            for call in resp["tool_calls"]:
+                events.emit(db, session.id, "tool_call", {
+                    "id": call["id"], "name": call["name"], "arguments": call["arguments"][:1000],
+                })
+                try:
+                    result = await registry.dispatch(db, session, call)
+                except ConfirmationRequired as cr:
+                    # 挂起：状态落库，用户确认后从断点续跑
+                    session.status = "awaiting_confirmation"
+                    session.pending_json = jdump({
+                        "call": call, "reason": cr.reason, "detail": cr.detail,
+                    })
+                    db.flush()
+                    events.emit(db, session.id, "confirmation_request", {
+                        "reason": cr.reason, "detail": cr.detail,
+                        "tool": call["name"], "arguments": call["arguments"][:1000],
+                    })
+                    return
+                except Exception as e:
+                    log.exception("工具 %s 执行失败", call["name"])
+                    result = {"error": str(e)}
+                result_str = _truncate(json.dumps(result, ensure_ascii=False))
+                _save_message(db, session.id, "tool", {
+                    "tool_call_id": call["id"], "name": call["name"], "result": result_str,
+                })
+                messages.append({"role": "tool", "tool_call_id": call["id"], "content": result_str})
+                events.emit(db, session.id, "tool_result", {
+                    "name": call["name"], "result": result_str[:500],
+                })
+        else:
+            session.status = "idle"
+            _save_message(db, session.id, "assistant", {"text": resp["text"]})
+            events.emit(db, session.id, "message_done", {"text": resp["text"]})
+            return
+
+    # 步数耗尽：交代进展，不静默
+    session.status = "idle"
+    text = "本轮工具调用步数已达上限。以上为已完成的进展，请告诉我下一步如何继续。"
+    _save_message(db, session.id, "assistant", {"text": text})
+    events.emit(db, session.id, "message_done", {"text": text, "steps_exhausted": True})

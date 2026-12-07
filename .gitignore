@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/
+
+# 运行时数据（数据库、素材、产物）
+data/
+.env
+
+# 前端
+web/node_modules/
+web/dist/
+
+# 系统
+.DS_Store

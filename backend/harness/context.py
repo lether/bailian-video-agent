@@ -1,0 +1,142 @@
+"""上下文管理：分层组装 + 素材引用化 + 滚动压缩。目标主循环稳定 < 30K tokens。
+
+分层：System Prompt → Skills 摘要 → 项目注册表 → 历史(摘要+窗口) → 本轮输入。
+素材永不以 base64/长 URL 进上下文，一律 asset_id + 描述。
+"""
+from __future__ import annotations
+
+import json
+
+from sqlalchemy import select
+
+from .. import config
+from ..models import (
+    TERMINAL, Asset, Message, Shot, Storyboard, Task, jload,
+)
+from . import guardrails, skills
+
+SYSTEM_PROMPT = """你是 Bailian Video Manage Agent，一个基于阿里云百炼模型的视频创作与管理智能体。
+
+# 工作流规范
+1. 接到创作需求先判断类型：直接生成 / 完整成片 / 局部改稿 / 素材管理。缺关键信息（时长/比例/风格）最多澄清一轮。
+2. 完整成片流程：storyboard_create 产出分镜 → 向用户展示并等待确认（storyboard_confirm）→ 按需 generate_image 制作参考图 → 逐镜 generate_video → 任务完成后 review_video 核查 → compose_video 合成成片。
+3. 改稿只重生成受影响的镜头，其余复用既有产物。
+4. 生成是异步任务：提交后告知用户 task_id 与预估花费，不要假装已完成；用 task_status 查询进度。
+5. 引用素材一律用 asset_id；需要找素材用 asset_list 检索，不要凭空编造 ID。
+
+# 纪律
+- 计费工具（generate_image/generate_video）执行前系统会自动做预算与大额确认闸口；被挂起时等待用户确认，不要重复提交同一生成请求（幂等键会拦截）。
+- 领域知识按需 load_skill 加载（万相提示词规范 / 分镜工艺 / 百炼防坑），不要凭记忆猜模型参数。
+- 模型选择读 estimate_cost 返回的注册表信息：草稿用快速档，交付用标准/精品档；用户指定优先。
+- 内容审核拦截（CONTENT_BLOCKED）不得原参数重试，参考 Skill 的合规替代方案。
+- 回复用中文，简洁、面向创作者；关键节点（分镜确认/花费/失败）必须明确告知。"""
+
+
+def _registry_block(db, project) -> str:
+    committed = guardrails.committed_cents(db, project.id)
+    budget = "未设置" if project.budget_cents is None else f"{project.budget_cents / 100:.2f}元"
+    lines = [
+        "# 项目注册表",
+        f"项目: {project.name} ({project.id})",
+        f"预算: {budget} | 已花费: {project.spent_cents / 100:.2f}元 | 在途预估: {committed / 100:.2f}元",
+    ]
+    tasks = db.scalars(
+        select(Task).where(Task.project_id == project.id, Task.status.not_in(TERMINAL))
+        .order_by(Task.created_at.desc()).limit(10)
+    ).all()
+    if tasks:
+        lines.append("活跃任务: " + "; ".join(f"{t.id[:8]}({t.kind}/{t.model_id}/{t.status})" for t in tasks))
+    sb = db.scalars(
+        select(Storyboard).where(Storyboard.project_id == project.id)
+        .order_by(Storyboard.version.desc()).limit(1)
+    ).first()
+    if sb:
+        shots = db.scalars(select(Shot).where(Shot.storyboard_id == sb.id).order_by(Shot.idx)).all()
+        lines.append(f"当前分镜: {sb.id} v{sb.version} 状态={sb.status}")
+        for s in shots:
+            p = jload(s.params_json)
+            lines.append(
+                f"  镜{s.idx} [{s.id[:8]}] {s.status} {p.get('duration', '?')}s "
+                f"产物={s.chosen_asset_id[:8] if s.chosen_asset_id else '无'} | {s.prompt[:60]}"
+            )
+    assets = db.scalars(
+        select(Asset).where(Asset.project_id == project.id).order_by(Asset.created_at.desc()).limit(20)
+    ).all()
+    if assets:
+        lines.append("最近素材: " + "; ".join(
+            f"{a.id[:8]}({a.kind},{a.source}){a.description[:30]}" for a in assets))
+    return "\n".join(lines)
+
+
+def _history_messages(db, session_id: str) -> list[dict]:
+    rows = db.scalars(
+        select(Message).where(Message.session_id == session_id).order_by(Message.id)
+    ).all()
+    out: list[dict] = []
+    for m in rows:
+        c = jload(m.content_json)
+        if m.role == "user":
+            out.append({"role": "user", "content": c.get("text", "")})
+        elif m.role == "assistant":
+            msg: dict = {"role": "assistant", "content": c.get("text") or ""}
+            if c.get("tool_calls"):
+                msg["tool_calls"] = [
+                    {"id": tc["id"], "type": "function",
+                     "function": {"name": tc["name"], "arguments": tc["arguments"]}}
+                    for tc in c["tool_calls"]
+                ]
+            out.append(msg)
+        elif m.role == "tool":
+            out.append({"role": "tool", "tool_call_id": c["tool_call_id"],
+                        "content": c.get("result", "")})
+    return out
+
+
+def _sanitize_window(msgs: list[dict]) -> list[dict]:
+    """窗口截断后避免孤儿 tool 消息 / 无结果的 tool_calls。"""
+    while msgs and msgs[0]["role"] == "tool":
+        msgs.pop(0)
+    if msgs and msgs[0]["role"] == "assistant" and msgs[0].get("tool_calls"):
+        ids = {tc["id"] for tc in msgs[0]["tool_calls"]}
+        following = {m.get("tool_call_id") for m in msgs[1:] if m["role"] == "tool"}
+        if not ids.issubset(following):
+            msgs.pop(0)
+            return _sanitize_window(msgs)
+    return msgs
+
+
+def build(db, session, project) -> list[dict]:
+    system = "\n\n".join([
+        SYSTEM_PROMPT,
+        "# 可用 Skills（用 load_skill 加载全文）\n" + skills.summary(),
+        _registry_block(db, project),
+    ])
+    msgs = [{"role": "system", "content": system}]
+    if session.ctx_summary:
+        msgs.append({"role": "system", "content": "# 早前会话摘要\n" + session.ctx_summary})
+    history = _history_messages(db, session.id)
+    msgs += _sanitize_window(history[-config.HISTORY_WINDOW:])
+    return msgs
+
+
+async def maybe_compress(db, session):
+    """滚动压缩：历史超阈值时把窗口外的旧消息摘要写回 ctx_summary（原文保留可追溯）。"""
+    from ..providers import llm
+
+    rows = db.scalars(
+        select(Message).where(Message.session_id == session.id).order_by(Message.id)
+    ).all()
+    if len(rows) <= config.HISTORY_WINDOW * 2:
+        return
+    old = rows[:-config.HISTORY_WINDOW]
+    transcript = "\n".join(
+        f"{m.role}: {jload(m.content_json).get('text') or jload(m.content_json).get('result', '')[:200]}"
+        for m in old
+    )[:12000]
+    resp = await llm.chat(
+        [{"role": "system", "content": "把以下创作会话历史压缩为要点摘要：用户目标、已确认的决策、已产出素材/分镜、未决事项。300字内。"},
+         {"role": "user", "content": (session.ctx_summary + "\n" if session.ctx_summary else "") + transcript}],
+        model=config.default_model("fast"), stream=False,
+    )
+    session.ctx_summary = resp["text"][:2000]
+    db.flush()

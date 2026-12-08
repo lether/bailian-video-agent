@@ -1,8 +1,11 @@
-/* BV Agent 前端：零构建原生 JS。对话流(SSE) + 分镜/素材/任务/账本/Trace 面板。 */
+/* BV Studio 前端：零构建原生 JS。创作对话(SSE) + 预览舞台 + 分镜时间线 + 素材/任务/账本/Trace。 */
 "use strict";
 
 const $ = (s) => document.querySelector(s);
-const state = { mock: false, pid: null, sid: null, es: null, streamEl: null, busy: false, attachments: [] };
+const state = {
+  mock: false, pid: null, sid: null, es: null, streamEl: null, busy: false,
+  attachments: [], assets: [], sbId: null, stageId: null, autoStaged: null,
+};
 
 /* ---------- 基础工具 ---------- */
 const yuan = (c) => "¥" + ((c || 0) / 100).toFixed(2);
@@ -72,8 +75,10 @@ async function renderHistory() {
   $("#messages").innerHTML = "";
   const msgs = await api(`/api/sessions/${state.sid}/messages`);
   for (const m of msgs) {
-    if (m.role === "user") addBubble("user", m.content);
-    else if (m.role === "assistant") {
+    if (m.role === "user") {
+      if (m.system_event) addSys(m.content);  // 任务终态自动唤醒等系统事件，不冒充用户发言
+      else addBubble("user", m.content);
+    } else if (m.role === "assistant") {
       for (const tc of m.tool_calls || [])
         addChip(`🔧 <b>${esc(tc.name)}</b> <span>${esc(JSON.stringify(tc.arguments).slice(0, 80))}</span>`);
       if (m.content) addBubble("agent", m.content);
@@ -82,7 +87,7 @@ async function renderHistory() {
       addChip(`↳ 结果 <span>${esc((m.content || "").slice(0, 100))}</span>`, "result" + (isErr ? " error" : ""));
     }
   }
-  if (!msgs.length) addSys("描述你的创作需求开始，例如：生成一个 10 秒的产品宣传短片");
+  if (!msgs.length) addSys("给一个创意种子开始，例如：生成一个 10 秒的产品宣传短片");
 }
 
 /* ---------- SSE ---------- */
@@ -92,6 +97,10 @@ function connectSSE() {
   state.es = es;
 
   es.addEventListener("agent_token", (e) => { ensureStream().textContent += JSON.parse(e.data).text; scrollBottom(); });
+  es.addEventListener("user_message", (e) => {
+    const d = JSON.parse(e.data);
+    if (d.system_event) addSys(d.text);
+  });
   es.addEventListener("tool_call", (e) => {
     const d = JSON.parse(e.data);
     addChip(`🔧 <b>${esc(d.name)}</b> <span>${esc(JSON.stringify(d.arguments).slice(0, 100))}</span>`);
@@ -152,75 +161,119 @@ async function resolveConfirmation(approved) {
   } catch (err) { toast(err.message, "err"); }
 }
 
-/* ---------- 右侧面板 ---------- */
+/* ---------- 预览舞台 ---------- */
+function setStage(a) {
+  state.stageId = a.id;
+  state.autoStaged = a.id; // 手动/自动选中后，不再被自动切换覆盖
+  const url = `/api/assets/${a.id}/file`;
+  $("#stage-title").textContent = a.source === "composed" ? "🎬 成片预览" : (a.description || "素材预览");
+  const chips = [`${a.kind} · ${a.source}`];
+  if (a.duration_sec) chips.push(a.duration_sec.toFixed(1) + "s");
+  if (a.width) chips.push(`${a.width}×${a.height}`);
+  chips.push(shortId(a.id));
+  $("#stage-meta").innerHTML = chips.map((c) => `<span class="meta-chip">${esc(c)}</span>`).join("");
+  const dl = $("#stage-download");
+  dl.href = url;
+  dl.classList.remove("hidden");
+  $("#stage-body").innerHTML = a.kind === "video" ? `<video src="${url}" controls autoplay></video>`
+    : a.kind === "image" ? `<img src="${url}" />`
+    : `<audio src="${url}" controls></audio>`;
+  markActive();
+}
+
+function markActive() {
+  document.querySelectorAll(".asset-card").forEach((el) =>
+    el.classList.toggle("active", el.dataset.aid === state.stageId));
+  document.querySelectorAll(".shot-card").forEach((el) =>
+    el.classList.toggle("active", el.dataset.aid === state.stageId));
+}
+
+async function stageAsset(assetId) {
+  if (!assetId) { toast("该镜头还没有产物", ""); return; }
+  state.manualStage = true; // 手动选择后不再被自动上屏覆盖
+  let a = state.assets.find((x) => x.id === assetId);
+  if (!a) {
+    state.assets = await api(`/api/projects/${state.pid}/assets`);
+    a = state.assets.find((x) => x.id === assetId);
+  }
+  if (a) setStage(a);
+}
+
+/* ---------- 预算 / 分镜时间线 ---------- */
 async function refreshBudget() {
   const ov = await api(`/api/projects/${state.pid}/overview`);
   $("#budget-text").textContent = ov.budget_cents
     ? `${yuan(ov.spent_cents)} / ${yuan(ov.budget_cents)}`
     : `${yuan(ov.spent_cents)} / 不限`;
-  $("#budget-fill").style.width = ov.budget_cents ? Math.min(100, (ov.spent_cents / ov.budget_cents) * 100) + "%" : "0";
 }
 
 async function refreshStoryboard() {
   const sbs = await api(`/api/projects/${state.pid}/storyboards`);
-  const box = $("#panel-storyboard");
-  if (!sbs.length) { box.innerHTML = '<div class="empty">暂无分镜脚本<br>在对话中描述需求，Agent 会自动拆解</div>'; return; }
-  const sb = sbs[0];
-  let html = `<div class="sb-head"><b>${esc(sb.title || "分镜")} v${sb.version}</b>
-    <span class="sb-status ${sb.status}">${sb.status === "confirmed" ? "已确认" : "草稿"}</span>
-    ${sb.status === "draft" ? `<button class="btn" onclick="confirmStoryboard('${sb.storyboard_id}')">确认</button>` : ""}
-    <span style="margin-left:auto;color:var(--text2)">${yuan(sb.est_total_cents)}</span></div>`;
-  for (const s of sb.shots) {
-    const p = s.params || {};
-    const thumb = s.chosen_asset_id
-      ? `<img class="shot-thumb" src="/api/assets/${s.chosen_asset_id}/file?thumb=true" onclick="previewAsset('${s.chosen_asset_id}')" />` : "";
-    html += `<div class="shot-card">
-      <div class="shot-head"><span class="shot-idx">镜 ${s.idx}</span>
-        <span class="shot-status ${s.status === "done" ? "done" : ""}">${s.status === "done" ? "✓ 完成" : s.status}</span></div>
-      <div class="shot-prompt">${esc(s.prompt)}</div>
-      <div class="shot-meta">${p.mode || "t2v"} · ${p.duration || 5}s · ${p.resolution || "720P"}</div>${thumb}</div>`;
+  const track = $("#film-track");
+  const btn = $("#btn-confirm-sb");
+  if (!sbs.length) {
+    state.sbId = null;
+    btn.classList.add("hidden");
+    $("#film-status").textContent = "";
+    track.innerHTML = '<div class="film-empty">暂无分镜 · 在左侧描述需求后自动拆解</div>';
+    return;
   }
-  box.innerHTML = html;
+  const sb = sbs[0];
+  state.sbId = sb.storyboard_id;
+  const done = sb.shots.filter((s) => s.status === "done").length;
+  $("#film-status").textContent =
+    `${sb.title || "分镜"} v${sb.version} · ${sb.status === "confirmed" ? "已确认" : "草稿"} · ${done}/${sb.shots.length} 完成 · 预估 ${yuan(sb.est_total_cents)}`;
+  btn.classList.toggle("hidden", sb.status !== "draft");
+  track.innerHTML = sb.shots.map((s) => {
+    const dot = s.status === "done" ? "done" : s.status === "failed" ? "failed"
+      : s.status === "generating" ? "generating" : "pending";
+    const visual = s.chosen_asset_id
+      ? `<img class="shot-thumb" loading="lazy" src="/api/assets/${s.chosen_asset_id}/file?thumb=true" />`
+      : `<div class="shot-ph">${s.status === "generating" ? "⏳" : "🎬"}</div>`;
+    return `<div class="shot-card" data-aid="${s.chosen_asset_id || ""}" onclick="stageAsset('${s.chosen_asset_id || ""}')">${visual}
+      <div class="shot-info">
+        <div class="shot-top"><span class="shot-idx">镜 ${s.idx}</span><span class="sdot ${dot}" title="${esc(s.status)}"></span></div>
+        <div class="shot-prompt" title="${esc(s.prompt)}">${esc(s.prompt)}</div>
+      </div></div>`;
+  }).join("");
+  markActive();
 }
 
-async function confirmStoryboard(sbId) {
+async function confirmStoryboard() {
+  if (!state.sbId) return;
   try {
-    await jpost(`/api/storyboards/${sbId}/confirm`, {});
+    await jpost(`/api/storyboards/${state.sbId}/confirm`, {});
     toast("分镜已确认，发消息让 Agent 继续生成", "ok");
     refreshStoryboard();
   } catch (err) { toast(err.message, "err"); }
 }
 
+/* ---------- 右侧面板 ---------- */
 async function refreshAssets() {
   const assets = await api(`/api/projects/${state.pid}/assets`);
+  state.assets = assets;
   const grid = $("#assets-grid");
-  if (!assets.length) { grid.innerHTML = '<div class="empty" style="grid-column:1/-1">暂无素材<br>生成产物会自动归档到这里</div>'; return; }
-  grid.innerHTML = assets.map((a) => {
-    const visual = a.kind === "video" || a.kind === "image";
-    const thumb = visual && a.has_thumb
-      ? `<img class="asset-thumb" loading="lazy" src="/api/assets/${a.id}/file?thumb=true" />`
-      : `<div class="asset-icon">${a.kind === "video" ? "🎬" : a.kind === "image" ? "🖼" : "🎵"}</div>`;
-    return `<div class="asset-card" onclick="previewAsset('${a.id}')">${thumb}
-      <div class="asset-info"><span class="asset-kind">${a.kind}</span>${esc(a.description || a.source || a.id.slice(0, 8))}</div></div>`;
-  }).join("");
-}
-
-async function previewAsset(assetId) {
-  const assets = await api(`/api/projects/${state.pid}/assets`);
-  const a = assets.find((x) => x.id === assetId);
-  if (!a) return;
-  const url = `/api/assets/${a.id}/file`;
-  const content = a.kind === "video" ? `<video src="${url}" controls autoplay></video>`
-    : a.kind === "image" ? `<img src="${url}" />`
-    : `<audio src="${url}" controls></audio>`;
-  $("#modal-content").innerHTML = content;
-  $("#modal-meta").innerHTML = `<span>${a.kind} · ${a.source}</span>
-    ${a.duration_sec ? `<span>${a.duration_sec.toFixed(1)}s</span>` : ""}
-    ${a.width ? `<span>${a.width}×${a.height}</span>` : ""}
-    <span>${esc(a.description || "")}</span>
-    <a href="${url}" download>⬇ 下载</a>
-    <span style="opacity:.6">asset_id: ${a.id}</span>`;
-  $("#modal").classList.remove("hidden");
+  if (!assets.length) {
+    grid.innerHTML = '<div class="empty" style="grid-column:1/-1">暂无素材<br>生成产物会自动归档到这里</div>';
+  } else {
+    grid.innerHTML = assets.map((a) => {
+      const visual = a.kind === "video" || a.kind === "image";
+      const thumb = visual && a.has_thumb
+        ? `<img class="asset-thumb" loading="lazy" src="/api/assets/${a.id}/file?thumb=true" />`
+        : `<div class="asset-icon">${a.kind === "video" ? "🎬" : a.kind === "image" ? "🖼" : "🎵"}</div>`;
+      return `<div class="asset-card" data-aid="${a.id}" onclick="stageAsset('${a.id}')">${thumb}
+        <div class="asset-info"><span class="asset-kind">${a.kind}</span>${esc(a.description || a.source || shortId(a.id))}</div></div>`;
+    }).join("");
+  }
+  // 舞台为空时自动上屏；新成片产出且用户未手动选片时自动切到成片
+  const composed = assets.find((a) => a.source === "composed");
+  if (!state.stageId) {
+    const target = composed || assets.find((a) => a.kind === "video" || a.kind === "image");
+    if (target) setStage(target);
+  } else if (composed && !state.manualStage && state.autoStaged !== composed.id) {
+    setStage(composed);
+  }
+  markActive();
 }
 
 async function refreshTasks() {
@@ -233,7 +286,7 @@ async function refreshTasks() {
       <span class="task-status st-${t.status}">${t.status}</span></div>
     <div class="task-meta"><span>${esc(t.model_id)}</span><span>预估 ${yuan(t.cost_est_cents)}</span>
       ${t.cost_actual_cents ? `<span>实际 ${yuan(t.cost_actual_cents)}</span>` : ""}
-      ${ACTIVE.includes(t.status) ? `<button class="btn btn-danger" style="padding:2px 8px;font-size:11px" onclick="cancelTask('${t.id}')">取消</button>` : ""}</div>
+      ${ACTIVE.includes(t.status) ? `<button class="btn btn-danger btn-mini" onclick="cancelTask('${t.id}')">取消</button>` : ""}</div>
     ${t.error_code ? `<div class="task-err">${esc(t.error_code)}: ${esc(t.error_msg || "")}</div>` : ""}</div>`).join("");
 }
 
@@ -288,6 +341,12 @@ async function selectProject(pid) {
   if (sessions.length) state.sid = sessions[0].session_id;
   else state.sid = (await jpost(`/api/projects/${pid}/sessions`, { title: "创作会话" })).session_id;
   state.busy = false;
+  state.stageId = null; state.autoStaged = null; state.manualStage = false;
+  $("#stage-body").innerHTML = $("#stage-empty-tpl").innerHTML;
+  $("#stage-title").textContent = "预览舞台";
+  $("#stage-meta").innerHTML = "";
+  $("#stage-download").classList.add("hidden");
+  bindSeedChips();
   $("#confirm-banner").classList.add("hidden");
   await renderHistory();
   connectSSE();
@@ -326,7 +385,19 @@ async function uploadAsset(file) {
 }
 
 /* ---------- 初始化与事件绑定 ---------- */
+function bindSeedChips() {
+  document.querySelectorAll(".seed-chips .chip").forEach((c) => {
+    c.onclick = () => { $("#input").value = c.dataset.seed; $("#input").focus(); };
+  });
+}
+
 async function init() {
+  // 缓存舞台空态模板（切换项目时还原）
+  const tpl = document.createElement("template");
+  tpl.id = "stage-empty-tpl";
+  tpl.innerHTML = $("#stage-body").innerHTML;
+  document.body.appendChild(tpl);
+
   const cfg = await api("/api/config");
   state.mock = cfg.mock;
   if (cfg.mock) $("#mock-badge").classList.remove("hidden");
@@ -339,9 +410,8 @@ async function init() {
   $("#btn-reject").onclick = () => resolveConfirmation(false);
   $("#btn-new-project").onclick = newProject;
   $("#btn-new-session").onclick = newSession;
+  $("#btn-confirm-sb").onclick = confirmStoryboard;
   $("#project-select").onchange = (e) => selectProject(e.target.value);
-  $("#modal-close").onclick = () => { $("#modal").classList.add("hidden"); $("#modal-content").innerHTML = ""; };
-  $("#modal").onclick = (e) => { if (e.target.id === "modal") $("#modal-close").onclick(); };
 
   $("#attach-input").onchange = (e) => {
     state.attachments = Array.from(e.target.files);
@@ -359,6 +429,7 @@ async function init() {
     };
   });
 
+  bindSeedChips();
   await loadProjects();
 }
 

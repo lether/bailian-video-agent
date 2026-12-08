@@ -3,23 +3,33 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Bailian Video Manage Agent</title>
+  <title>BV Studio · 百炼视频创作台</title>
   <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
+  <div class="bg-blobs" aria-hidden="true"></div>
+
   <header class="topbar">
-    <div class="brand">🎬 <span>BV Agent</span><small>百炼视频管理创作智能体</small></div>
+    <div class="brand">
+      <div class="brand-mark">🌱</div>
+      <div class="brand-text">
+        <b>BV Studio</b>
+        <small>Give it a seed. Grow into a film.</small>
+      </div>
+    </div>
     <span id="mock-badge" class="badge badge-mock hidden">MOCK 占位模式</span>
     <div class="topbar-right">
+      <div class="budget-pill" id="budget-pill" title="项目预算"><span class="dot"></span><span id="budget-text">-</span></div>
       <select id="project-select" title="切换项目"></select>
-      <button id="btn-new-project" class="btn">＋ 项目</button>
       <button id="btn-new-session" class="btn">＋ 会话</button>
+      <button id="btn-new-project" class="btn btn-primary">＋ 创建新项目</button>
     </div>
   </header>
 
   <main class="layout">
-    <!-- 对话区 -->
-    <section class="chat">
+    <!-- 左：创作对话 -->
+    <section class="chat glass">
+      <div class="col-head"><b>创作对话</b><span class="col-sub">Agent 规划 · 生成 · 核查 · 合成</span></div>
       <div id="messages" class="messages"></div>
 
       <div id="confirm-banner" class="confirm-banner hidden">
@@ -28,37 +38,65 @@
           <p id="confirm-detail"></p>
         </div>
         <div class="confirm-actions">
-          <button id="btn-approve" class="btn btn-primary">批准执行</button>
+          <button id="btn-approve" class="btn btn-primary">批准</button>
           <button id="btn-reject" class="btn">拒绝</button>
         </div>
       </div>
 
       <div class="composer">
         <label class="attach" title="上传素材附件">📎<input type="file" id="attach-input" multiple hidden /></label>
-        <textarea id="input" rows="2" placeholder="描述你的创作需求，例如：把这款凉鞋拍成买不起的奢侈品广告，15秒…（Enter 发送，Shift+Enter 换行）"></textarea>
-        <button id="btn-send" class="btn btn-primary">发送</button>
+        <textarea id="input" rows="2" placeholder="给一个创意种子…例如：把这款凉鞋拍成买不起的奢侈品广告，15秒"></textarea>
+        <button id="btn-send" class="btn btn-primary send">发送</button>
       </div>
       <div id="attach-list" class="attach-list"></div>
     </section>
 
-    <!-- 右侧面板 -->
-    <aside class="side">
-      <div class="budget-card">
-        <div class="budget-head"><span>项目预算</span><span id="budget-text">-</span></div>
-        <div class="budget-bar"><div id="budget-fill"></div></div>
+    <!-- 中：预览舞台 + 分镜时间线 -->
+    <section class="stage-col">
+      <div class="stage glass">
+        <div class="stage-head">
+          <b id="stage-title">预览舞台</b>
+          <div id="stage-meta" class="stage-meta"></div>
+          <a id="stage-download" class="btn btn-mini hidden" download>⬇ 下载</a>
+        </div>
+        <div class="stage-body" id="stage-body">
+          <div class="stage-empty">
+            <div class="seed">🌱</div>
+            <div class="slogan">Give it a seed. Grow into a film.</div>
+            <p>描述一个创意，Agent 会把它拆解成分镜、逐镜生成、核查并合成成片。<br>产物将在这里预览。</p>
+            <div class="seed-chips">
+              <button class="chip" data-seed="生成一个6秒的产品宣传短片"> 产品宣传短片</button>
+              <button class="chip" data-seed="把这张产品图变成奢侈品广告风格的视频">🖼 图生视频</button>
+              <button class="chip" data-seed="复刻参考视频的节奏，做一个我的版本">🎬 拉片复刻</button>
+            </div>
+          </div>
+        </div>
       </div>
+
+      <div class="filmstrip glass">
+        <div class="film-head">
+          <b>分镜时间线</b>
+          <span id="film-status" class="film-status"></span>
+          <button id="btn-confirm-sb" class="btn btn-mini hidden">确认分镜</button>
+        </div>
+        <div class="film-track" id="film-track">
+          <div class="film-empty">暂无分镜 · 在左侧描述需求后自动拆解</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 右：资产与观测 -->
+    <aside class="side glass">
       <nav class="tabs">
-        <button class="tab active" data-tab="storyboard">分镜</button>
-        <button class="tab" data-tab="assets">素材</button>
+        <button class="tab active" data-tab="assets">素材</button>
         <button class="tab" data-tab="tasks">任务</button>
         <button class="tab" data-tab="ledger">账本</button>
         <button class="tab" data-tab="trace">Trace</button>
       </nav>
       <div class="panels">
-        <div id="panel-storyboard" class="panel active"></div>
-        <div id="panel-assets" class="panel">
+        <div id="panel-assets" class="panel active">
           <div class="panel-toolbar">
-            <button id="btn-upload" class="btn">⬆ 上传素材</button>
+            <button id="btn-upload" class="btn btn-mini">⬆ 上传素材</button>
             <input type="file" id="upload-input" hidden accept=".jpg,.jpeg,.png,.webp,.mp4,.mov,.webm,.mp3,.wav,.m4a" />
           </div>
           <div id="assets-grid" class="assets-grid"></div>
@@ -69,15 +107,6 @@
       </div>
     </aside>
   </main>
-
-  <!-- 素材预览 -->
-  <div id="modal" class="modal hidden">
-    <div class="modal-body">
-      <button id="modal-close" class="modal-close">✕</button>
-      <div id="modal-content"></div>
-      <div id="modal-meta" class="modal-meta"></div>
-    </div>
-  </div>
 
   <div id="toasts" class="toasts"></div>
   <script src="/app.js"></script>

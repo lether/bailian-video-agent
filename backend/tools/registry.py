@@ -45,7 +45,7 @@ def register(name: str, description: str, parameters: dict, handler):
 def _ensure_loaded():
     global _loaded
     if not _loaded:
-        from . import assets, compose, frames, generation, review, storyboard, subagent  # noqa: F401
+        from . import assets, compose, frames, generation, pipeline, review, storyboard, subagent  # noqa: F401
         _loaded = True
 
 
@@ -109,11 +109,11 @@ async def dispatch(db, session, call: dict, confirm_override: bool = False):
         return {"error": err}
     project = db.get(Project, session.project_id)
     ctx = ToolContext(db=db, project=project, session=session, confirm_override=confirm_override)
-    # Pre：策略钩子（权限层，与执行层分离）
+    # Pre：策略钩子（权限层，与执行层分离）；钩子可返回结构化错误 dict（如 missing_stage）
     for hook in _PRE_HOOKS:
         err = hook(ctx, name, args)
         if err:
-            return {"error": err}
+            return err if isinstance(err, dict) else {"error": err}
     # Execute：异常统一规范化为结构化错误（保留在上下文供模型学习，不静默吞掉）
     start = time.perf_counter()
     try:

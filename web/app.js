@@ -96,7 +96,7 @@ function connectSSE() {
   const es = new EventSource(`/api/sessions/${state.sid}/events`);
   state.es = es;
 
-  es.addEventListener("agent_token", (e) => { ensureStream().textContent += JSON.parse(e.data).text; scrollBottom(); });
+  es.addEventListener("agent_token", (e) => { ensureStream().textContent += (JSON.parse(e.data).text || ""); scrollBottom(); });
   es.addEventListener("user_message", (e) => {
     const d = JSON.parse(e.data);
     if (d.system_event) addSys(d.text);
@@ -215,7 +215,7 @@ async function refreshStoryboard() {
     state.sbId = null;
     btn.classList.add("hidden");
     $("#film-status").textContent = "";
-    track.innerHTML = '<div class="film-empty">暂无分镜 · 在左侧描述需求后自动拆解</div>';
+    track.innerHTML = '<div class="film-empty">暂无分镜 · 在右侧对话描述需求后自动拆解</div>';
     return;
   }
   const sb = sbs[0];

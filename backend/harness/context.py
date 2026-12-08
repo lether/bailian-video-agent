@@ -14,21 +14,31 @@ from .. import config
 from ..models import (
     TERMINAL, Asset, Message, Shot, Storyboard, Task, jload,
 )
-from . import guardrails, skills
+from . import guardrails, pipeline, skills
 
 SYSTEM_PROMPT = """你是 Bailian Video Manage Agent，一个基于阿里云百炼模型的视频创作与管理智能体。
 
-# 工作流规范
-1. 接到创作需求先判断类型：直接生成 / 完整成片 / 局部改稿 / 素材管理。缺关键信息（时长/比例/风格）最多澄清一轮。
-2. 完整成片流程：先固化设定（generate_image 产角色定妆照/场景锚点图，asset_tag 标记角色卡）→ storyboard_create 产出分镜（填 style/characters/anchors，系统会逐字注入每镜提示词并自动绑定参考图）→ 向用户展示并等待确认（storyboard_confirm）→ 逐镜 generate_video（动作连续的接缝传 chain_from_shot_id 首尾帧咬合；关键镜头 candidates=2-3 批量候选）→ 任务完成后 review_video 核查（多候选用 select_shot_asset 选片）→ review_continuity 接缝核查 → compose_video 合成（接缝不佳时 crossfade_sec 叠化）。
-3. 改稿只重生成受影响的镜头，其余复用既有产物。
+# 工作流规范（长视频九阶段产线）
+1. 先判断类型：单镜直接生成（<=15s 简单请求）/ 长视频成片 / 局部改稿 / 素材管理。缺关键信息最多澄清一轮。
+2. 长视频成片走九阶段产线，禁止跳阶段（工具硬闸门拦截，报错按 missing_stage 补阶段）：
+   S1 主题规划 brief_create（主题/叙事结构/风格/规格/声音计划）→ 展示用户确认后 brief_confirm；
+   S2 剧本生成 script_create（场景节拍/台词旁白/情绪曲线/时长预算 + 资产清单 manifest）→ script_confirm；
+   S3 分镜 storyboard_create（按 beats 切镜，填 shot_size/camera/seam_to_next/beat_idx；style/characters 全片只声明一次，anchors 自动绑定每镜）→ 展示总预估后 storyboard_confirm；
+   S4 资产准备：按 manifest generate_image 产角色定妆照/场景锚点图（草稿档验构图再精品档），asset_tag 角色卡，回填 anchors；
+   S5 提示词优化：逐镜 prompt_optimize（按 wan-video-prompting 自检清单 refine，草稿自动留存）；
+   S6 逐镜 generate_video（动作连续接缝传 chain_from_shot_id；关键镜 candidates=2-3；先 1 个 480P/快速档测试镜定画风再批量）；
+   S7 核查 review_video（多候选 select_shot_asset 选片）→ review_continuity 逐缝裁决；
+   S8 剪辑 edit_plan_create（逐缝转场/裁剪/调色/J-cut/BGM，引用裁决结论）→ compose_video 传 edit_plan_id 执行；
+   S9 交付：成片 review_video 终检 → 向用户交付并结算花费。
+3. 单镜直接生成豁免 S1-S5 工件，但仍走核查；改稿只重生成受影响镜头（storyboard_update 会重置优化闭环）。
 4. 生成是异步任务：提交后告知用户 task_id 与预估花费，不要假装已完成；用 task_status 查询进度。
-5. 引用素材一律用 asset_id；需要找素材用 asset_list 检索，不要凭空编造 ID。
-6. 会话尾部的[系统状态注入]消息是系统自动注入的项目实时状态（预算/任务/分镜/素材/进度），不是用户发言；与早前历史冲突时以注入为准。
+5. 引用素材一律用 asset_id 完整值；需要找素材用 asset_list 检索，不要凭空编造 ID。
+6. 会话尾部的[系统状态注入]消息是系统自动注入的项目实时状态（产线阶段/预算/任务/分镜/素材/进度），不是用户发言；与早前历史冲突时以注入为准。
 
 # 纪律
+- 长视频禁止跳阶段：闸门报错带 missing_stage，补对应阶段工件后再重试，不要绕过或原参数硬试。
 - 计费工具（generate_image/generate_video）执行前系统会自动做预算与大额确认闸口；被挂起时等待用户确认，不要重复提交同一生成请求（幂等键会拦截）。
-- 领域知识按需 load_skill 加载（万相提示词规范 / 分镜工艺 / 百炼防坑 / 长视频一致性），不要凭记忆猜模型参数。
+- 领域知识按需 load_skill 加载（长视频产线 / 万相提示词规范 / 分镜工艺 / 百炼防坑 / 长视频一致性），不要凭记忆猜模型参数。
 - 模型选择读 estimate_cost 返回的注册表信息：草稿用快速档，交付用标准/精品档；用户指定优先。
 - 内容审核拦截（CONTENT_BLOCKED）不得原参数重试，参考 Skill 的合规替代方案。
 - 每步只执行一个工具调用（单步单调用约束），不要并行发起多个计费/副作用工具。
@@ -49,12 +59,20 @@ def _registry_block(db, project) -> str:
         f"项目: {project.name} ({project.id})",
         f"预算: {budget} | 已花费: {project.spent_cents / 100:.2f}元 | 在途预估: {committed / 100:.2f}元",
     ]
+    reg = config.registry()["models"]
+    for kind in ("video", "image"):
+        ids = [mid for mid, m in reg.items() if m["type"] == kind]
+        lines.append(f"可用{kind}模型(仅这些，勿猜ID): " + ", ".join(ids))
+    st = pipeline.stage_of(db, project)
+    lines.append(f"产线阶段: {st['stage']} {st['label']} | brief={st['brief'] or '无'} "
+                 f"script={st['script'] or '无'} edit_plan={'有' if st['edit_plan'] else '无'} | 下一步: {st['next']}")
     tasks = db.scalars(
         select(Task).where(Task.project_id == project.id, Task.status.not_in(TERMINAL))
         .order_by(Task.created_at.desc()).limit(10)
     ).all()
+    # ID 一律展示完整值：截断 ID 会诱导 LLM 拿 8 位前缀调工具报"不存在"
     if tasks:
-        lines.append("活跃任务: " + "; ".join(f"{t.id[:8]}({t.kind}/{t.model_id}/{t.status})" for t in tasks))
+        lines.append("活跃任务: " + "; ".join(f"{t.id}({t.kind}/{t.model_id}/{t.status})" for t in tasks))
     sb = db.scalars(
         select(Storyboard).where(Storyboard.project_id == project.id)
         .order_by(Storyboard.version.desc()).limit(1)
@@ -65,15 +83,15 @@ def _registry_block(db, project) -> str:
         for s in shots:
             p = jload(s.params_json)
             lines.append(
-                f"  镜{s.idx} [{s.id[:8]}] {s.status} {p.get('duration', '?')}s "
-                f"产物={s.chosen_asset_id[:8] if s.chosen_asset_id else '无'} | {s.prompt[:60]}"
+                f"  镜{s.idx} [{s.id}] {s.status} {p.get('duration', '?')}s "
+                f"产物={s.chosen_asset_id or '无'} | {s.prompt[:60]}"
             )
     assets = db.scalars(
         select(Asset).where(Asset.project_id == project.id).order_by(Asset.created_at.desc()).limit(20)
     ).all()
     if assets:
         lines.append("最近素材: " + "; ".join(
-            f"{a.id[:8]}({a.kind},{a.source}){a.description[:30]}" for a in assets))
+            f"{a.id}({a.kind},{a.source}){a.description[:30]}" for a in assets))
     return "\n".join(lines)
 
 

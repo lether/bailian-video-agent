@@ -5,8 +5,8 @@ description: 万相视频提示词结构与写法、参数档位选择、i2v 首
 
 # 万相视频提示词与参数 Skill
 
-加载时机：写任何 generate_video / generate_image 提示词前。
-分工：拆镜与执行纪律见 storyboard-craft；长视频接缝治理见 long-video-consistency。
+加载时机：写任何 generate_video / generate_image 提示词前；S5 prompt_optimize 闭环必读。
+分工：拆镜与执行纪律见 storyboard-craft；长视频接缝治理见 long-video-consistency；产线地图见 longform-pipeline。
 
 ## 提示词结构（按顺序组织，一段自然语言）
 主体 + 场景 + 动作 + 运镜 + 光影 + 风格 + 声音要求
@@ -48,3 +48,12 @@ description: 万相视频提示词结构与写法、参数档位选择、i2v 首
 1. generate_image 产角色三视图（正/侧/背，同一光照服装）+ 面部特写定妆照。
 2. asset_tag 固化为"角色卡"，跨会话引用同一 asset_id。
 3. 写进 storyboard_create 的 anchors，每镜自动绑定；核查时作 review_video 的 ref_asset_id 身份比对基准。
+
+## prompt_optimize 自检清单（S5 闭环，逐镜过一遍再落优化稿）
+1. 结构完整：主体+场景+动作+运镜+光影+风格+声音，一段自然语言。
+2. 动作具体且平稳：写过程不写形容；高难度动作降级或拆镜。
+3. 运镜单步：一镜只一个受控运镜；大跨度拆多段 chain。
+4. 身份锁逐字：不手动复述角色外观（characters 自动注入）；光线描述与全局 style 不冲突。
+5. chain 镜只写两帧间过渡 + 尾帧目标声明；i2v 不重复主体外观。
+6. 采纳核查 suggestion：重生成优化稿必须体现 review_video 的修改建议（rationale 写明）。
+优化稿经 prompt_optimize 落库（草稿自动留存），optimized=True 才解锁生成。

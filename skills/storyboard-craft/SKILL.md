@@ -5,19 +5,19 @@ description: 需求到分镜的拆解、节奏与接缝预设、参考图清单�
 
 # 分镜工艺 Skill
 
-加载时机：接到完整成片/多镜头任务时。
-分工：提示词写法见 wan-video-prompting；一致性原理与逐缝裁决表见 long-video-consistency。
+加载时机：接到完整成片/多镜头任务时（S3 分镜阶段）。
+分工：产线地图与闸门见 longform-pipeline；提示词写法见 wan-video-prompting；一致性原理与逐缝裁决表见 long-video-consistency。
 
-## 拆解流程
-1. 明确交付规格：总时长 / 画幅比例 / 风格 / 有无对白配乐。缺失最多澄清一轮。
-2. 写一句话故事线（谁-在哪-做什么-情绪转折）。
-3. 按节奏切镜：15s ≈ 3–4 镜；30s ≈ 5–8 镜；广告前 3s 必须出钩子；每镜一个动作/信息点。
-4. 先固化设定：generate_image 产角色定妆照/场景锚点图 → asset_tag 标记角色卡（图片修改成本远低于视频）。
+## 拆解流程（ brief → script → 分镜，硬闸门保证顺序）
+1. 前置工件：brief 已确认（S1）、script 已确认（S2）；缺则闸门弹回 missing_stage。
+2. 按 script.beats 切镜：每 beat 1-2 镜，一镜一个动作/信息点；15s ≈ 3–4 镜；30s ≈ 5–8 镜；广告前 3s 必须出钩子。
+3. 每镜填产线字段：beat_idx（关联节拍）/ shot_size（远全中近特）/ camera（固定推拉摇移跟）/
+   seam_to_next（cut/chain/bridge/match 接缝预设）。
+4. 先固化设定（S4）：按 script.manifest generate_image 产定妆照/场景锚点图 → asset_tag 角色卡 → 回填 anchors。
 5. storyboard_create：填 style（全局风格/光线，全片只声明一次）、characters（角色外观逐字块）、
-   anchors（定妆图 asset_id，系统自动绑定每镜）；每镜含提示词/时长/模式/refs。
-6. 预设接缝：相邻镜头标注衔接方式——cut（换机位硬切）/ chain（动作未完，生成时传
-   chain_from_shot_id 尾帧咬合）/ bridge（场景无关，需桥接或叠化）。
-7. estimate_cost 总预估随分镜向用户展示，确认后执行。
+   anchors（系统自动绑定每镜）；每镜含提示词/时长/模式/refs。
+6. estimate_cost 总预估随分镜向用户展示，确认后执行（storyboard_confirm）。
+7. S5 逐镜 prompt_optimize 后才许生成（硬闸门）。
 
 ## 参考图清单设计
 - 主角：三视图合成图（正/侧/背，同一光照服装）+ 面部特写定妆照 → 角色卡。
@@ -31,9 +31,9 @@ description: 需求到分镜的拆解、节奏与接缝预设、参考图清单�
 2. 关键镜头 candidates=2–3；完成后逐个 review_video（传 ref_asset_id 做身份比对），
    select_shot_asset 选片——换产物后旧核查失效，必须复验。
 3. 不达标镜头：采纳核查 suggestion 改写提示词或换参考图重试（≤2 次）；原参数重试会被幂等拦截。
-4. 全部镜头通过后 review_continuity 接缝裁决；按 mode 修复（chain 重生成后镜 / bridge 叠化）。
-5. compose_video 合成；接缝不佳传 crossfade_sec 0.3–0.5；配乐自动响度归一。
-6. 改稿只动受影响镜头（storyboard_update），其余产物复用。
+4. 全部镜头通过后 review_continuity 接缝裁决；裁决结论写入 edit_plan_create 的 seams（S8）。
+5. compose_video 传 edit_plan_id 执行剪辑计划（逐缝转场/裁剪/调色/J-cut/BGM）；直接模式才用 crossfade_sec。
+6. 改稿只动受影响镜头（storyboard_update），其余产物复用；改稿镜头优化闭环重置需重新 prompt_optimize。
 
 ## 拉片复刻
 1. fetch_video_frames 解析原片结构与节奏。

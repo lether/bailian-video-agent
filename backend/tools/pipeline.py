@@ -1,0 +1,181 @@
+"""产线工件工具：brief / script / edit_plan 的创建与确认（S1/S2/S8）。
+
+工件是阶段的事实源：硬闸门（harness.pipeline）读工件状态拦截跳阶段；
+确认模式沿用 storyboard_confirm：LLM 在聊天获用户同意后调 confirm 工具。
+"""
+from __future__ import annotations
+
+from sqlalchemy import select
+
+from ..harness import pipeline
+from ..media import ffmpeg
+from ..models import Asset, Brief, EditPlan, Script, Shot, Storyboard, jdump, jload
+from . import registry
+
+COLOR_PRESETS = {
+    "neutral": "",
+    "warm": "eq=saturation=1.06:gamma_r=1.04:gamma_b=0.96",
+    "cool": "eq=saturation=1.02:gamma_r=0.96:gamma_b=1.05",
+    "film": "eq=contrast=1.06:saturation=0.92:gamma=0.98",
+}
+
+
+async def brief_create(ctx, args):
+    b = Brief(project_id=ctx.project.id, content_json=jdump(args["content"]))
+    ctx.db.add(b)
+    ctx.db.flush()
+    return {"brief_id": b.id, "status": b.status,
+            "note": "简报为草稿：向用户展示主题/叙事结构/规格/声音计划，获同意后 brief_confirm。"}
+
+
+async def brief_confirm(ctx, args):
+    b = ctx.db.get(Brief, args["brief_id"])
+    if b is None or b.project_id != ctx.project.id:
+        return {"error": f"简报不存在: {args['brief_id']}"}
+    b.status = "confirmed"
+    ctx.db.flush()
+    return {"ok": True, "brief_id": b.id, "status": b.status}
+
+
+async def script_create(ctx, args):
+    brief = ctx.db.get(Brief, args["brief_id"])
+    if brief is None or brief.project_id != ctx.project.id:
+        return {"error": f"简报不存在: {args['brief_id']}"}
+    beats = args["beats"]
+    total = sum(b.get("duration_sec", 0) for b in beats)
+    s = Script(project_id=ctx.project.id, brief_id=brief.id,
+               content_json=jdump({"beats": beats, "manifest": args.get("manifest", {}),
+                                   "total_duration_sec": total}))
+    ctx.db.add(s)
+    ctx.db.flush()
+    return {"script_id": s.id, "status": s.status, "beats": len(beats),
+            "total_duration_sec": total,
+            "note": "剧本为草稿：向用户展示节拍/台词/情绪曲线与资产清单，获同意后 script_confirm。"}
+
+
+async def script_confirm(ctx, args):
+    s = ctx.db.get(Script, args["script_id"])
+    if s is None or s.project_id != ctx.project.id:
+        return {"error": f"剧本不存在: {args['script_id']}"}
+    s.status = "confirmed"
+    ctx.db.flush()
+    return {"ok": True, "script_id": s.id, "status": s.status}
+
+
+async def edit_plan_create(ctx, args):
+    sb = ctx.db.get(Storyboard, args["storyboard_id"])
+    if sb is None or sb.project_id != ctx.project.id:
+        return {"error": f"分镜不存在: {args['storyboard_id']}"}
+    shots = ctx.db.scalars(select(Shot).where(Shot.storyboard_id == sb.id).order_by(Shot.idx)).all()
+    n = len(shots)
+    if n < 2:
+        return {"error": "镜头数不足 2，无需剪辑计划"}
+    seams = args["seams"]
+    expect = set(range(n - 1))
+    got = [s.get("after_idx") for s in seams]
+    if sorted(got) != sorted(expect):
+        return {"error": f"seams 必须覆盖全部 {n - 1} 条缝（after_idx 0..{n - 2}），当前: {got}"}
+    for s in seams:
+        if s.get("transition") not in ("cut", "xfade", "match"):
+            return {"error": f"缝 {s.get('after_idx')} transition 非法: {s.get('transition')}"}
+        if s["transition"] == "xfade" and not 0 < s.get("fade_sec", 0) <= 1:
+            return {"error": f"缝 {s.get('after_idx')} xfade 需 fade_sec ∈ (0, 1]"}
+    by_idx = {s.idx: s for s in shots}
+    for t in args.get("trims", []):
+        sh = by_idx.get(t.get("shot_idx"))
+        if sh is None or not sh.chosen_asset_id:
+            return {"error": f"trim 镜头 {t.get('shot_idx')} 不存在或尚无产物"}
+        a = ctx.db.get(Asset, sh.chosen_asset_id)
+        dur = await ffmpeg.probe_duration(a.path)
+        if not 0 <= t.get("in_sec", 0) < t.get("out_sec", dur) <= dur + 0.05:
+            return {"error": f"镜{sh.idx} trim 区间非法（素材时长 {dur:.2f}s）: {t}"}
+    preset = (args.get("color") or {}).get("preset", "neutral")
+    if preset not in COLOR_PRESETS:
+        return {"error": f"color.preset 非法: {preset}，可选 {list(COLOR_PRESETS)}"}
+    audio = args.get("audio") or {}
+    if audio.get("bgm_asset_id"):
+        au = ctx.db.get(Asset, audio["bgm_asset_id"])
+        if au is None or au.project_id != ctx.project.id or au.kind != "audio":
+            return {"error": "配乐素材不存在或不是本项目音频"}
+    plan = EditPlan(project_id=ctx.project.id, storyboard_id=sb.id,
+                    content_json=jdump({"seams": seams, "trims": args.get("trims", []),
+                                        "color": {"preset": preset}, "audio": audio}))
+    ctx.db.add(plan)
+    ctx.db.flush()
+    return {"edit_plan_id": plan.id, "seams": len(seams), "trims": len(args.get("trims", [])),
+            "color_preset": preset,
+            "note": "剪辑计划已入库：compose_video 传 edit_plan_id 执行逐缝转场/裁剪/调色/声音计划。"}
+
+
+async def pipeline_get(ctx, args):
+    kind = args.get("kind", "stage")
+    if kind == "stage":
+        return pipeline.stage_of(ctx.db, ctx.project)
+    if kind == "brief":
+        b = pipeline.latest_brief(ctx.db, ctx.project.id)
+        return {"error": "项目还没有简报"} if b is None else \
+            {"brief_id": b.id, "status": b.status, "content": jload(b.content_json)}
+    if kind == "script":
+        s = pipeline.latest_script(ctx.db, ctx.project.id)
+        return {"error": "项目还没有剧本"} if s is None else \
+            {"script_id": s.id, "status": s.status, "content": jload(s.content_json)}
+    sb = pipeline.latest_storyboard(ctx.db, ctx.project.id)
+    p = ctx.db.scalars(select(EditPlan).where(EditPlan.storyboard_id == sb.id)
+                       .order_by(EditPlan.created_at.desc()).limit(1)).first() if sb else None
+    return {"error": "项目还没有剪辑计划"} if p is None else \
+        {"edit_plan_id": p.id, "content": jload(p.content_json)}
+
+
+registry.register(
+    "brief_create", "S1 主题规划：产出创意简报（theme/logline/narrative_arc/style/audience/tone/"
+    "total_duration/aspect/audio_plan）。长视频产线起点，草稿需用户确认。",
+    {"type": "object", "properties": {
+        "content": {"type": "object", "description": "简报内容：theme, logline, narrative_arc, "
+                    "style, audience, tone, total_duration, aspect, audio_plan"},
+    }, "required": ["content"]},
+    brief_create,
+)
+registry.register(
+    "brief_confirm", "用户已同意创意简报：置 confirmed（剧本阶段前置）。",
+    {"type": "object", "properties": {"brief_id": {"type": "string"}}, "required": ["brief_id"]},
+    brief_confirm,
+)
+registry.register(
+    "script_create", "S2 剧本生成：按简报写场景节拍（scene/action/dialogue_or_narration/emotion/"
+    "duration_sec/shot_hints）与资产清单 manifest（characters/scenes/props）。草稿需用户确认。",
+    {"type": "object", "properties": {
+        "brief_id": {"type": "string"},
+        "beats": {"type": "array", "items": {"type": "object"}},
+        "manifest": {"type": "object", "description": "S4 资产清单：characters/scenes/props"},
+    }, "required": ["brief_id", "beats"]},
+    script_create,
+)
+registry.register(
+    "script_confirm", "用户已同意剧本：置 confirmed（分镜阶段前置）。",
+    {"type": "object", "properties": {"script_id": {"type": "string"}}, "required": ["script_id"]},
+    script_confirm,
+)
+registry.register(
+    "edit_plan_create", "S8 剪辑计划：逐缝转场 seams（after_idx/transition=cut|xfade|match/fade_sec/reason，"
+    "引用 review_continuity 裁决）、每镜裁剪 trims（shot_idx/in_sec/out_sec）、统一调色 color.preset、"
+    "声音 audio（bgm_asset_id/jcut_sec）。compose_video 的执行依据。",
+    {"type": "object", "properties": {
+        "storyboard_id": {"type": "string"},
+        "seams": {"type": "array", "items": {"type": "object"}},
+        "trims": {"type": "array", "items": {"type": "object"}},
+        "color": {"type": "object", "properties": {
+            "preset": {"type": "string", "enum": ["neutral", "warm", "cool", "film"]}}},
+        "audio": {"type": "object", "properties": {
+            "bgm_asset_id": {"type": "string"}, "jcut_sec": {"type": "number", "minimum": 0, "maximum": 2}}},
+    }, "required": ["storyboard_id", "seams"]},
+    edit_plan_create,
+)
+registry.register(
+    "pipeline_get", "读产线工件：kind=stage（阶段与下一步）/brief/script/edit_plan（全文）。",
+    {"type": "object", "properties": {
+        "kind": {"type": "string", "enum": ["stage", "brief", "script", "edit_plan"]}},
+    },
+    pipeline_get,
+)
+
+pipeline.register_gates()

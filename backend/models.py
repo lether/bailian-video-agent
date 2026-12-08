@@ -106,6 +106,39 @@ class Shot(Base):
     status: Mapped[str] = mapped_column(String(20), default="pending")  # pending/generating/done/failed
     attempts: Mapped[int] = mapped_column(Integer, default=0)
     last_review_json: Mapped[str] = mapped_column(Text, default="{}")  # 最近核查结论（compose 闸门依据）
+    optimized: Mapped[bool] = mapped_column(default=False)  # 提示词优化闭环（长视频生成硬闸门）
+    prompt_draft: Mapped[Optional[str]] = mapped_column(Text, nullable=True)  # 优化前草稿（可恢复）
+
+
+class Brief(Base):
+    """S1 主题规划工件：创意简报（叙事结构/风格/规格/声音计划）。"""
+    __tablename__ = "briefs"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), index=True)
+    status: Mapped[str] = mapped_column(String(20), default="draft")  # draft/confirmed
+    content_json: Mapped[str] = mapped_column(Text, default="{}")
+    created_at: Mapped[float] = mapped_column(Float, default=_now)
+
+
+class Script(Base):
+    """S2 剧本工件：场景节拍/台词旁白/情绪曲线/时长预算 + S4 资产清单。"""
+    __tablename__ = "scripts"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), index=True)
+    brief_id: Mapped[str] = mapped_column(String(36))
+    status: Mapped[str] = mapped_column(String(20), default="draft")  # draft/confirmed
+    content_json: Mapped[str] = mapped_column(Text, default="{}")
+    created_at: Mapped[float] = mapped_column(Float, default=_now)
+
+
+class EditPlan(Base):
+    """S8 剪辑工件：逐缝转场/裁剪节奏/统一调色/声音计划（compose v2 执行依据）。"""
+    __tablename__ = "edit_plans"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), index=True)
+    storyboard_id: Mapped[str] = mapped_column(String(36), index=True)
+    content_json: Mapped[str] = mapped_column(Text, default="{}")
+    created_at: Mapped[float] = mapped_column(Float, default=_now)
 
 
 class Asset(Base):

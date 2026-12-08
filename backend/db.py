@@ -44,6 +44,8 @@ _MIGRATIONS = [
     ("projects", "progress_md", "TEXT DEFAULT ''"),
     ("sessions", "tokens_used", "INTEGER DEFAULT 0"),
     ("shots", "last_review_json", "TEXT DEFAULT '{}'"),
+    ("shots", "optimized", "BOOLEAN DEFAULT 0"),
+    ("shots", "prompt_draft", "TEXT"),
 ]
 
 

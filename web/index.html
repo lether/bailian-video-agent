@@ -27,29 +27,27 @@
   </header>
 
   <main class="layout">
-    <!-- 左：创作对话 -->
-    <section class="chat glass">
-      <div class="col-head"><b>创作对话</b><span class="col-sub">Agent 规划 · 生成 · 核查 · 合成</span></div>
-      <div id="messages" class="messages"></div>
-
-      <div id="confirm-banner" class="confirm-banner hidden">
-        <div class="confirm-text">
-          <strong>⚠️ 需要你的确认</strong>
-          <p id="confirm-detail"></p>
+    <!-- 左：资产与观测 -->
+    <aside class="side glass">
+      <nav class="tabs">
+        <button class="tab active" data-tab="assets">素材</button>
+        <button class="tab" data-tab="tasks">任务</button>
+        <button class="tab" data-tab="ledger">账本</button>
+        <button class="tab" data-tab="trace">Trace</button>
+      </nav>
+      <div class="panels">
+        <div id="panel-assets" class="panel active">
+          <div class="panel-toolbar">
+            <button id="btn-upload" class="btn btn-mini">⬆ 上传素材</button>
+            <input type="file" id="upload-input" hidden accept=".jpg,.jpeg,.png,.webp,.mp4,.mov,.webm,.mp3,.wav,.m4a" />
+          </div>
+          <div id="assets-grid" class="assets-grid"></div>
         </div>
-        <div class="confirm-actions">
-          <button id="btn-approve" class="btn btn-primary">批准</button>
-          <button id="btn-reject" class="btn">拒绝</button>
-        </div>
+        <div id="panel-tasks" class="panel"></div>
+        <div id="panel-ledger" class="panel"></div>
+        <div id="panel-trace" class="panel"></div>
       </div>
-
-      <div class="composer">
-        <label class="attach" title="上传素材附件">📎<input type="file" id="attach-input" multiple hidden /></label>
-        <textarea id="input" rows="2" placeholder="给一个创意种子…例如：把这款凉鞋拍成买不起的奢侈品广告，15秒"></textarea>
-        <button id="btn-send" class="btn btn-primary send">发送</button>
-      </div>
-      <div id="attach-list" class="attach-list"></div>
-    </section>
+    </aside>
 
     <!-- 中：预览舞台 + 分镜时间线 -->
     <section class="stage-col">
@@ -80,32 +78,34 @@
           <button id="btn-confirm-sb" class="btn btn-mini hidden">确认分镜</button>
         </div>
         <div class="film-track" id="film-track">
-          <div class="film-empty">暂无分镜 · 在左侧描述需求后自动拆解</div>
+          <div class="film-empty">暂无分镜 · 在右侧对话描述需求后自动拆解</div>
         </div>
       </div>
     </section>
 
-    <!-- 右：资产与观测 -->
-    <aside class="side glass">
-      <nav class="tabs">
-        <button class="tab active" data-tab="assets">素材</button>
-        <button class="tab" data-tab="tasks">任务</button>
-        <button class="tab" data-tab="ledger">账本</button>
-        <button class="tab" data-tab="trace">Trace</button>
-      </nav>
-      <div class="panels">
-        <div id="panel-assets" class="panel active">
-          <div class="panel-toolbar">
-            <button id="btn-upload" class="btn btn-mini">⬆ 上传素材</button>
-            <input type="file" id="upload-input" hidden accept=".jpg,.jpeg,.png,.webp,.mp4,.mov,.webm,.mp3,.wav,.m4a" />
-          </div>
-          <div id="assets-grid" class="assets-grid"></div>
+    <!-- 右：创作对话 -->
+    <section class="chat glass">
+      <div class="col-head"><b>创作对话</b><span class="col-sub">Agent 规划 · 生成 · 核查 · 合成</span></div>
+      <div id="messages" class="messages"></div>
+
+      <div id="confirm-banner" class="confirm-banner hidden">
+        <div class="confirm-text">
+          <strong>⚠️ 需要你的确认</strong>
+          <p id="confirm-detail"></p>
         </div>
-        <div id="panel-tasks" class="panel"></div>
-        <div id="panel-ledger" class="panel"></div>
-        <div id="panel-trace" class="panel"></div>
+        <div class="confirm-actions">
+          <button id="btn-approve" class="btn btn-primary">批准</button>
+          <button id="btn-reject" class="btn">拒绝</button>
+        </div>
       </div>
-    </aside>
+
+      <div class="composer">
+        <label class="attach" title="上传素材附件">📎<input type="file" id="attach-input" multiple hidden /></label>
+        <textarea id="input" rows="2" placeholder="给一个创意种子…例如：把这款凉鞋拍成买不起的奢侈品广告，15秒"></textarea>
+        <button id="btn-send" class="btn btn-primary send">发送</button>
+      </div>
+      <div id="attach-list" class="attach-list"></div>
+    </section>
   </main>
 
   <div id="toasts" class="toasts"></div>

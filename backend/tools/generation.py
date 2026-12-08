@@ -64,11 +64,17 @@ async def estimate_cost(ctx, args):
         kind = it.get("kind", "video")
         if kind == "video":
             model = it.get("model") or config.default_model("video")
-            est = config.estimate_video_cost_cents(model, it.get("duration", 5), it.get("resolution", "720P"))
+            try:
+                est = config.estimate_video_cost_cents(model, it.get("duration", 5), it.get("resolution", "720P"))
+            except KeyError:
+                return _unknown_model_error(model, "video")
         else:
             model = it.get("model") or config.default_model("image")
-            est = config.estimate_image_cost_cents(model, it.get("n", 1))
-        items_out.append({**it, "model": model, "est_cents": est})
+            try:
+                est = config.estimate_image_cost_cents(model, it.get("n", 1))
+            except KeyError:
+                return _unknown_model_error(model, "image")
+        items_out.append({**it, "model": model, "est_cents": est, "est_yuan": round(est / 100, 2)})
         total += est
     models_info = [
         {"id": mid, "type": m["type"], "capabilities": m.get("capabilities"),
@@ -77,12 +83,19 @@ async def estimate_cost(ctx, args):
          "price_per_image_cents": m.get("price_per_image_cents")}
         for mid, m in config.registry()["models"].items() if m["type"] in ("video", "image")
     ]
-    return {"items": items_out, "total_est_cents": total,
+    return {"items": items_out, "total_est_cents": total, "total_est_yuan": round(total / 100, 2),
             "budget_cents": ctx.project.budget_cents,
             "spent_cents": ctx.project.spent_cents,
             "committed_cents": guardrails.committed_cents(ctx.db, ctx.project.id),
             "available_models": models_info,
-            "note": "预估含 10% 余量，实际以账本为准。"}
+            "note": "金额字段 *_cents 单位为分（1元=100分），*_yuan 已换算为元；向用户报价一律用 *_yuan。预估含 10% 余量，实际以账本为准。"}
+
+
+def _unknown_model_error(model: str, kind: str) -> dict:
+    """未注册模型：错误附可用清单，让 LLM 下一步自纠（不要凭记忆猜模型 ID）。"""
+    avail = [mid for mid, m in config.registry()["models"].items() if m["type"] == kind]
+    return {"error": f"模型未注册: {model}。请从可用 {kind} 模型中选择：{avail}",
+            "available_models": avail}
 
 
 async def generate_video(ctx, args):
@@ -199,7 +212,7 @@ async def generate_video(ctx, args):
                 break
             if existing.status not in TERMINAL or existing.status == ARCHIVED:
                 return {"task_id": existing.id, "status": existing.status, "deduplicated": True,
-                        "est_cents": existing.cost_est_cents,
+                        "est_cents": existing.cost_est_cents, "est_yuan": round(existing.cost_est_cents / 100, 2),
                         "note": "相同生成请求已存在（幂等拦截），不会重复扣费。"}
             att += 1  # 失败终态：允许新一次尝试
         tasks.append(_create_task(ctx, "video", model, params, est, key,
@@ -209,8 +222,8 @@ async def generate_video(ctx, args):
         shot.attempts = attempt + 1
         ctx.db.flush()
     return {"task_id": tasks[0].id, "task_ids": [t.id for t in tasks], "status": tasks[0].status,
-            "candidates": candidates, "est_cents": est_total, "model": model,
-            "note": "异步任务已入队，通常 1-5 分钟完成。完成后产物自动归档，用 task_status 查询进度；"
+            "candidates": candidates, "est_cents": est_total, "est_yuan": round(est_total / 100, 2), "model": model,
+            "note": "异步任务已入队，通常 1-5 分钟完成。est_cents 单位为分，向用户报价用 est_yuan（元）。完成后产物自动归档，用 task_status 查询进度；"
                     "多候选全部完成后用 review_video 逐个核查、select_shot_asset 选片。"}
 
 
@@ -241,11 +254,12 @@ async def generate_image(ctx, args):
             break
         if existing.status not in TERMINAL or existing.status == ARCHIVED:
             return {"task_id": existing.id, "status": existing.status, "deduplicated": True,
-                    "est_cents": existing.cost_est_cents, "note": "相同生成请求已存在（幂等拦截）。"}
+                    "est_cents": existing.cost_est_cents, "est_yuan": round(existing.cost_est_cents / 100, 2),
+                    "note": "相同生成请求已存在（幂等拦截）。"}
         attempt += 1
     t = _create_task(ctx, "image", model, params, est, key, None, args.get("description", args["prompt"][:80]))
-    return {"task_id": t.id, "status": t.status, "est_cents": est, "model": model,
-            "note": "异步任务已入队，完成后自动归档为素材。"}
+    return {"task_id": t.id, "status": t.status, "est_cents": est, "est_yuan": round(est / 100, 2), "model": model,
+            "note": "异步任务已入队，完成后自动归档为素材。est_cents 单位为分，向用户报价用 est_yuan（元）。"}
 
 
 async def task_status(ctx, args):
@@ -255,6 +269,7 @@ async def task_status(ctx, args):
     return {"task_id": t.id, "status": t.status, "kind": t.kind, "model_id": t.model_id,
             "shot_id": t.shot_id, "result_asset_id": t.result_asset_id,
             "cost_est_cents": t.cost_est_cents, "cost_actual_cents": t.cost_actual_cents,
+            "cost_actual_yuan": round(t.cost_actual_cents / 100, 2) if t.cost_actual_cents is not None else None,
             "error_code": t.error_code, "error_msg": t.error_msg}
 
 

@@ -12,6 +12,7 @@ from sqlalchemy import select
 from ..models import (
     TERMINAL, Asset, Message, Shot, Storyboard, Task, jload,
 )
+from . import pipeline
 
 
 def render(db, project, session) -> str:
@@ -47,6 +48,8 @@ def render(db, project, session) -> str:
     ).all()
     if active:
         lines.append("在途任务: " + "; ".join(f"{t.id[:8]}({t.kind}/{t.status})" for t in active))
+    st = pipeline.stage_of(db, project)
+    lines.append(f"产线阶段: {st['stage']} {st['label']}")
     if session.status == "awaiting_confirmation":
         pending = jload(session.pending_json, {})
         lines.append(f"待用户确认: {pending.get('reason')}（{pending.get('call', {}).get('name')}）")
@@ -55,14 +58,8 @@ def render(db, project, session) -> str:
         nxt = "等待用户确认挂起事项"
     elif active:
         nxt = "等待在途任务完成后 task_status 推进"
-    elif unreviewed:
-        nxt = f"对镜头 {unreviewed} 执行 review_video 核查"
-    elif pending_shots:
-        nxt = f"生成镜头 {pending_shots}"
-    elif sb and sb.status != "done":
-        nxt = "compose_video 合成成片"
     else:
-        nxt = "空闲，等待用户新需求"
+        nxt = st["next"]
     lines.append(f"下一步建议: {nxt}")
     return "\n".join(lines)
 

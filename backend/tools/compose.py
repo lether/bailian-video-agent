@@ -9,8 +9,9 @@ from .. import config
 from ..engine import archive
 from ..harness.guardrails import ConfirmationRequired
 from ..media import ffmpeg
-from ..models import Asset, Shot, Storyboard, jload
+from ..models import Asset, EditPlan, Shot, Storyboard, jload
 from . import registry
+from .pipeline import COLOR_PRESETS
 
 
 async def compose_video(ctx, args):
@@ -20,7 +21,7 @@ async def compose_video(ctx, args):
     shots = ctx.db.scalars(select(Shot).where(Shot.storyboard_id == sb.id).order_by(Shot.idx)).all()
     if not shots:
         return {"error": "分镜为空"}
-    clips, missing = [], []
+    clips, missing, picked = [], [], []
     for s in shots:
         if not s.chosen_asset_id:
             missing.append(s.idx)
@@ -30,6 +31,7 @@ async def compose_video(ctx, args):
             missing.append(s.idx)
             continue
         clips.append(a.path)
+        picked.append((s, a))
     if missing:
         return {"error": f"以下镜头尚无可用产物，请先生成: {missing}"}
 
@@ -52,10 +54,40 @@ async def compose_video(ctx, args):
             return {"error": "配乐素材不存在或不是音频"}
         audio_path = au.path
 
+    plan = None
+    if args.get("edit_plan_id"):
+        plan = ctx.db.get(EditPlan, args["edit_plan_id"])
+        if plan is None or plan.project_id != ctx.project.id or plan.storyboard_id != sb.id:
+            return {"error": f"剪辑计划不存在或不属于本分镜: {args['edit_plan_id']}"}
+
     out = config.ASSETS_DIR / ctx.project.id / f"composed_{uuid.uuid4().hex}.mp4"
-    fade = max(0.0, min(float(args.get("crossfade_sec", 0)), 1.0))
-    await ffmpeg.concat(clips, out, audio_path=audio_path,
-                        resolution=args.get("resolution", "720P"), fade=fade)
+    plan_note = ""
+    if plan is not None:
+        # 剪辑计划执行：逐缝转场 / 每镜 trim / 统一调色 / J-cut + BGM
+        pc = jload(plan.content_json)
+        trims = {t["shot_idx"]: t for t in pc.get("trims", [])}
+        plan_clips = [{"path": a.path, "in_sec": trims.get(s.idx, {}).get("in_sec", 0),
+                       "out_sec": trims.get(s.idx, {}).get("out_sec")} for s, a in picked]
+        audio = pc.get("audio") or {}
+        bgm = None
+        if audio.get("bgm_asset_id"):
+            au = ctx.db.get(Asset, audio["bgm_asset_id"])
+            bgm = au.path if au is not None else None
+        preset = (pc.get("color") or {}).get("preset", "neutral")
+        await ffmpeg.concat_plan(
+            plan_clips, pc.get("seams", []), out,
+            resolution=args.get("resolution", "720P"),
+            color_eq=COLOR_PRESETS.get(preset, ""),
+            bgm_path=bgm, jcut_sec=float(audio.get("jcut_sec", 0)))
+        plan_note = (f"已执行剪辑计划：逐缝转场 {len(pc.get('seams', []))} 缝、"
+                     f"裁剪 {len(trims)} 镜、调色 {preset}"
+                     + ("、J-cut 声音先铺" if audio.get("jcut_sec") else "")
+                     + ("、BGM 混音" if bgm else "") + "。")
+    else:
+        fade = max(0.0, min(float(args.get("crossfade_sec", 0)), 1.0))
+        await ffmpeg.concat(clips, out, audio_path=audio_path,
+                            resolution=args.get("resolution", "720P"), fade=fade)
+        plan_note = "接缝已叠化处理，配乐已响度归一。" if fade > 0 else ""
     try:
         info = await ffmpeg.probe_info(out)
     except Exception:
@@ -69,16 +101,17 @@ async def compose_video(ctx, args):
     sb.status = "done"
     ctx.db.flush()
     return {"asset_id": asset.id, "path": str(out), "shots": len(clips),
-            "crossfade_sec": fade,
-            "note": "成片已入库，可在素材面板播放/下载。" +
-                    ("接缝已叠化处理，配乐已响度归一。" if fade > 0 else "")}
+            "edit_plan_id": plan.id if plan else None,
+            "note": "成片已入库，可在素材面板播放/下载。" + plan_note}
 
 
 registry.register(
-    "compose_video", "按分镜顺序把各镜头已选产物拼接为成片（可配乐/叠化转场），输出 MP4 并入库。配乐自动响度归一。",
+    "compose_video", "按分镜顺序把各镜头已选产物拼接为成片，输出 MP4 并入库。"
+    "长视频传 edit_plan_id 执行剪辑计划（逐缝转场/裁剪/调色/J-cut/BGM）；直接模式可配乐/全局叠化。",
     {"type": "object", "properties": {
         "storyboard_id": {"type": "string"},
-        "audio_asset_id": {"type": "string", "description": "配乐音频素材"},
+        "edit_plan_id": {"type": "string", "description": "剪辑计划 ID（长视频必传，执行逐缝转场/裁剪/调色/声音计划）"},
+        "audio_asset_id": {"type": "string", "description": "配乐音频素材（直接模式）"},
         "resolution": {"type": "string", "enum": ["480P", "720P", "1080P"]},
         "crossfade_sec": {"type": "number", "minimum": 0, "maximum": 1,
                           "description": "接缝叠化秒数，0=硬切（默认）；接缝核查建议 bridge 时用 0.3-0.5"},

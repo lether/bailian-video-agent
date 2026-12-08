@@ -9,8 +9,8 @@ from sqlalchemy import select
 
 from backend import config
 from backend.engine.worker import TaskEngine
-from backend.harness import context, loop
-from backend.models import Event, Ledger, Message, Task, jdump, jload
+from backend.harness import context, events, loop
+from backend.models import Asset, Event, Ledger, Message, Task, jdump, jload
 from backend.providers import llm
 from backend.tools import registry
 
@@ -27,6 +27,25 @@ async def test_stable_prefix_and_tail_state(db, project, session):
     assert m2[-1]["content"].startswith(context.STATE_PREFIX)  # 尾部状态注入
     assert "项目注册表" in m2[-1]["content"]
     assert m2[:len(m1) - 1] == m1[:-1]                      # 除尾部注入外前缀 append-only
+
+
+async def test_registry_shows_full_ids(db, project, session):
+    """真实运行回归：截断 8 位 ID 会诱导 LLM 拿前缀调工具报\"素材不存在\"。"""
+    a = Asset(project_id=project.id, kind="video", source="generated",
+              path="/tmp/fake.mp4", description="测试视频")
+    db.add(a)
+    db.flush()
+    block = context._registry_block(db, project)
+    assert a.id in block                                    # 素材全 ID
+    assert f"{a.id[:8]}(" not in block                      # 不再是截断前缀
+
+
+def test_sse_data_is_payload():
+    """真实运行回归：SSE data 包信封会使前端直读字段全为 undefined（满屏 undefined 气泡）。"""
+    raw = events.sse_format({"id": None, "type": "agent_token", "payload": {"text": "你好"}})
+    assert raw.startswith("event: agent_token\n")
+    data = json.loads(raw.split("data: ", 1)[1].strip())
+    assert data == {"text": "你好"}                          # 前端契约：data 即 payload
 
 
 def test_window_hysteresis():

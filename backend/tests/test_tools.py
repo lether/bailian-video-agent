@@ -79,6 +79,19 @@ async def test_estimate_cost(db, session, project):
     }))
     assert r["total_est_cents"] == r["items"][0]["est_cents"] + r["items"][1]["est_cents"]
     assert r["available_models"]
+    # 真实运行回归：LLM 曾把 66 分报成 0.066 元，元字段必须正确换算
+    assert r["total_est_yuan"] == round(r["total_est_cents"] / 100, 2)
+    for it in r["items"]:
+        assert it["est_yuan"] == round(it["est_cents"] / 100, 2)
+
+
+async def test_generate_returns_yuan(db, session, project):
+    r = await registry.dispatch(db, session, _call("generate_video", {
+        "prompt": "元换算测试", "duration": 2, "resolution": "480P"}))
+    assert "task_id" in r, r
+    assert r["est_yuan"] == round(r["est_cents"] / 100, 2)
+    r2 = await registry.dispatch(db, session, _call("generate_image", {"prompt": "元换算测试图"}))
+    assert r2["est_yuan"] == round(r2["est_cents"] / 100, 2)
 
 
 async def test_invalid_tool_args(db, session, project):

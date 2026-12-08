@@ -11,7 +11,8 @@ from . import registry
 def _shot_summary(s: Shot) -> dict:
     return {"shot_id": s.id, "idx": s.idx, "prompt": s.prompt,
             "params": jload(s.params_json), "refs": jload(s.refs_json, []),
-            "status": s.status, "chosen_asset_id": s.chosen_asset_id}
+            "status": s.status, "chosen_asset_id": s.chosen_asset_id,
+            "optimized": s.optimized}
 
 
 async def storyboard_create(ctx, args):
@@ -40,6 +41,10 @@ async def storyboard_create(ctx, args):
             "mode": shot.get("mode", "t2v"),
             "model": shot.get("model") or config.default_model("video"),
         }
+        # 产线字段透传：剧本节拍关联 / 景别 / 运镜 / 接缝预设
+        for k in ("beat_idx", "shot_size", "camera", "seam_to_next"):
+            if k in shot:
+                params[k] = shot[k]
         s = Shot(storyboard_id=sb.id, idx=i, prompt=shot["prompt"],
                  refs_json=jdump(shot.get("refs", [])), params_json=jdump(params))
         ctx.db.add(s)
@@ -70,6 +75,9 @@ async def storyboard_update(ctx, args):
             if k in u:
                 params[k] = u[k]
         changed = bool(u)
+        for k in ("beat_idx", "shot_size", "camera", "seam_to_next"):
+            if k in u:
+                params[k] = u[k]
         ns = Shot(
             storyboard_id=sb.id, idx=s.idx,
             prompt=u.get("prompt", s.prompt),
@@ -78,6 +86,9 @@ async def storyboard_update(ctx, args):
             # 未改动的镜头保留已选产物，改稿只重生成受影响镜头
             chosen_asset_id=None if changed else s.chosen_asset_id,
             status="pending" if changed else s.status,
+            # 提示词改动后优化闭环失效，需重新 prompt_optimize
+            optimized=False if changed else s.optimized,
+            prompt_draft=s.prompt_draft,
         )
         ctx.db.add(ns)
     ctx.db.flush()
@@ -127,6 +138,26 @@ async def storyboard_get(ctx, args):
             "spec": jload(sb.spec_json), "shots": [_shot_summary(s) for s in shots]}
 
 
+async def prompt_optimize(ctx, args):
+    """S5 提示词优化闭环：草稿落 prompt_draft 可恢复，优化稿置 optimized 解锁生成。"""
+    shot = ctx.db.get(Shot, args["shot_id"])
+    if shot is None:
+        return {"error": f"镜头不存在: {args['shot_id']}"}
+    sb = ctx.db.get(Storyboard, shot.storyboard_id)
+    if sb.project_id != ctx.project.id:
+        return {"error": "镜头不属于本项目"}
+    if shot.status == "done":
+        return {"error": f"镜{shot.idx} 已有产物：改提示词请走 storyboard_update 改稿流程"}
+    shot.prompt_draft = shot.prompt
+    shot.prompt = args["prompt"]
+    shot.optimized = True
+    ctx.db.flush()
+    return {"ok": True, "shot_id": shot.id, "optimized": True,
+            "prompt_draft": shot.prompt_draft,
+            "note": "优化稿已锁定。自检清单：主体/动作平稳/运镜单步/光线与角色块逐字/"
+                    "chain 镜尾帧目标声明——详见 wan-video-prompting Skill。"}
+
+
 registry.register(
     "storyboard_create", "把创作需求拆解为结构化分镜脚本（草稿）。每镜含提示词/时长/分辨率/模式/参考素材。"
     "style/characters 为全局连续性块（逐字注入每镜提示词，防身份/风格漂移）；anchors 为定妆图/场景图（自动绑定每镜参考）。",
@@ -143,6 +174,11 @@ registry.register(
             "mode": {"type": "string", "enum": ["t2v", "i2v", "r2v"]},
             "model": {"type": "string"},
             "refs": {"type": "array", "items": {"type": "string"}, "description": "参考素材 asset_id"},
+            "beat_idx": {"type": "integer", "description": "关联剧本节拍 idx"},
+            "shot_size": {"type": "string", "description": "景别：远/全/中/近/特"},
+            "camera": {"type": "string", "description": "运镜：固定/推/拉/摇/移/跟"},
+            "seam_to_next": {"type": "string", "enum": ["cut", "chain", "bridge", "match"],
+                             "description": "与下镜接缝预设"},
         }, "required": ["prompt"]}},
     }, "required": ["shots"]},
     storyboard_create,
@@ -176,4 +212,14 @@ registry.register(
     "storyboard_get", "查看当前（或指定）分镜脚本与各镜头状态。",
     {"type": "object", "properties": {"storyboard_id": {"type": "string"}}},
     storyboard_get,
+)
+registry.register(
+    "prompt_optimize", "S5 提示词优化闭环：按 wan-video-prompting 自检清单 refine 镜头提示词"
+    "（草稿自动留存可恢复）。长视频模式下未 optimize 的镜头禁止生成。",
+    {"type": "object", "properties": {
+        "shot_id": {"type": "string"},
+        "prompt": {"type": "string", "description": "优化后的完整提示词"},
+        "rationale": {"type": "string", "description": "优化理由（采纳了哪些规则/核查建议）"},
+    }, "required": ["shot_id", "prompt"]},
+    prompt_optimize,
 )

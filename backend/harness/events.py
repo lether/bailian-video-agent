@@ -35,4 +35,5 @@ async def subscribe(session_id: str):
 
 
 def sse_format(ev: dict) -> str:
-    return f"event: {ev['type']}\ndata: {json.dumps(ev, ensure_ascii=False)}\n\n"
+    # data 只放 payload：前端 handler 直读字段（d.text/d.name/...），包信封会全解析成 undefined
+    return f"event: {ev['type']}\ndata: {json.dumps(ev['payload'], ensure_ascii=False)}\n\n"

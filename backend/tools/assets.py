@@ -77,7 +77,7 @@ registry.register(
     asset_tag,
 )
 registry.register(
-    "load_skill", "按需加载领域 Skill 全文（万相提示词规范/分镜工艺/百炼防坑）。",
+    "load_skill", "按需加载领域 Skill 全文（万相提示词规范/分镜工艺/百炼防坑/长视频一致性）。",
     {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]},
     load_skill,
 )

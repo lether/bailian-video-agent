@@ -70,6 +70,17 @@ async def extract_frames(video_path: str | Path, out_dir: str | Path, n: int = 3
     return paths
 
 
+async def extract_edge_frame(video_path: str | Path, out: str | Path, position: str = "last") -> str:
+    """抽首帧/尾帧（首尾帧咬合与接缝核查用）。"""
+    out = Path(out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    if position == "first":
+        await run("-ss", "0", "-i", str(video_path), "-frames:v", "1", "-q:v", "2", str(out))
+    else:
+        await run("-sseof", "-0.2", "-i", str(video_path), "-frames:v", "1", "-q:v", "2", str(out))
+    return str(out)
+
+
 async def thumbnail(src: str | Path, out: str | Path, is_video: bool):
     if is_video:
         await run("-ss", "0.5", "-i", str(src), "-frames:v", "1", "-vf", "scale=320:-2", str(out))
@@ -90,8 +101,12 @@ async def normalize(src: str | Path, out: str | Path, resolution: str = "720P"):
 
 
 async def concat(clip_paths: list[str], out: str | Path, audio_path: str | None = None,
-                 resolution: str = "720P", work_dir: str | Path | None = None):
-    """按顺序拼接（先归一再 concat demuxer），可选配乐。"""
+                 resolution: str = "720P", work_dir: str | Path | None = None,
+                 fade: float = 0.0):
+    """按顺序拼接（先归一再 concat），可选配乐与叠化转场。
+
+    fade>0 时用 xfade 叠化（藏接缝跳变）；配乐统一响度归一（loudnorm）。
+    """
     work = Path(work_dir or Path(out).parent)
     work.mkdir(parents=True, exist_ok=True)
     normed = []
@@ -99,14 +114,40 @@ async def concat(clip_paths: list[str], out: str | Path, audio_path: str | None 
         n = work / f"norm_{i}.mp4"
         await normalize(c, n, resolution)
         normed.append(n)
-    listfile = work / "concat.txt"
-    listfile.write_text("".join(f"file '{p}'\n" for p in normed), encoding="utf-8")
-    args = ["-f", "concat", "-safe", "0", "-i", str(listfile)]
-    if audio_path:
-        args += ["-i", str(audio_path), "-map", "0:v", "-map", "1:a", "-shortest"]
-    args += ["-c:v", "copy"] + (["-c:a", "aac"] if audio_path else ["-an"]) + [str(out)]
-    await run(*args)
+    if fade > 0 and len(normed) > 1:
+        await _concat_xfade(normed, out, fade, audio_path)
+    else:
+        listfile = work / "concat.txt"
+        listfile.write_text("".join(f"file '{p}'\n" for p in normed), encoding="utf-8")
+        args = ["-f", "concat", "-safe", "0", "-i", str(listfile)]
+        if audio_path:
+            args += ["-i", str(audio_path), "-map", "0:v", "-map", "1:a",
+                     "-af", "loudnorm=I=-16:TP=-1.5:LRA=11", "-shortest"]
+        args += ["-c:v", "copy"] + (["-c:a", "aac"] if audio_path else ["-an"]) + [str(out)]
+        await run(*args)
+        listfile.unlink(missing_ok=True)
     for p in normed:
         p.unlink(missing_ok=True)
-    listfile.unlink(missing_ok=True)
     return str(out)
+
+
+async def _concat_xfade(normed: list[Path], out: str | Path, fade: float, audio_path: str | None):
+    """xfade 链式叠化：offset 逐段累计（总时长 = 各段和 - fade×缝数）。"""
+    durs = [await probe_duration(p) for p in normed]
+    inputs: list[str] = []
+    for p in normed:
+        inputs += ["-i", str(p)]
+    fc, prev, offset = [], "[0:v]", 0.0
+    for i in range(1, len(normed)):
+        offset += durs[i - 1] - fade
+        label = f"[v{i}]" if i < len(normed) - 1 else "[vout]"
+        fc.append(f"{prev}[{i}:v]xfade=transition=fade:duration={fade}:offset={offset:.3f}{label}")
+        prev = label
+    args = [*inputs, "-filter_complex", ";".join(fc), "-map", "[vout]"]
+    if audio_path:
+        args += ["-i", str(audio_path), "-map", f"{len(normed)}:a",
+                 "-af", "loudnorm=I=-16:TP=-1.5:LRA=11", "-shortest", "-c:a", "aac"]
+    else:
+        args += ["-an"]
+    args += ["-c:v", "libx264", "-preset", "fast", "-crf", "20", "-pix_fmt", "yuv420p", str(out)]
+    await run(*args)

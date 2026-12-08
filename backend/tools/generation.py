@@ -17,7 +17,7 @@ from ..models import (
     Asset, Ledger, Shot, Storyboard, Task, jdump, jload,
 )
 from ..providers import upload
-from . import registry
+from . import frames, registry
 
 
 def _idem_key(spec: dict, attempt: int) -> str:
@@ -101,6 +101,19 @@ async def generate_video(ctx, args):
         resolution = args.get("resolution") or sp.get("resolution", "720P")
         model = args.get("model") or sp.get("model") or config.default_model("video")
         ref_ids = args.get("refs") or jload(shot.refs_json, [])
+        # 全局连续性块：风格+角色设定逐字复用（身份锁，防跨镜头漂移）
+        spec_sb = jload(sb.spec_json)
+        cont = []
+        if spec_sb.get("style"):
+            cont.append(f"[全局风格] {spec_sb['style']}")
+        if spec_sb.get("characters"):
+            cont.append(f"[角色设定] {spec_sb['characters']}")
+        if cont:
+            prompt = "\n".join(cont) + "\n[本镜] " + prompt
+        # 定妆图/场景锚点图自动绑定每镜参考（资产自动重绑）
+        for aid in spec_sb.get("anchors") or []:
+            if aid not in ref_ids:
+                ref_ids.append(aid)
     else:
         prompt = args.get("prompt")
         if not prompt:
@@ -111,11 +124,31 @@ async def generate_video(ctx, args):
         model = args.get("model") or config.default_model("video")
         ref_ids = args.get("refs", [])
 
+    # 首尾帧咬合：上游镜头尾帧作本镜首帧（i2v），接缝像素级对齐
+    if args.get("chain_from_shot_id"):
+        prev = ctx.db.get(Shot, args["chain_from_shot_id"])
+        if prev is None:
+            return {"error": f"上游镜头不存在: {args['chain_from_shot_id']}"}
+        psb = ctx.db.get(Storyboard, prev.storyboard_id)
+        if psb.project_id != ctx.project.id:
+            return {"error": "上游镜头不属于本项目"}
+        pa = ctx.db.get(Asset, prev.chosen_asset_id) if prev.chosen_asset_id else None
+        if pa is None or pa.kind != "video":
+            return {"error": "上游镜头尚无可用产物，不能衔接：请先完成上游镜头生成与选片（级联失败保护）。"}
+        fr = await frames.extract_frame(ctx, {"asset_id": pa.id, "position": "last",
+                                              "description": f"镜{prev.idx} 尾帧（衔接首帧）"})
+        if "error" in fr:
+            return fr
+        mode = "i2v"
+        ref_ids = [fr["asset_id"]] + [r for r in ref_ids if r != fr["asset_id"]]
+
     m = config.get_model(model)
     if m["type"] != "video":
         return {"error": f"{model} 不是视频模型"}
     if mode not in m.get("capabilities", []):
         return {"error": f"{model} 不支持 {mode}，支持: {m.get('capabilities')}"}
+    if mode == "t2v" and ref_ids and "r2v" in m.get("capabilities", []):
+        mode = "r2v"  # 有锚点/参考图时自动升级参考模式
     dmin, dmax = m.get("durations", [2, 30])
     duration = max(dmin, min(dmax, int(duration)))
     if resolution not in m.get("resolutions", []):
@@ -123,10 +156,13 @@ async def generate_video(ctx, args):
     if mode in ("i2v", "r2v") and not ref_ids:
         return {"error": f"{mode} 模式必须提供参考图 refs"}
 
+    # 批量候选：同参数多批生成供选片（行业单批成功率约五成，关键镜头建议 2-3 批）
+    candidates = max(1, min(int(args.get("candidates", 1)), config.MAX_CANDIDATES))
     est = config.estimate_video_cost_cents(model, duration, resolution)
+    est_total = est * candidates
     if not ctx.confirm_override:
-        guardrails.check_budget(ctx.db, ctx.project, est)
-        guardrails.check_amount_gate(ctx.db, ctx.project, est)
+        guardrails.check_budget(ctx.db, ctx.project, est_total)
+        guardrails.check_amount_gate(ctx.db, ctx.project, est_total)
         if shot is not None:
             policy = jload(ctx.project.policy_json)
             if sb.status == "draft" and not policy.get("auto_mode"):
@@ -151,25 +187,31 @@ async def generate_video(ctx, args):
     attempt = shot.attempts if shot else 0
     spec = {"kind": "video", "project": ctx.project.id, "shot": args.get("shot_id"),
             "model": model, "prompt": prompt, "refs": sorted(ref_ids), "params": parameters, "mode": mode}
-    while True:
-        key = _idem_key(spec, attempt)
-        existing = _find_existing(ctx.db, key)
-        if existing is None:
-            break
-        if existing.status not in TERMINAL or existing.status == ARCHIVED:
-            return {"task_id": existing.id, "status": existing.status, "deduplicated": True,
-                    "est_cents": existing.cost_est_cents,
-                    "note": "相同生成请求已存在（幂等拦截），不会重复扣费。"}
-        attempt += 1  # 失败终态：允许新一次尝试
-
-    t = _create_task(ctx, "video", model, params, est, key,
-                     shot.id if shot else None, args.get("description", prompt[:80]))
+    description = args.get("description") or (shot.prompt[:80] if shot else prompt[:80])
+    tasks = []
+    for c in range(candidates):
+        cspec = {**spec, "candidate": c} if candidates > 1 else spec
+        att = attempt
+        while True:
+            key = _idem_key(cspec, att)
+            existing = _find_existing(ctx.db, key)
+            if existing is None:
+                break
+            if existing.status not in TERMINAL or existing.status == ARCHIVED:
+                return {"task_id": existing.id, "status": existing.status, "deduplicated": True,
+                        "est_cents": existing.cost_est_cents,
+                        "note": "相同生成请求已存在（幂等拦截），不会重复扣费。"}
+            att += 1  # 失败终态：允许新一次尝试
+        tasks.append(_create_task(ctx, "video", model, params, est, key,
+                                  shot.id if shot else None, description))
     if shot:
         shot.status = "generating"
         shot.attempts = attempt + 1
         ctx.db.flush()
-    return {"task_id": t.id, "status": t.status, "est_cents": est, "model": model,
-            "note": "异步任务已入队，通常 1-5 分钟完成。完成后产物自动归档，用 task_status 查询进度。"}
+    return {"task_id": tasks[0].id, "task_ids": [t.id for t in tasks], "status": tasks[0].status,
+            "candidates": candidates, "est_cents": est_total, "model": model,
+            "note": "异步任务已入队，通常 1-5 分钟完成。完成后产物自动归档，用 task_status 查询进度；"
+                    "多候选全部完成后用 review_video 逐个核查、select_shot_asset 选片。"}
 
 
 async def generate_image(ctx, args):
@@ -241,11 +283,14 @@ registry.register(
     estimate_cost,
 )
 registry.register(
-    "generate_video", "提交视频生成异步任务（计费）。shot_id 基于分镜；或 prompt 直接生成。mode: t2v/i2v(首帧)/r2v(参考)。系统自动做预算/确认闸口与幂等拦截。",
+    "generate_video", "提交视频生成异步任务（计费）。shot_id 基于分镜；或 prompt 直接生成。mode: t2v/i2v(首帧)/r2v(参考)。"
+    "chain_from_shot_id 用上游镜头尾帧作本镜首帧（首尾帧咬合）；candidates 批量候选供选片。系统自动做预算/确认闸口与幂等拦截。",
     {"type": "object", "properties": {
         "shot_id": {"type": "string"}, "prompt": {"type": "string"},
         "mode": {"type": "string", "enum": ["t2v", "i2v", "r2v"]},
         "refs": {"type": "array", "items": {"type": "string"}, "description": "参考图 asset_id"},
+        "chain_from_shot_id": {"type": "string", "description": "上游镜头 ID：取其产物尾帧作本镜首帧（自动 i2v）"},
+        "candidates": {"type": "integer", "minimum": 1, "maximum": 3, "description": "同参数候选批数，默认 1"},
         "duration": {"type": "integer"}, "resolution": {"type": "string", "enum": ["480P", "720P", "1080P"]},
         "model": {"type": "string"}, "audio": {"type": "boolean"},
         "description": {"type": "string", "description": "产物描述，便于素材检索"},

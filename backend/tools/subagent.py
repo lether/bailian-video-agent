@@ -12,7 +12,7 @@ from ..providers import llm
 from . import registry
 
 # 只读/分析类工具子集：不含 generate_*/compose 等副作用与计费工具
-SUB_TOOLS = ["asset_list", "task_status", "review_video", "fetch_video_frames",
+SUB_TOOLS = ["asset_list", "task_status", "review_video", "review_continuity", "fetch_video_frames",
              "estimate_cost", "load_skill"]
 
 SUB_SYSTEM = """你是视频创作项目的子代理，只负责完成派发的单个子任务。

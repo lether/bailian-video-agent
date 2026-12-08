@@ -11,7 +11,7 @@ from sqlalchemy import select
 
 from .. import config
 from ..media import ffmpeg
-from ..models import Asset, Shot, jdump, jload
+from ..models import Asset, Shot, Storyboard, jdump, jload
 from ..providers import llm
 from . import registry
 
@@ -45,14 +45,29 @@ async def review_video(ctx, args):
             requirement = shot.prompt
     if not requirement:
         return {"error": "需要 requirement 或 shot_id 作为比对基准"}
+    ref_asset = None
+    if args.get("ref_asset_id"):
+        ref_asset = ctx.db.get(Asset, args["ref_asset_id"])
+        if ref_asset is None or ref_asset.project_id != ctx.project.id or ref_asset.kind != "image":
+            return {"error": "定妆参考图不存在或不是本项目图片素材"}
 
     with tempfile.TemporaryDirectory(prefix="bv_review_") as tmp:
-        frames = await ffmpeg.extract_frames(a.path, tmp, n=3)
-        content = [{"type": "text", "text":
-                    f"以下是同一视频的 3 个均匀采样帧。分镜要求：\n{requirement}\n\n"
-                    "请核查画面是否符合要求：主体一致性、场景/动作偏差、明显瑕疵（肢体畸变/文字乱码/画面崩坏）。"
-                    '只输出 JSON：{"pass": true/false, "issues": ["..."], "suggestion": "重生成时的提示词修改建议"}'}]
-        content += _frame_content(frames)
+        # 首/中/尾帧：首尾状态完整性与漂移最容易在两端暴露
+        first = await ffmpeg.extract_edge_frame(a.path, Path(tmp) / "first.jpg", "first")
+        mid = (await ffmpeg.extract_frames(a.path, tmp, n=1))[0]
+        last = await ffmpeg.extract_edge_frame(a.path, Path(tmp) / "last.jpg", "last")
+        text = (f"以下是同一视频按时间顺序的首帧/中间帧/尾帧。分镜要求：\n{requirement}\n\n"
+                "请核查：主体身份一致性（发型/服装/体型跨帧是否漂移）、场景/动作偏差、"
+                "首尾帧状态是否完整可用（能否作衔接锚点）、明显瑕疵（肢体畸变/文字乱码/画面崩坏）。")
+        content = [{"type": "text", "text": text}]
+        if ref_asset is not None:
+            content.append({"type": "text", "text": "角色/场景定妆参考图（身份比对基准）："})
+            content += _frame_content([ref_asset.path])
+            content.append({"type": "text", "text": "以上为视频首/中/尾帧。"
+                            '只输出 JSON：{"pass": true/false, "issues": ["..."], "suggestion": "重生成时的提示词修改建议"}'})
+        else:
+            content[0]["text"] += '\n只输出 JSON：{"pass": true/false, "issues": ["..."], "suggestion": "重生成时的提示词修改建议"}'
+        content += _frame_content([first, mid, last])
         resp = await llm.chat(
             [{"role": "user", "content": content}],
             model=config.default_model("vision"), stream=False, temperature=0.2,
@@ -70,6 +85,47 @@ async def review_video(ctx, args):
         s.last_review_json = jdump(record)
     ctx.db.flush()
     return {"asset_id": a.id, **verdict}
+
+
+async def review_continuity(ctx, args):
+    """接缝核查（逐缝裁决）：相邻镜头尾帧×首帧比对，输出 cut/chain/bridge 修复建议。"""
+    sb = ctx.db.get(Storyboard, args["storyboard_id"])
+    if sb is None or sb.project_id != ctx.project.id:
+        return {"error": f"分镜不存在: {args['storyboard_id']}"}
+    shots = ctx.db.scalars(select(Shot).where(Shot.storyboard_id == sb.id).order_by(Shot.idx)).all()
+    seams = []
+    for prev, nxt in zip(shots, shots[1:]):
+        pa = ctx.db.get(Asset, prev.chosen_asset_id) if prev.chosen_asset_id else None
+        na = ctx.db.get(Asset, nxt.chosen_asset_id) if nxt.chosen_asset_id else None
+        if pa and na and pa.kind == na.kind == "video":
+            seams.append((prev, nxt, pa, na))
+    if not seams:
+        return {"error": "没有相邻且均有产物的镜头可核查接缝"}
+    seams = seams[:6]  # 控制单次视觉调用帧数
+    with tempfile.TemporaryDirectory(prefix="bv_seam_") as tmp:
+        content = [{"type": "text", "text":
+                    f"以下是成片中 {len(seams)} 个相邻接缝，每缝 2 张图：前镜尾帧 + 后镜首帧（按顺序）。"
+                    "请逐缝裁决：身份/场景/光线连续性、动作跳变感。"
+                    '只输出 JSON：{"seams": [{"between": [前镜idx, 后镜idx], "pass": true/false, '
+                    '"issues": ["..."], "suggestion": "修复建议", "mode": "cut或chain或bridge"}]}\n'
+                    "mode 含义：cut=可接受硬切；chain=用前镜尾帧作后镜首帧重生成（首尾帧咬合）；bridge=需加桥接镜头/转场。"}]
+        for i, (prev, nxt, pa, na) in enumerate(seams):
+            lf = await ffmpeg.extract_edge_frame(pa.path, Path(tmp) / f"s{i}_last.jpg", "last")
+            ff = await ffmpeg.extract_edge_frame(na.path, Path(tmp) / f"s{i}_first.jpg", "first")
+            content.append({"type": "text", "text": f"接缝 {prev.idx}→{nxt.idx}："})
+            content += _frame_content([lf, ff])
+        resp = await llm.chat(
+            [{"role": "user", "content": content}],
+            model=config.default_model("vision"), stream=False, temperature=0.2,
+        )
+    verdict = _parse_verdict(resp["text"])
+    spec = jload(sb.spec_json)
+    spec["continuity_review"] = {**verdict, "reviewed_at": time.time()}
+    sb.spec_json = jdump(spec)
+    ctx.db.flush()
+    return {"storyboard_id": sb.id, **verdict,
+            "note": "pass=false 的接缝按 mode 修复：chain=generate_video 传 chain_from_shot_id 重生成后镜；"
+                    "bridge=加桥接镜头或 compose_video 传 crossfade_sec 叠化。"}
 
 
 async def fetch_video_frames(ctx, args):
@@ -96,13 +152,20 @@ async def fetch_video_frames(ctx, args):
 
 
 registry.register(
-    "review_video", "自动核查生成视频：抽帧+视觉模型比对分镜要求，输出 pass/issues/suggestion。",
+    "review_video", "自动核查生成视频：首/中/尾帧+视觉模型比对分镜要求，输出 pass/issues/suggestion。"
+    "ref_asset_id 可传角色定妆图做身份比对。",
     {"type": "object", "properties": {
         "asset_id": {"type": "string"},
         "shot_id": {"type": "string", "description": "以该分镜提示词为比对基准"},
         "requirement": {"type": "string", "description": "自定义比对要求"},
+        "ref_asset_id": {"type": "string", "description": "角色/场景定妆参考图（身份锁比对）"},
     }, "required": ["asset_id"]},
     review_video,
+)
+registry.register(
+    "review_continuity", "接缝核查：相邻镜头尾帧×首帧逐缝裁决连续性，输出 cut/chain/bridge 修复建议（合成前必做）。",
+    {"type": "object", "properties": {"storyboard_id": {"type": "string"}}, "required": ["storyboard_id"]},
+    review_continuity,
 )
 registry.register(
     "fetch_video_frames", "拉片解析上传视频：抽帧+视觉模型输出结构/节奏/复刻建议。",

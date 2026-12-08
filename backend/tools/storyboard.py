@@ -4,7 +4,7 @@ from __future__ import annotations
 from sqlalchemy import select
 
 from .. import config
-from ..models import Shot, Storyboard, jdump, jload
+from ..models import Asset, Shot, Storyboard, jdump, jload
 from . import registry
 
 
@@ -15,6 +15,11 @@ def _shot_summary(s: Shot) -> dict:
 
 
 async def storyboard_create(ctx, args):
+    # 设定锚点质量门：定妆图/场景图必须是本项目图片素材（防上游资产错误级联到所有镜头）
+    for aid in args.get("anchors", []):
+        a = ctx.db.get(Asset, aid)
+        if a is None or a.project_id != ctx.project.id or a.kind != "image":
+            return {"error": f"设定参考图不存在或不是本项目图片素材: {aid}"}
     last = ctx.db.scalars(
         select(Storyboard).where(Storyboard.project_id == ctx.project.id)
         .order_by(Storyboard.version.desc()).limit(1)
@@ -22,7 +27,8 @@ async def storyboard_create(ctx, args):
     sb = Storyboard(
         project_id=ctx.project.id,
         version=(last.version + 1) if last else 1,
-        spec_json=jdump({k: args.get(k) for k in ("title", "style", "total_duration")}),
+        spec_json=jdump({k: args.get(k) for k in
+                         ("title", "style", "total_duration", "characters", "anchors")}),
     )
     ctx.db.add(sb)
     ctx.db.flush()
@@ -81,6 +87,25 @@ async def storyboard_update(ctx, args):
             "note": "新版本为草稿；未改动镜头已保留产物，确认后只需生成改动镜头。"}
 
 
+async def select_shot_asset(ctx, args):
+    """批量候选选片：切换镜头产物。旧核查随之失效，必须重新 review（防级联失败）。"""
+    shot = ctx.db.get(Shot, args["shot_id"])
+    if shot is None:
+        return {"error": f"镜头不存在: {args['shot_id']}"}
+    sb = ctx.db.get(Storyboard, shot.storyboard_id)
+    if sb.project_id != ctx.project.id:
+        return {"error": "镜头不属于本项目"}
+    a = ctx.db.get(Asset, args["asset_id"])
+    if a is None or a.project_id != ctx.project.id or a.kind != "video":
+        return {"error": "候选素材不存在或不是本项目视频"}
+    shot.chosen_asset_id = a.id
+    shot.status = "done"
+    shot.last_review_json = "{}"  # 换产物后旧核查作废，compose 闸门会要求重新核查
+    ctx.db.flush()
+    return {"ok": True, "shot_id": shot.id, "chosen_asset_id": a.id,
+            "note": "已切换产物，旧核查失效：需重新 review_video 通过后才能合成。"}
+
+
 async def storyboard_confirm(ctx, args):
     sb = ctx.db.get(Storyboard, args["storyboard_id"])
     if sb is None or sb.project_id != ctx.project.id:
@@ -103,10 +128,13 @@ async def storyboard_get(ctx, args):
 
 
 registry.register(
-    "storyboard_create", "把创作需求拆解为结构化分镜脚本（草稿）。每镜含提示词/时长/分辨率/模式/参考素材。",
+    "storyboard_create", "把创作需求拆解为结构化分镜脚本（草稿）。每镜含提示词/时长/分辨率/模式/参考素材。"
+    "style/characters 为全局连续性块（逐字注入每镜提示词，防身份/风格漂移）；anchors 为定妆图/场景图（自动绑定每镜参考）。",
     {"type": "object", "properties": {
         "title": {"type": "string"},
-        "style": {"type": "string"},
+        "style": {"type": "string", "description": "全局风格/光线/色调，全片只声明一次"},
+        "characters": {"type": "string", "description": "角色外观设定逐字块（发型/服装/体型），每镜原文复用"},
+        "anchors": {"type": "array", "items": {"type": "string"}, "description": "角色定妆照/场景锚点图 asset_id"},
         "total_duration": {"type": "integer"},
         "shots": {"type": "array", "items": {"type": "object", "properties": {
             "prompt": {"type": "string"},
@@ -131,6 +159,13 @@ registry.register(
         }, "required": ["idx"]}},
     }, "required": ["storyboard_id", "shots"]},
     storyboard_update,
+)
+registry.register(
+    "select_shot_asset", "批量候选选片：为镜头切换已选产物（旧核查失效，需重新 review_video）。",
+    {"type": "object", "properties": {
+        "shot_id": {"type": "string"}, "asset_id": {"type": "string"},
+    }, "required": ["shot_id", "asset_id"]},
+    select_shot_asset,
 )
 registry.register(
     "storyboard_confirm", "用户确认分镜后调用，解锁该分镜的视频生成。",

@@ -53,8 +53,9 @@ async def compose_video(ctx, args):
         audio_path = au.path
 
     out = config.ASSETS_DIR / ctx.project.id / f"composed_{uuid.uuid4().hex}.mp4"
+    fade = max(0.0, min(float(args.get("crossfade_sec", 0)), 1.0))
     await ffmpeg.concat(clips, out, audio_path=audio_path,
-                        resolution=args.get("resolution", "720P"))
+                        resolution=args.get("resolution", "720P"), fade=fade)
     try:
         info = await ffmpeg.probe_info(out)
     except Exception:
@@ -68,15 +69,19 @@ async def compose_video(ctx, args):
     sb.status = "done"
     ctx.db.flush()
     return {"asset_id": asset.id, "path": str(out), "shots": len(clips),
-            "note": "成片已入库，可在素材面板播放/下载。"}
+            "crossfade_sec": fade,
+            "note": "成片已入库，可在素材面板播放/下载。" +
+                    ("接缝已叠化处理，配乐已响度归一。" if fade > 0 else "")}
 
 
 registry.register(
-    "compose_video", "按分镜顺序把各镜头已选产物拼接为成片（可配乐），输出 MP4 并入库。",
+    "compose_video", "按分镜顺序把各镜头已选产物拼接为成片（可配乐/叠化转场），输出 MP4 并入库。配乐自动响度归一。",
     {"type": "object", "properties": {
         "storyboard_id": {"type": "string"},
         "audio_asset_id": {"type": "string", "description": "配乐音频素材"},
         "resolution": {"type": "string", "enum": ["480P", "720P", "1080P"]},
+        "crossfade_sec": {"type": "number", "minimum": 0, "maximum": 1,
+                          "description": "接缝叠化秒数，0=硬切（默认）；接缝核查建议 bridge 时用 0.3-0.5"},
         "force": {"type": "boolean", "description": "跳过核查闸门（触发用户确认）"},
         "description": {"type": "string"},
     }, "required": ["storyboard_id"]},

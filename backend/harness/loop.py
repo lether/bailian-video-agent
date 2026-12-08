@@ -1,6 +1,7 @@
-"""Agent Loop：规划 → 工具调用 → 观察 → 修正。支持闸口挂起 / 断点续跑。"""
+"""Agent Loop：规划 → 工具调用 → 观察 → 修正。支持闸口挂起 / 断点续跑 / 任务终态自动唤醒。"""
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 
@@ -12,7 +13,8 @@ from .guardrails import ConfirmationRequired
 
 log = logging.getLogger("bv.loop")
 
-MAX_TOOL_RESULT_CHARS = 4000
+# 连续自动唤醒计数（进程内）：用户发言/确认后重置，防自动循环失控
+_auto_wakes: dict[str, int] = {}
 
 
 def _save_message(db, session_id: str, role: str, content: dict):
@@ -21,12 +23,12 @@ def _save_message(db, session_id: str, role: str, content: dict):
 
 
 def _truncate(s: str) -> str:
-    if len(s) <= MAX_TOOL_RESULT_CHARS:
+    if len(s) <= config.TOOL_RESULT_CHARS:
         return s
-    return s[:MAX_TOOL_RESULT_CHARS] + f"...(截断，全文 {len(s)} 字符已落库)"
+    return s[:config.TOOL_RESULT_CHARS] + "...(上下文截断，全文已落消息库可恢复)"
 
 
-async def run_turn(db, session_id: str, user_text: str):
+async def run_turn(db, session_id: str, user_text: str, system_event: bool = False):
     session = db.get(Session, session_id)
     if session is None:
         raise KeyError(f"会话不存在: {session_id}")
@@ -36,11 +38,41 @@ async def run_turn(db, session_id: str, user_text: str):
         raise RuntimeError("会话有待确认事项，请先调用确认接口")
     project = db.get(Project, session.project_id)
     session.status = "running"
-    _save_message(db, session_id, "user", {"text": user_text})
-    events.emit(db, session_id, "user_message", {"text": user_text})
+    if not system_event:
+        _auto_wakes.pop(session_id, None)  # 真实用户发言重置唤醒计数
+    content = {"text": user_text}
+    if system_event:
+        content["system_event"] = True
+    _save_message(db, session_id, "user", content)
+    events.emit(db, session_id, "user_message", {"text": user_text, "system_event": system_event})
     await context.maybe_compress(db, session)
     messages = context.build(db, session, project)
     await _continue(db, session, project, messages)
+
+
+def schedule_auto_wake(session_id: str, text: str):
+    """任务终态唤醒（对标 Background Agents）：空闲时自动续跑，带连续唤醒上限防失控。"""
+    if not config.AUTO_WAKE or not session_id:
+        return
+    if _auto_wakes.get(session_id, 0) >= config.MAX_AUTO_WAKES:
+        log.warning("会话 %s 连续自动唤醒达上限，等待用户输入", session_id)
+        return
+
+    async def runner():
+        from ..db import session_scope
+        try:
+            with session_scope() as db:
+                s = db.get(Session, session_id)
+                if s is None or s.status != "idle":
+                    return  # 运行中/待确认：不打断，状态里的任务信息已可见
+                if _auto_wakes.get(session_id, 0) >= config.MAX_AUTO_WAKES:
+                    return
+                _auto_wakes[session_id] = _auto_wakes.get(session_id, 0) + 1
+                await run_turn(db, session_id, text, system_event=True)
+        except Exception:
+            log.exception("自动唤醒执行失败")
+
+    asyncio.create_task(runner())
 
 
 async def resume(db, session_id: str, approved: bool):
@@ -55,6 +87,7 @@ async def resume(db, session_id: str, approved: bool):
     project = db.get(Project, session.project_id)
     session.pending_json = ""
     session.status = "running"
+    _auto_wakes.pop(session_id, None)  # 用户确认动作重置唤醒计数
     events.emit(db, session_id, "confirmation_resolved", {"approved": approved, "call": call["name"]})
 
     if approved:
@@ -64,10 +97,11 @@ async def resume(db, session_id: str, approved: bool):
             result = {"error": str(e)}
     else:
         result = {"rejected": True, "message": "用户拒绝了本次执行。请调整方案（降低成本/换档位）或询问用户意向，不要原样重试。"}
-    result_str = _truncate(json.dumps(result, ensure_ascii=False))
+    result_full = json.dumps(result, ensure_ascii=False)
     _save_message(db, session_id, "tool", {
-        "tool_call_id": call["id"], "name": call["name"], "result": result_str,
+        "tool_call_id": call["id"], "name": call["name"], "result": result_full,
     })
+    result_str = _truncate(result_full)
     events.emit(db, session_id, "tool_result", {"name": call["name"], "result": result_str[:500]})
     messages = context.build(db, session, project)
     await _continue(db, session, project, messages)
@@ -138,10 +172,11 @@ async def _continue(db, session, project, messages: list[dict]):
                     except Exception as e:
                         log.exception("工具 %s 执行失败", call["name"])
                         result = {"error": str(e)}
-                result_str = _truncate(json.dumps(result, ensure_ascii=False))
+                result_full = json.dumps(result, ensure_ascii=False)
                 _save_message(db, session.id, "tool", {
-                    "tool_call_id": call["id"], "name": call["name"], "result": result_str,
+                    "tool_call_id": call["id"], "name": call["name"], "result": result_full,
                 })
+                result_str = _truncate(result_full)  # 只截上下文投影，全文已落库
                 messages.append({"role": "tool", "tool_call_id": call["id"], "content": result_str})
                 events.emit(db, session.id, "tool_result", {
                     "name": call["name"], "result": result_str[:500],

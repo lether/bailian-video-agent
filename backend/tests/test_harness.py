@@ -47,11 +47,10 @@ async def test_compose_review_gate(db, project, session):
 
     shot.last_review_json = jdump({"pass": True, "issues": []})
     db.flush()
-    # 核查通过后闸门放行（dummy 素材后续 ffmpeg 失败属预期，关键是不再被闸门拦截）
-    with pytest.raises(Exception) as ei2:
-        await registry.dispatch(db, session, {
-            "id": "c2", "name": "compose_video", "arguments": json.dumps({"storyboard_id": sb.id})})
-    assert "核查闸门" not in str(ei2.value)
+    # 核查通过后闸门放行（dummy 素材后续 ffmpeg 失败被生命周期规范化为结构化错误，关键是不再被闸门拦截）
+    r = await registry.dispatch(db, session, {
+        "id": "c2", "name": "compose_video", "arguments": json.dumps({"storyboard_id": sb.id})})
+    assert "核查闸门" not in str(r.get("error", ""))
 
 
 async def test_single_call_deferral(db, session, monkeypatch):

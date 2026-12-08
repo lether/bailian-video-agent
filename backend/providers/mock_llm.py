@@ -77,6 +77,12 @@ def _is_vision(messages: list[dict]) -> bool:
     return False
 
 
+def _is_state_msg(m: dict) -> bool:
+    """尾部的[系统状态注入]不是用户发言，选最后一条真实消息时跳过。"""
+    c = m.get("content")
+    return isinstance(c, str) and c.startswith("[系统状态注入]")
+
+
 async def _chat(messages, tools=None, model=None, stream=True, on_token=None, temperature=0.7) -> dict:
     # 视觉请求：核查 / 拉片
     if _is_vision(messages):
@@ -97,7 +103,7 @@ async def _chat(messages, tools=None, model=None, stream=True, on_token=None, te
         return _text("【Mock 摘要】早前会话要点。")
 
     results = _tool_results(messages)
-    last = messages[-1] if messages else {}
+    last = next((m for m in reversed(messages) if not _is_state_msg(m)), {})
     sb = _latest_storyboard(results)
     confirmed = any(r.get("ok") and r.get("status") == "confirmed" for r in results)
     composed = next((r for r in reversed(results) if r.get("asset_id") and r.get("shots")), None)
@@ -121,7 +127,7 @@ async def _chat(messages, tools=None, model=None, stream=True, on_token=None, te
                 return _call("review_video", args)
             if st in ("FAILED", "CONTENT_BLOCKED", "TIMEOUT", "CANCELLED"):
                 return _text(f"【Mock】任务 {r['task_id'][:8]} 失败：{r.get('error_code')} {r.get('error_msg') or ''}")
-            return _text(f"【Mock】任务 {r['task_id'][:8]} 进行中（{st}），稍后发消息即可继续推进。")
+            return _text(f"【Mock】任务 {r['task_id'][:8]} 进行中（{st}），完成后系统会自动继续推进。")
         if "pass" in r:  # review 结果
             reviewed = _reviewed_shot_ids(messages)
             nxt = next((s for s in sb["shots"] if s["shot_id"] not in reviewed), None)
@@ -139,11 +145,12 @@ async def _chat(messages, tools=None, model=None, stream=True, on_token=None, te
     # 用户消息
     user_text = str(last.get("content", ""))
     if sb is None:
-        # 跨会话续跑：新会话无工具历史时，优先读项目进度档案（6.3）
-        sys0 = str(messages[0].get("content", "")) if messages else ""
+        # 跨会话续跑：新会话无工具历史时，优先读项目进度档案（6.3，尾部状态注入中）
         marker = "# 进度档案（跨会话续跑）\n"
-        if marker in sys0:
-            return _text("【Mock】跨会话进度档案：\n" + sys0.split(marker, 1)[1].strip()[:600])
+        for m in messages:
+            c = m.get("content")
+            if isinstance(c, str) and marker in c:
+                return _text("【Mock】跨会话进度档案：\n" + c.split(marker, 1)[1].strip()[:600])
         return _call("storyboard_create", {
             "title": user_text[:30] or "Mock 短片",
             "shots": [

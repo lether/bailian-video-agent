@@ -36,6 +36,7 @@ class TaskEngine:
         self.tick_interval = tick_interval
         self._task: asyncio.Task | None = None
         self._stop = asyncio.Event()
+        self._wake_batch: dict[str, list[str]] = {}  # 同一 tick 内终态任务按会话合并，只唤醒一次
 
     async def start(self):
         with session_scope() as db:
@@ -101,6 +102,16 @@ class TaskEngine:
                     t.error_code = "ENGINE"
                     t.error_msg = str(e)[:500]
                     self._notify(db, t)
+        self._flush_wakes()
+
+    def _flush_wakes(self):
+        """终态任务唤醒主循环（对标 Background Agents 完成通知），无需用户手动催促。"""
+        from ..harness import loop
+        batch, self._wake_batch = self._wake_batch, {}
+        for sid, items in batch.items():
+            loop.schedule_auto_wake(sid, "[系统事件] 生成任务已终态：" + "；".join(items)
+                                    + "。请继续推进：成功产物做 review_video 核查，失败按错误语义处理；"
+                                      "全部就绪则推进下一镜头或合成。")
 
     # ---- 提交 ----
     async def _submit(self, db, t: Task):
@@ -225,6 +236,13 @@ class TaskEngine:
             "result_asset_id": t.result_asset_id, "cost_actual_cents": t.cost_actual_cents,
             **(extra or {}),
         })
+        if t.status in TERMINAL and t.session_id:
+            desc = f"{t.id[:8]}({t.kind}/{t.model_id})→{t.status}"
+            if t.result_asset_id:
+                desc += f" 产物={t.result_asset_id[:8]}"
+            if t.error_code:
+                desc += f" 错误={t.error_code}"
+            self._wake_batch.setdefault(t.session_id, []).append(desc)
 
 
 engine = TaskEngine()

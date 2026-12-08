@@ -13,6 +13,9 @@ import pytest  # noqa: E402
 
 from backend.db import init_db, session_scope  # noqa: E402
 from backend.models import Project, Session  # noqa: E402
+from backend import config  # noqa: E402
+
+config.AUTO_WAKE = False  # 测试默认关闭任务终态自动唤醒，专项用例显式开启
 
 
 @pytest.fixture(scope="session", autouse=True)

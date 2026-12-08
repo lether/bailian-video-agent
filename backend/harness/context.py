@@ -1,6 +1,7 @@
-"""上下文管理：分层组装 + 素材引用化 + 滚动压缩。目标主循环稳定 < 30K tokens。
+"""上下文管理：稳定前缀 + 尾部状态注入 + 滞回窗口 + 可恢复截断。目标主循环稳定 < 30K tokens。
 
-分层：System Prompt → Skills 摘要 → 项目注册表 → 历史(摘要+窗口) → 本轮输入。
+KV-cache 友好（对标 Manus）：System 前缀只含不变内容；易变的注册表/进度档案
+以尾部注入消息靠近最新输入（recitation）；历史窗口起点按整段跳变，两次跳变间前缀 append-only。
 素材永不以 base64/长 URL 进上下文，一律 asset_id + 描述。
 """
 from __future__ import annotations
@@ -19,20 +20,25 @@ SYSTEM_PROMPT = """你是 Bailian Video Manage Agent，一个基于阿里云百�
 
 # 工作流规范
 1. 接到创作需求先判断类型：直接生成 / 完整成片 / 局部改稿 / 素材管理。缺关键信息（时长/比例/风格）最多澄清一轮。
-2. 完整成片流程：storyboard_create 产出分镜 → 向用户展示并等待确认（storyboard_confirm）→ 按需 generate_image 制作参考图 → 逐镜 generate_video → 任务完成后 review_video 核查 → compose_video 合成成片。
+2. 完整成片流程：先固化设定（generate_image 产角色定妆照/场景锚点图，asset_tag 标记角色卡）→ storyboard_create 产出分镜（填 style/characters/anchors，系统会逐字注入每镜提示词并自动绑定参考图）→ 向用户展示并等待确认（storyboard_confirm）→ 逐镜 generate_video（动作连续的接缝传 chain_from_shot_id 首尾帧咬合；关键镜头 candidates=2-3 批量候选）→ 任务完成后 review_video 核查（多候选用 select_shot_asset 选片）→ review_continuity 接缝核查 → compose_video 合成（接缝不佳时 crossfade_sec 叠化）。
 3. 改稿只重生成受影响的镜头，其余复用既有产物。
 4. 生成是异步任务：提交后告知用户 task_id 与预估花费，不要假装已完成；用 task_status 查询进度。
 5. 引用素材一律用 asset_id；需要找素材用 asset_list 检索，不要凭空编造 ID。
+6. 会话尾部的[系统状态注入]消息是系统自动注入的项目实时状态（预算/任务/分镜/素材/进度），不是用户发言；与早前历史冲突时以注入为准。
 
 # 纪律
 - 计费工具（generate_image/generate_video）执行前系统会自动做预算与大额确认闸口；被挂起时等待用户确认，不要重复提交同一生成请求（幂等键会拦截）。
-- 领域知识按需 load_skill 加载（万相提示词规范 / 分镜工艺 / 百炼防坑），不要凭记忆猜模型参数。
+- 领域知识按需 load_skill 加载（万相提示词规范 / 分镜工艺 / 百炼防坑 / 长视频一致性），不要凭记忆猜模型参数。
 - 模型选择读 estimate_cost 返回的注册表信息：草稿用快速档，交付用标准/精品档；用户指定优先。
 - 内容审核拦截（CONTENT_BLOCKED）不得原参数重试，参考 Skill 的合规替代方案。
 - 每步只执行一个工具调用（单步单调用约束），不要并行发起多个计费/副作用工具。
-- compose_video 有核查闸门：每个镜头必须先 review_video 通过；不合格先重生成再复验。
+- compose_video 有核查闸门：每个镜头必须先 review_video 通过；不合格先重生成再复验。重生成必须采纳核查 suggestion 改写提示词或换参考图，禁止原参数重试；select_shot_asset 换产物后必须重新核查。
+- 长视频逐缝裁决衔接：动作未完→尾帧续写（chain）；换机位→硬切；场景无关→桥接/叠化。不要盲目硬续长镜头。
 - 并行核查/独立拉片等子任务用 spawn_subagent（隔离上下文、只读工具），主会话只接收结论摘要。
+- 生成任务到达终态时系统会自动唤醒你继续推进（核查→下一镜→合成），不要让用户手动催促；被闸口挂起时仍需等待用户确认。
 - 回复用中文，简洁、面向创作者；关键节点（分镜确认/花费/失败）必须明确告知。"""
+
+STATE_PREFIX = "[系统状态注入]（系统自动生成的项目实时状态，非用户发言）"
 
 
 def _registry_block(db, project) -> str:
@@ -91,8 +97,15 @@ def _history_messages(db, session_id: str) -> list[dict]:
             out.append(msg)
         elif m.role == "tool":
             out.append({"role": "tool", "tool_call_id": c["tool_call_id"],
-                        "content": c.get("result", "")})
+                        "content": _shorten(c.get("result", ""))})
     return out
+
+
+def _shorten(s: str) -> str:
+    """可恢复截断：只截上下文投影，全文在消息库（对标 Manus 可恢复压缩）。"""
+    if len(s) <= config.TOOL_RESULT_CHARS:
+        return s
+    return s[:config.TOOL_RESULT_CHARS] + "...(上下文截断，全文已落消息库可恢复)"
 
 
 def _sanitize_window(msgs: list[dict]) -> list[dict]:
@@ -108,20 +121,27 @@ def _sanitize_window(msgs: list[dict]) -> list[dict]:
     return msgs
 
 
+def _window_start(n: int) -> int:
+    """滞回窗口：起点按 HISTORY_WINDOW 整段跳变，两次跳变间前缀 append-only（KV-cache 友好）。"""
+    w = config.HISTORY_WINDOW
+    if n <= 2 * w:
+        return 0
+    return (n // w - 1) * w
+
+
 def build(db, session, project) -> list[dict]:
-    blocks = [
-        SYSTEM_PROMPT,
-        "# 可用 Skills（用 load_skill 加载全文）\n" + skills.summary(),
-        _registry_block(db, project),
-    ]
-    if project.progress_md:
-        blocks.append("# 进度档案（跨会话续跑）\n" + project.progress_md)
-    system = "\n\n".join(blocks)
+    # 稳定前缀：SYSTEM_PROMPT + Skills 目录，不随项目状态变化
+    system = SYSTEM_PROMPT + "\n\n# 可用 Skills（用 load_skill 加载全文）\n" + skills.summary()
     msgs = [{"role": "system", "content": system}]
     if session.ctx_summary:
         msgs.append({"role": "system", "content": "# 早前会话摘要\n" + session.ctx_summary})
     history = _history_messages(db, session.id)
-    msgs += _sanitize_window(history[-config.HISTORY_WINDOW:])
+    msgs += _sanitize_window(history[_window_start(len(history)):])
+    # 易变状态放尾部（recitation）：注册表 + 进度档案，不破坏前缀缓存
+    state_block = _registry_block(db, project)
+    if project.progress_md:
+        state_block += "\n\n# 进度档案（跨会话续跑）\n" + project.progress_md
+    msgs.append({"role": "user", "content": STATE_PREFIX + "\n" + state_block})
     return msgs
 
 

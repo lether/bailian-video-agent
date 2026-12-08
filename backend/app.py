@@ -200,6 +200,7 @@ def get_messages(sid: str):
                 text = c.get("text", "") if isinstance(c, dict) else str(c)
                 ids = c.get("asset_ids", []) if isinstance(c, dict) else []
                 out.append({"id": m.id, "role": "user", "content": text,
+                            "system_event": bool(c.get("system_event")) if isinstance(c, dict) else False,
                             "asset_ids": ids, "created_at": m.created_at})
             elif m.role == "assistant":
                 text, tcs = "", []

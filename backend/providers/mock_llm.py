@@ -1,9 +1,9 @@
-"""Mock LLM：无 API Key 时的占位大脑。
+"""Mock LLM：无 API Key 时的占位大脑（Supervisor-Worker 架构同构）。
 
-按会话状态脚本化驱动真实工具链：
-旧路径：建分镜 → 等确认 → 逐镜生成 → 查进度 → 核查 → 合成成片。
-长视频路径（用户提「产线/长视频」或已有简报）：S1 简报 → S2 剧本 → S3 定妆图
-→ S4 分镜 → S5 逐镜优化 → S6 生成 → S7 核查/逐缝裁决 → S8 剪辑计划+合成。
+三层脑：
+- Supervisor 路由：长视频产线按工件状态派 dispatch_worker（创作工具不在其工具面）；
+- Worker 脑：按角色脚本驱动本角色工具子集，状态从任务书工件快照（DB 事实）推导；
+- 直接模式：旧两镜快路径不变（建分镜 → 确认 → 生成 → 核查 → 合成）。
 工具调用格式与真实 LLM 完全一致，Harness 其余部分零改动。
 """
 from __future__ import annotations
@@ -45,18 +45,7 @@ def _called_shot_ids(messages: list[dict], tool_name: str) -> set:
 
 
 def _reviewed_shot_ids(messages: list[dict]) -> set:
-    ids = set()
-    for m in messages:
-        for tc in m.get("tool_calls") or []:
-            fn = tc.get("function", {})
-            if fn.get("name") == "review_video":
-                try:
-                    a = json.loads(fn.get("arguments") or "{}")
-                    if a.get("shot_id"):
-                        ids.add(a["shot_id"])
-                except json.JSONDecodeError:
-                    pass
-    return ids
+    return _called_shot_ids(messages, "review_video")
 
 
 def _call(name: str, args: dict) -> dict:
@@ -90,8 +79,8 @@ def _is_state_msg(m: dict) -> bool:
 
 
 def _is_longform(messages: list[dict], results: list[dict]) -> bool:
-    """长视频产线分支：已有简报工件，或用户明说走产线/长视频。"""
-    if any("brief_id" in r for r in results):
+    """长视频产线分支：已有简报工件/派发过 Worker，或用户明说走产线/长视频。"""
+    if any("brief_id" in r or "artifacts" in r for r in results):
         return True
     return any(m.get("role") == "user" and isinstance(m.get("content"), str)
                and not _is_state_msg(m)
@@ -106,26 +95,125 @@ def _pause_intent(text: str) -> bool:
     return any(k in text for k in _PAUSE_WORDS)
 
 
-async def _longform_chat(messages: list[dict], results: list[dict]) -> dict:
-    """九阶段产线脚本：工件状态机驱动，确认闸口留给用户/UI。"""
+_FAIL = ("FAILED", "CONTENT_BLOCKED", "TIMEOUT", "CANCELLED")
+_TERMINAL = _FAIL + ("ARCHIVED",)
+
+
+def _flat_results(results: list[dict]) -> list[dict]:
+    """Supervisor 视野：把 dispatch_worker 交接的 artifacts（工具结果原文）展平进结果视图。"""
+    out = []
+    for r in results:
+        out.append(r)
+        for a in r.get("artifacts") or []:
+            if isinstance(a, dict):
+                out.append(a)
+        for sub in r.get("results") or []:  # 并行扇出交接：逐 Worker 展平
+            out.append(sub)
+            for a in sub.get("artifacts") or []:
+                if isinstance(a, dict):
+                    out.append(a)
+    return out
+
+
+def _dispatch(role: str, task: str) -> dict:
+    return _call("dispatch_worker", {"role": role, "task": task})
+
+
+def _worker_role(messages: list[dict]):
+    first = messages[0] if messages else {}
+    c = str(first.get("content", ""))
+    if first.get("role") == "system" and c.startswith("[Worker:"):
+        return c[len("[Worker:"):].split("]", 1)[0]
+    return None
+
+
+def _worker_inputs(messages: list[dict]) -> tuple:
+    """Worker 任务书与工件快照（run_worker 注入的 DB 事实，防转述漂移）。"""
+    task, snap = "", {}
+    for m in messages:
+        c = m.get("content")
+        if m.get("role") == "user" and isinstance(c, str):
+            if "# 任务书（Supervisor 派发）\n" in c:
+                task = c.split("# 任务书（Supervisor 派发）\n", 1)[1].split("\n\n# 工件快照", 1)[0]
+            if "```json" in c:
+                try:
+                    snap = json.loads(c.split("```json", 1)[1].split("```", 1)[0])
+                except json.JSONDecodeError:
+                    pass
+            break
+    return task, snap
+
+
+def _sup_state(flat: list[dict]) -> dict:
+    """Supervisor 路由状态：全部从工件事实（含 Worker artifacts）确定性推导。"""
+    st = {}
+    st["brief_draft"] = next((x for x in reversed(flat)
+                              if "brief_id" in x and x.get("status") == "draft"), None)
+    st["brief_ok"] = any(x.get("ok") and "brief_id" in x for x in flat)
+    st["script_draft"] = next((x for x in reversed(flat)
+                               if "script_id" in x and x.get("status") == "draft"), None)
+    st["script_ok"] = any(x.get("ok") and "script_id" in x for x in flat)
+    st["sb"] = _latest_storyboard(flat)
+    st["sb_ok"] = any(x.get("ok") and "storyboard_id" in x and "shots" not in x for x in flat)
+    st["optimized"] = {a["shot_id"] for a in flat if a.get("optimized") and a.get("shot_id")}
+    archived = [a for a in flat if a.get("status") == "ARCHIVED" and a.get("shot_id")]
+    st["archived"] = {a["shot_id"] for a in archived}
+    reviewed_assets = {a["asset_id"] for a in flat
+                       if "pass" in a and a.get("asset_id") and "seams" not in a}
+    st["reviewed"] = {a["shot_id"] for a in archived if a.get("result_asset_id") in reviewed_assets}
+    st["anchor"] = next((x.get("result_asset_id") for x in reversed(flat)
+                         if x.get("status") == "ARCHIVED" and not x.get("shot_id")
+                         and x.get("result_asset_id")), None)
+    st["plan"] = next((x for x in reversed(flat) if "edit_plan_id" in x), None)
+    st["composed"] = next((x for x in reversed(flat) if x.get("asset_id") and x.get("shots")), None)
+    st["card"] = any(a.get("tool") == "asset_tag" and a.get("ok") for a in flat)
+    tasks = {}
+    for a in flat:
+        if a.get("task_id") and "status" in a:
+            tasks[a["task_id"]] = a["status"]
+    st["active"] = any(s not in _TERMINAL for s in tasks.values())
+    return st
+
+
+def _route_progress(st: dict):
+    """按工件状态确定性路由下一派发；None=等确认/等任务/已交付。"""
+    sb = st["sb"]
+    if st["composed"]:
+        return None
+    if sb is None:
+        if st["anchor"]:
+            if not st["card"]:
+                # 身份链源头：先落角色卡（逐字身份描述），再切镜绑定
+                return _dispatch("asset-manager", f"定妆照已归档 asset_id={st['anchor']}：打角色卡标签（身份描述逐字落卡）。")
+            return _dispatch("storyboarder", f"S4 分镜：据剧本 beats 切镜，anchors 绑定设定图 asset_id={st['anchor']}，"
+                                             "style/characters 逐字复用 canon 与角色卡。")
+        if st["script_ok"]:
+            return _dispatch("asset-manager", "S3 资产：按剧本 manifest 产主角定妆照并打角色卡标签。")
+        return None
+    if not st["sb_ok"]:
+        return None
+    shots = sb["shots"]
+    unopt = [s for s in shots if s["shot_id"] not in st["optimized"]]
+    if unopt:
+        return _dispatch("storyboarder", f"S5 提示词优化：逐镜优化镜头 {[s['idx'] for s in unopt]}"
+                                         f"（storyboard_id={sb['storyboard_id']}），身份锁逐字。")
+    ungen = [s for s in shots if s["shot_id"] not in st["archived"]]
+    unrev = [s for s in shots if s["shot_id"] in st["archived"] and s["shot_id"] not in st["reviewed"]]
+    if ungen or unrev:
+        return _dispatch("gen-supervisor", f"S6/S7：生成镜头 {[s['idx'] for s in ungen]}，"
+                                           f"核查镜头 {[s['idx'] for s in unrev]}（storyboard_id={sb['storyboard_id']}）。")
+    if st["plan"] is None:
+        return _dispatch("editor", f"S8 剪辑：review_continuity 逐缝裁决后 edit_plan_create 并 compose_video 合成"
+                                   f"（storyboard_id={sb['storyboard_id']}）。")
+    return _dispatch("editor", f"执行剪辑计划合成成片：edit_plan_id={st['plan']['edit_plan_id']}，"
+                               f"storyboard_id={sb['storyboard_id']}。")
+
+
+async def _supervisor_chat(messages: list[dict], results: list[dict], flat: list[dict]) -> dict:
+    """Supervisor 路由脑：只派发/确认/查进度，创作工具不在其工具面。"""
+    st = _sup_state(flat)
     last = next((m for m in reversed(messages) if not _is_state_msg(m)), {})
     r = results[-1] if results else {}
-    brief_draft = next((x for x in reversed(results)
-                        if "brief_id" in x and x.get("status") == "draft"), None)
-    brief_ok = any(x.get("ok") and "brief_id" in x for x in results)
-    script_draft = next((x for x in reversed(results)
-                         if "script_id" in x and x.get("status") == "draft"), None)
-    script_ok = any(x.get("ok") and "script_id" in x for x in results)
-    sb = _latest_storyboard(results)
-    sb_ok = any(x.get("ok") and "storyboard_id" in x and "shots" not in x for x in results)
-    optimized = _called_shot_ids(messages, "prompt_optimize")
-    generated = _generated_shot_ids(messages)
-    reviewed = _reviewed_shot_ids(messages)
-    anchor = next((x.get("result_asset_id") for x in reversed(results)
-                   if x.get("status") == "ARCHIVED" and not x.get("shot_id")
-                   and x.get("result_asset_id")), None)
-    plan = next((x for x in reversed(results) if "edit_plan_id" in x), None)
-    composed = next((x for x in reversed(results) if x.get("asset_id") and x.get("shots")), None)
 
     if last.get("role") == "tool":
         if r.get("error"):
@@ -133,160 +221,283 @@ async def _longform_chat(messages: list[dict], results: list[dict]) -> dict:
         if r.get("updated") and "brief_id" in r:
             return _text(f"【Mock】故事已按你的意见更新（共 {r['chapters']} 章），回到草稿。"
                          "回复「确认」重新确认，剧本将据新故事改编。")
-        if brief_draft and "brief_id" in r and not r.get("ok"):
-            return _text("【Mock】创意简报已产出（S1）：海边日落，12s 三节拍，电影感。"
-                         "回复「确认」或点界面「确认简报」继续。")
         if r.get("ok") and "brief_id" in r:
-            return _call("script_create", {
-                "brief_id": r["brief_id"],
-                "beats": [{"idx": i, "scene": f"海边·节拍{i + 1}", "action": "日落光影变化",
-                           "duration_sec": 4, "emotion": "平静"} for i in range(3)],
-                "manifest": {"characters": ["主角"], "scenes": ["海边"], "props": []}})
-        if script_draft and "script_id" in r and not r.get("ok"):
-            return _text("【Mock】剧本已产出（S2）：3 节拍 × 4s。回复「确认」继续。")
+            return _dispatch("screenwriter", f"S2 剧本：据已确认简报 brief_id={r['brief_id']} 写场景节拍与资产清单。")
         if r.get("ok") and "script_id" in r:
-            return _call("generate_image", {"prompt": "主角定妆照：海边逆光剪影，电影感", "n": 1})
-        if "task_id" in r and "est_cents" in r:
-            return _call("task_status", {"task_id": r["task_id"]})
-        if "status" in r and "task_id" in r:
-            st = r["status"]
-            if st == "ARCHIVED" and not r.get("shot_id"):
-                # 定妆图归档 → S4 分镜（anchors 绑定设定图）
-                return _call("storyboard_create", {
-                    "title": "海边日落 12s", "style": "电影感，暖色逆光",
-                    "characters": "主角：剪影轮廓，长发，风衣",
-                    "anchors": [r["result_asset_id"]], "total_duration": 12,
-                    "shots": [{"prompt": f"海边日落 节拍{i + 1}：主体与光影", "duration": 4,
-                               "resolution": "480P", "beat_idx": i, "shot_size": "中",
-                               "camera": "固定", "seam_to_next": "cut"} for i in range(3)]})
-            if st == "ARCHIVED" and r.get("shot_id"):
-                return _call("review_video", {"asset_id": r["result_asset_id"], "shot_id": r["shot_id"]})
-            if st in ("FAILED", "CONTENT_BLOCKED", "TIMEOUT", "CANCELLED"):
-                return _text(f"【Mock】任务 {r['task_id'][:8]} 失败：{r.get('error_code')}")
-            return _text(f"【Mock】任务 {r['task_id'][:8]} 进行中（{st}），完成后自动继续。")
-        if sb and "storyboard_id" in r and "shots" in r and not r.get("ok"):
-            return _text(f"【Mock】分镜已产出（S4，{len(r['shots'])} 镜）。回复「确认」开始逐镜优化与生成。")
+            return _dispatch("asset-manager", f"S3 资产：按剧本 manifest 产主角定妆照（script_id={r['script_id']}），归档后打角色卡。")
         if r.get("ok") and "storyboard_id" in r and "shots" not in r:
-            nxt = next((s for s in sb["shots"] if s["shot_id"] not in optimized), None)
+            return _dispatch("storyboarder", f"S5 提示词优化：逐镜优化分镜 storyboard_id={r['storyboard_id']}。")
+        if "status" in r and "task_id" in r and "role" not in r:
+            s = r["status"]
+            if s == "ARCHIVED" and not r.get("shot_id"):
+                return _dispatch("asset-manager", f"定妆照已归档 asset_id={r['result_asset_id']}：打角色卡标签（身份描述逐字落卡）。")
+            if s == "ARCHIVED" and r.get("shot_id"):
+                return _dispatch("gen-supervisor", f"S7 核查镜头 shot_id={r['shot_id']}（产物 asset_id={r['result_asset_id']}），通过后继续剩余镜头。")
+            if s in _FAIL:
+                return _text(f"【Mock】任务 {r['task_id'][:8]} 失败：{r.get('error_code')}")
+            return _text(f"【Mock】任务 {r['task_id'][:8]} 进行中（{s}），完成后自动继续。")
+        if "role" in r and "artifacts" in r:
+            if r.get("paused"):
+                return _text("【Mock】Worker 已按你的暂停指令让位，不再提交新生成。回复「继续」恢复产线。")
+            if any(a.get("updated") and "brief_id" in a for a in r["artifacts"]):
+                return _text("【Mock】故事已按你的意见更新，回到草稿。回复「确认」重新确认，剧本将据新故事改编。")
+            if st["active"]:
+                return _text("【Mock】生成任务在途，完成后系统自动唤醒续跑。")
+            if st["brief_draft"] and not st["brief_ok"]:
+                return _text("【Mock】创意简报已产出（S1 · 故事创作 Worker）：海边日落，12s 三章故事，电影感。"
+                             "回复「确认」或点界面「确认简报」继续。")
+            if st["script_draft"] and not st["script_ok"]:
+                return _text("【Mock】剧本已产出（S2 · 编剧 Worker）：3 节拍 × 4s。回复「确认」继续。")
+            if st["sb"] and not st["sb_ok"]:
+                return _text(f"【Mock】分镜已产出（S4 · 分镜师 Worker，{len(st['sb']['shots'])} 镜）。"
+                             "回复「确认」开始逐镜优化与生成。")
+            if st["composed"]:
+                return _text(f"【Mock】成片已合成 🎬 asset_id={st['composed']['asset_id']}，"
+                             f"共 {st['composed']['shots']} 镜。可在时间线视图播放下载。")
+            nxt = _route_progress(st)
             if nxt:
-                return _call("prompt_optimize", {"shot_id": nxt["shot_id"],
-                                                "prompt": nxt["prompt"] + "（优化：身份锁逐字注入，动作单步）",
-                                                "rationale": "Mock 优化"})
-        if r.get("optimized") and r.get("shot_id"):
-            return _call("generate_video", {"shot_id": r["shot_id"]})
-        if "pass" in r and "storyboard_id" not in r:  # 单镜核查结果
-            nxt = next((s for s in sb["shots"] if s["shot_id"] not in optimized), None)
-            if nxt:
-                return _call("prompt_optimize", {"shot_id": nxt["shot_id"],
-                                                "prompt": nxt["prompt"] + "（优化）", "rationale": "Mock"})
-            return _call("review_continuity", {"storyboard_id": sb["storyboard_id"]})
-        if "pass" in r and "storyboard_id" in r and "edit_plan_id" not in r:  # 接缝核查结果
-            return _call("edit_plan_create", {
-                "storyboard_id": sb["storyboard_id"],
-                "seams": [{"after_idx": i, "transition": "cut", "reason": "Mock 裁决"}
-                          for i in range(len(sb["shots"]) - 1)],
-                "color": {"preset": "warm"}})
-        if "edit_plan_id" in r:
-            return _call("compose_video", {"storyboard_id": sb["storyboard_id"],
-                                           "edit_plan_id": r["edit_plan_id"], "description": "Mock 成片"})
-        if r.get("asset_id") and r.get("shots"):
-            return _text(f"【Mock】成片已合成 🎬 asset_id={r['asset_id']}，共 {r['shots']} 镜。"
-                         "可在时间线视图播放下载。")
+                return nxt
+            return _text(f"【Mock】{r.get('role')} Worker 交接：{str(r.get('summary'))[:120]}")
         return _text("【Mock】收到工具结果，继续。")
 
-    # 用户消息：按工件状态推进或等确认
+    # 用户消息 / 系统事件
     user_text = str(last.get("content", ""))
-    # 插话暂停意图：优先于产线推进（与守护栏暂停闸呼应，不再惯性续跑生成）；系统事件不算用户插话
     if not user_text.startswith("[系统事件]") and _pause_intent(user_text):
-        return _text("【Mock】收到，已暂停生成：在途任务会自然结束，但不再提交新的生成任务。"
+        return _text("【Mock】收到，已暂停生成：在途任务会自然结束，但不再派发新的生成任务。"
                      "回复「继续」恢复产线，或直接告诉我你要调整什么。")
     agree = any(k in user_text for k in ("确认", "继续", "开始", "同意"))
-    brief_any = next((x for x in reversed(results) if "brief_id" in x), None)
-    # 新增章节意图：用户给主题，AI 补全标题与正文；append 模式只传新章，现有章由工具在库内保留
+    brief_any = next((x for x in reversed(flat) if "brief_id" in x), None)
+    # 改稿意图：派故事创作 Worker，任务书携带用户原文（不转述改写）
     if brief_any and any(k in user_text for k in ("新增章节", "新增一章", "添加章节", "加一章", "增加一章")):
-        import re
-        m = re.search(r"主题[:：]\s*([^。.\n]+)", user_text)
-        theme = (m.group(1).strip() if m else "新的转折")[:20]
-        return _call("story_update", {"brief_id": brief_any["brief_id"], "mode": "append", "chapters": [
-            {"title": f"新章 · {theme}",
-             "text": f"围绕「{theme}」展开的新叙事段落：镜头转向{theme}，光影与情绪在此承接上一段，为故事补上一层新的注脚。"},
-        ]})
-    # 改故事意图：已有简报且用户要求修改 → 整体重写回草稿
+        return _dispatch("story-writer", f"新增章节（story_update mode=append，只传新章）。用户要求原文：{user_text}")
     if brief_any and any(k in user_text for k in ("修改故事", "改故事", "重写故事")):
-        return _call("story_update", {"brief_id": brief_any["brief_id"], "chapters": [
-            {"title": "第一章 · 金色泡沫", "text": "暮色四合的海边，潮水轻抚沙滩，余晖被浪尖揉碎成金色的泡沫，像海在低声絮语。"},
-            {"title": "第二章 · 海鸟掠影", "text": "镜头从远处的海平线缓缓推近，一只海鸟低低掠过水面，翅尖挑起细碎的光，划出一道亮弧。"},
-            {"title": "第三章 · 归于潮声", "text": "太阳沉入海面，天空从橙红渐变为靛蓝，一切归于安静的潮声，只留下灯塔的微光。"},
-        ]})
-    # 改稿后待重新确认（即使早前已确认过）
+        return _dispatch("story-writer", f"改故事（story_update mode=replace 整体重写）。用户要求原文：{user_text}")
     if brief_any and brief_any.get("updated"):
         return _call("brief_confirm", {"brief_id": brief_any["brief_id"]}) if agree \
             else _text("【Mock】故事修改待确认：回复「确认」或点界面按钮。")
-    if brief_draft is None and not brief_ok:
-        return _call("brief_create", {"content": {
-            "theme": user_text[:40] or "海边日落",
-            "chapters": [
-                {"title": "第一章 · 金色泡沫", "text": "黄昏的海边，浪一层层推上沙滩，又把余晖揉碎成金色的泡沫。"},
-                {"title": "第二章 · 海鸟掠影", "text": "镜头从远处的海平线缓缓拉近，一只海鸟掠过水面，翅膀尖沾起细碎的光。"},
-                {"title": "第三章 · 归于潮声", "text": "最后，太阳沉入海面，天空从橙红渐变为靛蓝，一切归于安静的潮声。"},
-            ],
-            "story": "黄昏的海边，浪一层层推上沙滩，又把余晖揉碎成金色的泡沫。\n"
-                     "镜头从远处的海平线缓缓拉近，一只海鸟掠过水面，翅膀尖沾起细碎的光。\n"
-                     "最后，太阳沉入海面，天空从橙红渐变为靛蓝，一切归于安静的潮声。",
-            "logline": "一支 12 秒的海边日落短片",
-            "narrative_arc": "开场→主体→收尾", "style": "电影感，暖色逆光",
-            "total_duration": 12, "aspect": "16:9", "audio_plan": "环境声+轻配乐"}})
-    if brief_draft and not brief_ok:
-        return _call("brief_confirm", {"brief_id": brief_draft["brief_id"]}) if agree \
+    if st["brief_draft"] is None and not st["brief_ok"]:
+        if "小说" in user_text:
+            return _dispatch("story-writer", f"S1 小说改编：小说落库为分章简报（novel=true，挖点保主线）。用户需求原文：{user_text}")
+        return _dispatch("story-writer", f"S1 主题规划：产创意故事简报（分章文字故事）。用户需求原文：{user_text}")
+    if st["brief_draft"] and not st["brief_ok"]:
+        return _call("brief_confirm", {"brief_id": st["brief_draft"]["brief_id"]}) if agree \
             else _text("【Mock】简报待确认：回复「确认」或点界面按钮。")
-    if script_draft and not script_ok:
-        return _call("script_confirm", {"script_id": script_draft["script_id"]}) if agree \
-            else _text("【Mock】剧本待确认：回复「确认」或点界面按钮。")
-    if sb and not sb_ok:
-        return _call("storyboard_confirm", {"storyboard_id": sb["storyboard_id"]}) if agree \
+    if st["script_draft"] and not st["script_ok"]:
+        return _call("script_confirm", {"script_id": st["script_draft"]["script_id"]}) if agree \
+            else _text("【Mock】剧本待确认：回复「确认」继续。")
+    if st["sb"] and not st["sb_ok"]:
+        return _call("storyboard_confirm", {"storyboard_id": st["sb"]["storyboard_id"]}) if agree \
             else _text("【Mock】分镜待确认：回复「确认」开始生成。")
-    # 自动唤醒（系统事件走用户消息分支）：先重查最近任务拿到终态工具结果
-    last_submit = next((x for x in reversed(results)
+    # 自动唤醒：先重查最近提交任务拿终态
+    last_submit = next((x for x in reversed(flat)
                         if x.get("task_id") and x.get("est_cents") is not None), None)
     if last_submit:
         tid = last_submit["task_id"]
-        st = next((x for x in reversed(results)
-                   if x.get("task_id") == tid and "status" in x and "est_cents" not in x), None)
-        if st is None or st["status"] not in ("ARCHIVED", "FAILED", "CONTENT_BLOCKED", "TIMEOUT", "CANCELLED"):
+        s = next((x for x in reversed(flat)
+                  if x.get("task_id") == tid and "status" in x and "est_cents" not in x), None)
+        if s is None or s["status"] not in _TERMINAL:
             return _call("task_status", {"task_id": tid})
-    # 定妆图已归档但尚无分镜 → 切镜（anchors 绑定设定图）
-    if sb is None and anchor:
-        return _call("storyboard_create", {
-            "title": "海边日落 12s", "style": "电影感，暖色逆光",
-            "characters": "主角：剪影轮廓，长发，风衣",
-            "anchors": [anchor], "total_duration": 12,
-            "shots": [{"prompt": f"海边日落 节拍{i + 1}：主体与光影", "duration": 4,
-                       "resolution": "480P", "beat_idx": i, "shot_size": "中",
-                       "camera": "固定", "seam_to_next": "cut"} for i in range(3)]})
-    if composed:
-        return _text(f"【Mock】成片已完成（asset_id={composed['asset_id'][:8]}）。可以说「第 1 镜重做」体验改稿。")
-    if sb and sb_ok:
-        nxt = next((s for s in sb["shots"] if s["shot_id"] not in optimized), None)
-        if nxt:
-            return _call("prompt_optimize", {"shot_id": nxt["shot_id"],
-                                            "prompt": nxt["prompt"] + "（优化）", "rationale": "Mock"})
-        # 已生成未核查（含自动唤醒场景）：找到最近归档产物补核查
-        unreviewed = next((s for s in sb["shots"]
-                           if s["shot_id"] in generated and s["shot_id"] not in reviewed), None)
-        if unreviewed:
-            ar = next((x for x in reversed(results)
-                       if x.get("status") == "ARCHIVED" and x.get("shot_id") == unreviewed["shot_id"]), None)
-            if ar:
-                return _call("review_video", {"asset_id": ar["result_asset_id"],
-                                              "shot_id": unreviewed["shot_id"]})
-        nxt = next((s for s in sb["shots"] if s["shot_id"] not in generated), None)
-        if nxt:
-            return _call("generate_video", {"shot_id": nxt["shot_id"]})
-        if plan:
-            return _call("compose_video", {"storyboard_id": sb["storyboard_id"],
-                                           "edit_plan_id": plan["edit_plan_id"], "description": "Mock 成片"})
-        return _call("review_continuity", {"storyboard_id": sb["storyboard_id"]})
+    if st["composed"]:
+        return _text(f"【Mock】成片已完成（asset_id={st['composed']['asset_id'][:8]}）。可以说「修改故事」体验改稿。")
+    nxt = _route_progress(st)
+    if nxt:
+        return nxt
     return _text("【Mock】产线推进中，等待任务完成自动继续。")
+
+
+def _worker_story_writer(task, snap, results, last, tag):
+    """故事创作 Worker 脑：故事创作（brief_create）/ 故事扩写改稿（story_update）。"""
+    if last.get("updated") and "brief_id" in last:
+        return _text(f"{tag} 故事已改稿（{last.get('chapters')} 章）回草稿，交 Supervisor 请用户重新确认。")
+    if "brief_id" in last and last.get("status") == "draft":
+        return _text(f"{tag} 创意简报草稿已产出（分章故事），交 Supervisor 请用户确认。")
+    brief = snap.get("brief") or {}
+    if brief.get("brief_id") and any(k in task for k in ("新增章节", "新增一章", "添加章节", "加一章", "增加一章")):
+        import re
+        m = re.search(r"主题[:：]\s*([^。.\n]+)", task)
+        theme = (m.group(1).strip() if m else "新的转折")[:20]
+        return _call("story_update", {"brief_id": brief["brief_id"], "mode": "append", "chapters": [
+            {"title": f"新章 · {theme}",
+             "text": f"围绕「{theme}」展开的新叙事段落：镜头转向{theme}，光影与情绪在此承接上一段，为故事补上一层新的注脚。"}]})
+    if brief.get("brief_id") and any(k in task for k in ("修改故事", "改故事", "重写故事")):
+        return _call("story_update", {"brief_id": brief["brief_id"], "chapters": [
+            {"title": "第一章 · 金色泡沫", "text": "暮色四合的海边，潮水轻抚沙滩，余晖被浪尖揉碎成金色的泡沫，像海在低声絮语。"},
+            {"title": "第二章 · 海鸟掠影", "text": "镜头从远处的海平线缓缓推近，一只海鸟低低掠过水面，翅尖挑起细碎的光，划出一道亮弧。"},
+            {"title": "第三章 · 归于潮声", "text": "太阳沉入海面，天空从橙红渐变为靛蓝，一切归于安静的潮声，只留下灯塔的微光。"}]})
+    theme = task.split("用户需求原文：", 1)[-1][:40] or "海边日落"
+    content = {
+        "theme": theme,
+        "chapters": [
+            {"title": "第一章 · 金色泡沫", "text": "黄昏的海边，浪一层层推上沙滩，又把余晖揉碎成金色的泡沫。"},
+            {"title": "第二章 · 海鸟掠影", "text": "镜头从远处的海平线缓缓拉近，一只海鸟掠过水面，翅膀尖沾起细碎的光。"},
+            {"title": "第三章 · 归于潮声", "text": "最后，太阳沉入海面，天空从橙红渐变为靛蓝，一切归于安静的潮声。"},
+        ],
+        "story": "黄昏的海边，浪一层层推上沙滩，又把余晖揉碎成金色的泡沫。\n"
+                 "镜头从远处的海平线缓缓拉近，一只海鸟掠过水面，翅膀尖沾起细碎的光。\n"
+                 "最后，太阳沉入海面，天空从橙红渐变为靛蓝，一切归于安静的潮声。",
+        "logline": "一支 12 秒的海边日落短片",
+        "narrative_arc": "开场→主体→收尾", "style": "电影感，暖色逆光",
+        "total_duration": 12, "aspect": "16:9", "audio_plan": "环境声+轻配乐"}
+    if "小说" in task:
+        content["novel"] = True  # 小说素材直达：剧本可先产，与简报一并确认
+    return _call("brief_create", {"content": content})
+
+
+def _worker_screenwriter(task, snap, results, last, tag):
+    """编剧 Worker 脑：故事转剧本（script_create）/ 剧本扩写改稿（script_update）。"""
+    if "script_id" in last and last.get("status") == "draft":
+        return _text(f"{tag} 剧本草稿已产出（{last.get('beats')} 节拍），交 Supervisor 请用户确认。")
+    brief = snap.get("brief") or {}
+    script = snap.get("script") or {}
+    if script.get("script_id") and any(k in task for k in ("扩写剧本", "剧本扩写", "修改剧本", "改剧本")):
+        return _call("script_update", {"script_id": script["script_id"], "mode": "append",
+                                       "beats": [{"idx": script.get("beats") or 0, "scene": "外 夜 灯塔",
+                                                  "action": "灯灭，主角摸黑上旋梯", "duration_sec": 4,
+                                                  "emotion": "悬疑"}]})
+    if brief.get("brief_id") and brief.get("status") == "confirmed" and ("剧本" in task or "S2" in task):
+        return _call("script_create", {
+            "brief_id": brief["brief_id"],
+            "beats": [{"idx": i, "scene": f"海边·节拍{i + 1}", "action": "日落光影变化",
+                       "duration_sec": 4, "emotion": "平静"} for i in range(3)],
+            "manifest": {"characters": ["主角"], "scenes": ["海边"], "props": []}})
+    return _text(f"{tag} 简报未确认，无法改编剧本，交 Supervisor 先走 S1 确认。")
+
+
+def _worker_asset(snap, results, last, tag, task=""):
+    style = (snap.get("brief") or {}).get("style") or "电影感，暖色逆光"
+    if "task_id" in last and "est_cents" in last:
+        return _call("task_status", {"task_id": last["task_id"]})
+    if "status" in last and "task_id" in last:
+        s = last["status"]
+        if s == "ARCHIVED":
+            # 角色卡：身份描述逐字落库，后续分镜/生成逐字引用（身份链源头）
+            return _call("asset_tag", {"asset_id": last["result_asset_id"],
+                                       "tags": ["角色", "主角", "定妆照"],
+                                       "description": f"主角：剪影轮廓，长发，风衣（海边逆光，{style}）"})
+        if s in _FAIL:
+            return _text(f"{tag} 定妆照任务失败：{last.get('error_code')}，交接 Supervisor。")
+        return _text(f"{tag} 定妆照任务在途（{s}）task_id={last['task_id']}，交接 Supervisor 等唤醒续跑。")
+    if last.get("ok") and "asset_id" in last:
+        return _text(f"{tag} 定妆照归档+角色卡完成 asset_id={last['asset_id']}（身份描述已逐字落卡）。")
+    # 补卡任务：产物已归档，直接打角色卡（不重复生成）
+    if "角色卡" in task:
+        import re
+        m = re.search(r"asset_id=([0-9a-f]{16,})", task)
+        if m:
+            return _call("asset_tag", {"asset_id": m.group(1),
+                                       "tags": ["角色", "主角", "定妆照"],
+                                       "description": f"主角：剪影轮廓，长发，风衣（海边逆光，{style}）"})
+    return _call("generate_image", {"prompt": f"主角定妆照：剪影轮廓，长发，风衣，海边逆光，{style}", "n": 1})
+
+
+def _worker_storyboarder(task, snap, results, last, tag):
+    sb = snap.get("storyboard")
+    if "storyboard_id" in last and "shots" in last:
+        return _text(f"{tag} 分镜草稿已产出（{len(last['shots'])} 镜），交 Supervisor 请用户确认。")
+    if sb and (sb.get("status") in ("confirmed", "executing", "done") or "优化" in task):
+        done = {a["shot_id"] for a in results if a.get("optimized") and a.get("shot_id")}
+        unopt = [s for s in sb["shots"] if not s.get("optimized") and s["shot_id"] not in done]
+        if unopt:
+            return _call("prompt_optimize", {"shot_id": unopt[0]["shot_id"],
+                                             "prompt": unopt[0]["prompt"] + "（优化：身份锁逐字注入，动作单步）",
+                                             "rationale": "Mock 优化"})
+        return _text(f"{tag} S5 完成：{len(sb['shots'])} 镜提示词全部优化，身份锁逐字保留。")
+    # S4 切镜：角色卡描述逐字 → characters（身份链：简报风格→定妆照→角色卡→分镜→每镜注入）
+    cards = [a for a in snap.get("assets") or []
+             if a["kind"] == "image" and any("角色" in t for t in a.get("tags") or [])]
+    import re
+    m = re.search(r"asset_id=([0-9a-f]{16,})", task)
+    anchor = cards[0]["asset_id"] if cards else (m.group(1) if m else None)
+    characters = cards[0]["description"] if cards else "主角：剪影轮廓，长发，风衣"
+    style = (snap.get("brief") or {}).get("style") or "电影感，暖色逆光"
+    return _call("storyboard_create", {
+        "title": "海边日落 12s", "style": style, "characters": characters,
+        "anchors": [anchor] if anchor else [], "total_duration": 12,
+        "shots": [{"prompt": f"海边日落 节拍{i + 1}：主体与光影", "duration": 4,
+                   "resolution": "480P", "beat_idx": i, "shot_size": "中",
+                   "camera": "固定", "seam_to_next": "cut"} for i in range(3)]})
+
+
+def _worker_gen(snap, results, last, messages, tag):
+    sb = snap.get("storyboard")
+    if not sb:
+        return _text(f"{tag} 项目尚无分镜，请 Supervisor 先派 storyboarder。")
+    shots = sb["shots"]
+    if "task_id" in last and "est_cents" in last:
+        return _call("task_status", {"task_id": last["task_id"]})
+    if "status" in last and "task_id" in last:
+        s = last["status"]
+        if s == "ARCHIVED" and last.get("shot_id"):
+            return _call("review_video", {"asset_id": last["result_asset_id"], "shot_id": last["shot_id"]})
+        if s in _FAIL:
+            return _text(f"{tag} 生成任务失败：{s}，交接 Supervisor 按错误语义处理。")
+        return _text(f"{tag} 任务在途（{s}）task_id={last['task_id']}，交接 Supervisor 等唤醒续跑。")
+    submitted = _called_shot_ids(messages, "generate_video")
+    archived = {a["shot_id"] for a in results if a.get("status") == "ARCHIVED" and a.get("shot_id")}
+    reviewed_assets = {a["asset_id"] for a in results if "pass" in a and a.get("asset_id")}
+    reviewed = {a["shot_id"] for a in results
+                if a.get("status") == "ARCHIVED" and a.get("shot_id")
+                and a.get("result_asset_id") in reviewed_assets}
+    reviewed |= _called_shot_ids(messages, "review_video")
+    reviewed |= {s["shot_id"] for s in shots if s.get("review_pass") is True}
+    archived |= {s["shot_id"] for s in shots if s["status"] == "done"}
+    # 1) 已归档未核查 → 核查
+    for s in shots:
+        if s["shot_id"] in archived and s["shot_id"] not in reviewed:
+            ar = next((a for a in reversed(results)
+                       if a.get("status") == "ARCHIVED" and a.get("shot_id") == s["shot_id"]), None)
+            aid = ar["result_asset_id"] if ar else s.get("chosen_asset_id")
+            if aid:
+                return _call("review_video", {"asset_id": aid, "shot_id": s["shot_id"]})
+    # 2) 未提交 → 生成（优化闭环硬闸门兜底）
+    for s in shots:
+        if s["shot_id"] not in submitted and s["shot_id"] not in archived:
+            if not s.get("optimized"):
+                return _text(f"{tag} 镜{s['idx']} 未走优化闭环，请 Supervisor 先派 storyboarder。")
+            return _call("generate_video", {"shot_id": s["shot_id"]})
+    return _text(f"{tag} S6/S7 完成：{len(shots)} 镜全部生成并核查通过，交接 Supervisor。")
+
+
+def _worker_editor(snap, results, last, tag):
+    sb = snap.get("storyboard") or {}
+    sb_id = sb.get("storyboard_id")
+    if last.get("asset_id") and last.get("shots"):
+        return _text(f"{tag} 成片已合成 asset_id={last['asset_id']}（{last['shots']} 镜），交接 Supervisor 交付。")
+    if "edit_plan_id" in last:
+        return _call("compose_video", {"storyboard_id": sb_id, "edit_plan_id": last["edit_plan_id"],
+                                       "description": "Mock 成片"})
+    if "seams" in last and "storyboard_id" in last:
+        return _call("edit_plan_create", {
+            "storyboard_id": last["storyboard_id"],
+            "seams": [{"after_idx": i, "transition": "cut", "reason": "Mock 裁决"}
+                      for i in range(len(sb.get("shots") or []) - 1)],
+            "color": {"preset": "warm"}})
+    if not sb_id:
+        return _text(f"{tag} 项目尚无分镜，交接 Supervisor。")
+    return _call("review_continuity", {"storyboard_id": sb_id})
+
+
+async def _worker_chat(role: str, messages: list[dict]) -> dict:
+    """Worker 脑：状态从任务书工件快照（DB 事实）+ 本角色工具结果推导，越界即交接。"""
+    results = _tool_results(messages)
+    task, snap = _worker_inputs(messages)
+    last = results[-1] if results else {}
+    tag = f"【Worker:{role}】"
+    if last.get("error"):
+        return _text(f"{tag} 工具出错：{last['error']}，交接 Supervisor 处理。")
+    if role == "story-writer":
+        return _worker_story_writer(task, snap, results, last, tag)
+    if role == "screenwriter":
+        return _worker_screenwriter(task, snap, results, last, tag)
+    if role == "asset-manager":
+        return _worker_asset(snap, results, last, tag, task)
+    if role == "storyboarder":
+        return _worker_storyboarder(task, snap, results, last, tag)
+    if role == "gen-supervisor":
+        return _worker_gen(snap, results, last, messages, tag)
+    if role == "editor":
+        return _worker_editor(snap, results, last, tag)
+    return _text(f"{tag} 未知角色，交接 Supervisor。")
 
 
 async def _chat(messages, tools=None, model=None, stream=True, on_token=None, temperature=0.7) -> dict:
@@ -315,15 +526,25 @@ async def _chat(messages, tools=None, model=None, stream=True, on_token=None, te
     if messages and messages[0].get("role") == "system" and "压缩" in str(messages[0].get("content", "")):
         return _text("【Mock 摘要】早前会话要点。")
 
+    # Worker 脑：角色标记路由（一次性上下文，状态从工件快照推导）
+    role = _worker_role(messages)
+    if role:
+        return await _worker_chat(role, messages)
+
+    # 只读子代理：直接给结论摘要（无计费/副作用能力）
+    if messages and messages[0].get("role") == "system" and "子代理" in str(messages[0].get("content", "")):
+        return _text("【Mock 子代理】核查结论：全部通过，主体身份与场景无显著漂移。")
+
     results = _tool_results(messages)
+    flat = _flat_results(results)
     last = next((m for m in reversed(messages) if not _is_state_msg(m)), {})
     sb = _latest_storyboard(results)
     confirmed = any(r.get("ok") and r.get("status") == "confirmed" for r in results)
     composed = next((r for r in reversed(results) if r.get("asset_id") and r.get("shots")), None)
 
-    # 长视频产线分支：工件状态机驱动 S1→S9（旧两镜路径不受影响）
-    if _is_longform(messages, results):
-        return await _longform_chat(messages, results)
+    # 长视频产线：Supervisor 路由脑（创作经 dispatch_worker 派发）
+    if _is_longform(messages, flat):
+        return await _supervisor_chat(messages, results, flat)
 
     if last.get("role") == "tool":
         r = results[-1] if results else {}

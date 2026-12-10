@@ -1,0 +1,348 @@
+"""Supervisor-Worker 机制回归：一次性上下文/canon 注入/工具面隔离/
+挂起穿透信封/resume 断点重入/暂停让位/计费归属。"""
+from __future__ import annotations
+
+import json
+
+import pytest
+from sqlalchemy import select
+
+from backend.harness import canon, guardrails, loop, workers
+from backend.harness.guardrails import ConfirmationRequired
+from backend.models import Asset, Ledger, Message, Shot, Storyboard, jdump, jload
+from backend.providers import llm
+from backend.tools import registry
+
+
+def _setup_compose_gate(db, project, asset_id: str) -> Storyboard:
+    """confirmed 分镜 + 已选片但未核查的镜头：compose force 触发 review_override 闸口。"""
+    sb = Storyboard(project_id=project.id, version=1, status="confirmed")
+    db.add(sb)
+    db.flush()
+    db.add(Asset(id=asset_id, project_id=project.id, kind="video",
+                 source="generated", path="/nonexistent.mp4"))
+    db.add(Shot(storyboard_id=sb.id, idx=0, prompt="测试镜头",
+                chosen_asset_id=asset_id, status="done"))
+    db.flush()
+    return sb
+
+
+def _compose_call(sb, call_id: str) -> dict:
+    return {"text": "", "usage": {}, "tool_calls": [
+        {"id": call_id, "name": "compose_video",
+         "arguments": json.dumps({"storyboard_id": sb.id, "force": True})}]}
+
+
+async def test_worker_context_isolation_and_canon(db, project, session, monkeypatch):
+    """Worker 一次性上下文：角色 system + canon 逐字块 + 任务书 + 快照；工具面物理子集。"""
+    chars = "主角：剪影轮廓，长发，风衣（海边逆光）"
+    sb = Storyboard(project_id=project.id, version=1, status="confirmed",
+                    spec_json=jdump({"style": "电影感暖色逆光", "characters": chars}))
+    db.add(sb)
+    db.flush()
+    db.add(Asset(id="wrk-card", project_id=project.id, kind="image", source="generated",
+                 path="/nonexistent.jpg", description=chars, tags_json=jdump(["角色", "定妆照"])))
+    canon.record_decision(db, project, "S4 分镜 v1 确认：1镜")
+    seen = {}
+
+    async def fake_chat(messages, **kw):
+        seen["messages"] = messages
+        seen["tools"] = [t["function"]["name"] for t in kw.get("tools") or []]
+        return {"text": "分镜完成交接", "tool_calls": [], "usage": {}}
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    r = await workers.run_worker(db, session, project, "storyboarder", "S4 据剧本切镜")
+    assert r["summary"] == "分镜完成交接" and r["role"] == "storyboarder"
+    # 上下文隔离：只有角色 system + 一次性 user，不含主会话历史
+    assert len(seen["messages"]) == 2
+    system, user = seen["messages"][0]["content"], seen["messages"][1]["content"]
+    assert system.startswith("[Worker:storyboarder]")
+    assert "禁止转述" in system  # WORKER_DISCIPLINE 注入
+    # canon 逐字块：身份锁与角色卡描述逐字在场
+    assert f"[角色设定·身份锁·逐字] {chars}" in user
+    assert f"## 角色卡 asset_id=wrk-card\n{chars}" in user
+    assert "S4 分镜 v1 确认" in user
+    assert "# 任务书（Supervisor 派发）\nS4 据剧本切镜" in user
+    snap = json.loads(user.split("```json\n")[1].split("\n```")[0])
+    assert snap["storyboard"]["storyboard_id"] == sb.id
+    # 工具面物理隔离：只见本角色子集，无计费/合成工具
+    assert set(seen["tools"]) <= set(workers.WORKERS["storyboarder"]["tools"])
+    assert "generate_video" not in seen["tools"] and "compose_video" not in seen["tools"]
+
+
+async def test_worker_gate_envelope_resume_rejected(db, project, session, monkeypatch):
+    """Worker 内闸口 → 信封上抛；用户拒绝 → rejected 结果落断点，Worker 续跑收尾。"""
+    sb = _setup_compose_gate(db, project, "wrk-dummy-rej")
+    calls = iter([_compose_call(sb, "w1"),
+                  {"text": "用户拒绝，调整方案后交回 Supervisor", "tool_calls": [], "usage": {}}])
+
+    async def fake_chat(messages, **kw):
+        return next(calls)
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    with pytest.raises(ConfirmationRequired) as ei:
+        await workers.run_worker(db, session, project, "editor", "S8 合成成片")
+    env = ei.value.worker
+    assert ei.value.reason == "review_override"
+    assert env["role"] == "editor" and env["call"]["name"] == "compose_video"
+    assert env["steps"] == 1 and env["task"] == "S8 合成成片"
+    assert env["messages"][-1]["role"] == "assistant"  # 断点停在调用后、结果前
+
+    r = await workers.resume_worker(db, session, project, env, approved=False)
+    assert r["summary"] == "用户拒绝，调整方案后交回 Supervisor"
+    assert r["artifacts"][-1]["tool"] == "compose_video"
+    assert r["artifacts"][-1]["rejected"] is True
+
+
+async def test_worker_gate_resume_approved(db, project, session, monkeypatch):
+    """用户同意 → confirm_override 消化内层调用，Worker 从断点续跑至交接。"""
+    sb = _setup_compose_gate(db, project, "wrk-dummy-ok")
+    calls = iter([_compose_call(sb, "w1"),
+                  {"text": "合成交接完成", "tool_calls": [], "usage": {}}])
+
+    async def fake_chat(messages, **kw):
+        return next(calls)
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    with pytest.raises(ConfirmationRequired) as ei:
+        await workers.run_worker(db, session, project, "editor", "S8 合成成片")
+    r = await workers.resume_worker(db, session, project, ei.value.worker, approved=True)
+    assert r["summary"] == "合成交接完成"
+    last = r["artifacts"][-1]
+    assert last["tool"] == "compose_video" and "rejected" not in last
+    # 闸口已放行（dummy 素材 ffmpeg 失败是结构化错误，而非再次挂起）
+    assert "核查闸门" not in str(last.get("error", ""))
+
+
+async def test_loop_worker_suspend_resume_reentry(db, project, session, monkeypatch):
+    """全链路：dispatch_worker 内层闸口穿透挂起 → resume 重入再触发新闸口 → 再确认 →
+    外层 dispatch_worker 拿到完整 artifacts 交接。"""
+    sb = _setup_compose_gate(db, project, "wrk-dummy-loop")
+
+    async def fake_chat(messages, **kw):
+        n_tools = sum(1 for m in messages if m["role"] == "tool")
+        if messages[0]["content"].startswith("[Worker:editor]"):
+            if n_tools < 2:  # 前两步各触发一次 compose force 闸口
+                return _compose_call(sb, f"w{n_tools + 1}")
+            return {"text": "剪辑交接：两次合成尝试，产物见 artifacts", "tool_calls": [], "usage": {}}
+        if n_tools == 0:
+            return {"text": "", "usage": {}, "tool_calls": [
+                {"id": "s1", "name": "dispatch_worker",
+                 "arguments": json.dumps({"role": "editor", "task": "S8 合成成片"})}]}
+        return {"text": "剪辑环节完成", "tool_calls": [], "usage": {}}
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    await loop.run_turn(db, session.id, "合成成片")
+    assert session.status == "awaiting_confirmation"
+    pending = jload(session.pending_json)
+    assert pending["call"]["name"] == "dispatch_worker"  # 外层调用保持挂起
+    assert pending["worker"]["role"] == "editor" and pending["worker"]["steps"] == 1
+
+    # 第一次确认：Worker 重入后又触发新闸口 → 再次挂起（信封更新）
+    await loop.resume(db, session.id, True)
+    assert session.status == "awaiting_confirmation"
+    pending2 = jload(session.pending_json)
+    assert pending2["worker"]["steps"] == 2
+    assert pending2["worker"]["call"]["id"] == "w2"
+
+    # 第二次确认：Worker 收尾交接，外层 dispatch_worker 落完整结果
+    await loop.resume(db, session.id, True)
+    assert session.status == "idle"
+    tool_msgs = db.scalars(select(Message).where(Message.session_id == session.id,
+                                                 Message.role == "tool")).all()
+    outer = [jload(m.content_json) for m in tool_msgs
+             if jload(m.content_json)["name"] == "dispatch_worker"]
+    assert len(outer) == 1
+    result = json.loads(outer[0]["result"])
+    assert result["role"] == "editor"
+    assert [a["tool"] for a in result["artifacts"]] == ["compose_video", "compose_video"]
+    assert result["summary"] == "剪辑交接：两次合成尝试，产物见 artifacts"
+
+
+async def test_worker_pause_yield(db, project, session, monkeypatch):
+    """用户暂停：Worker 步边界立即让位，不再调用模型/提交生成。"""
+    async def fail_chat(messages, **kw):
+        raise AssertionError("暂停态不应再调用模型")
+
+    monkeypatch.setattr(llm, "chat", fail_chat)
+    guardrails.set_paused(session.id)
+    try:
+        r = await workers.run_worker(db, session, project, "gen-supervisor", "S6 逐镜生成")
+        assert r["paused"] is True and r["steps"] == 0
+        assert "暂停" in r["summary"]
+    finally:
+        guardrails.clear_paused(session.id)
+
+
+async def test_ledger_worker_role(db, project, session, fake_provider):
+    """计费归属：Worker 派发的生成任务 Ledger 记录 worker_role。"""
+    project.policy_json = jdump({"auto_mode": True})  # 豁免大额闸口，聚焦归属断言
+    db.flush()
+    r = await registry.dispatch(db, session, {
+        "id": "g1", "name": "generate_video",
+        "arguments": json.dumps({"prompt": "海边日落测试", "duration": 4}),
+    }, worker_role="gen-supervisor")
+    assert r.get("task_id"), r
+    led = db.scalars(select(Ledger).where(Ledger.project_id == project.id)).all()
+    assert any(jload(l.spec_json).get("worker_role") == "gen-supervisor" for l in led)
+
+
+async def test_parallel_readonly_fanout(db, project, session, monkeypatch):
+    """tasks[] 并行扇出：各 Worker 隔离上下文并行执行，计费工具从工具面移除。"""
+    seen_tools = {}
+
+    async def fake_chat(messages, **kw):
+        role = messages[0]["content"].split("[Worker:")[1].split("]")[0]
+        seen_tools[role] = [t["function"]["name"] for t in kw.get("tools") or []]
+        assert len(messages) == 2  # 各自一次性上下文，互不串扰
+        return {"text": f"{role} 只读核查完成", "tool_calls": [], "usage": {}}
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    r = await registry.dispatch(db, session, {
+        "id": "p1", "name": "dispatch_worker",
+        "arguments": json.dumps({"tasks": [
+            {"role": "gen-supervisor", "task": "核查镜1产物"},
+            {"role": "editor", "task": "检查接缝连续性"},
+        ]}),
+    })
+    assert r["parallel"] is True
+    assert {x["role"] for x in r["results"]} == {"gen-supervisor", "editor"}
+    assert set(seen_tools) == {"gen-supervisor", "editor"}
+    for tools in seen_tools.values():
+        assert not (set(tools) & workers.BILLING_TOOLS)
+
+
+async def test_parallel_billing_hard_block(db, project, session, monkeypatch):
+    """并行只读硬拦截：模型越界调计费工具 → 结构化错误，不产生任务。"""
+    from backend.models import Task
+    calls = iter([
+        {"text": "", "usage": {}, "tool_calls": [
+            {"id": "b1", "name": "generate_video",
+             "arguments": json.dumps({"prompt": "越界生成", "duration": 4})}]},
+        {"text": "交回 Supervisor 串行派发", "tool_calls": [], "usage": {}},
+    ])
+
+    async def fake_chat(messages, **kw):
+        return next(calls)
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    r = await workers.run_worker(db, session, project, "gen-supervisor", "核查", readonly=True)
+    assert "拦截" in r["artifacts"][-1]["error"]
+    assert not db.scalars(select(Task).where(Task.project_id == project.id)).all()
+
+
+async def test_parallel_limit(db, session):
+    """扇出上限：>3 项拒绝，控制并发成本。"""
+    r = await registry.dispatch(db, session, {
+        "id": "p2", "name": "dispatch_worker",
+        "arguments": json.dumps({"tasks": [
+            {"role": "editor", "task": f"只读检查{i}"} for i in range(4)]}),
+    })
+    assert "超限" in r["error"]
+
+
+async def test_canon_truncation_protects_identity(db, project):
+    """canon 超限：先压章节正文，身份锁/角色卡/决策日志永不截断。"""
+    from backend.models import Brief
+    chars = "主角：剪影轮廓，长发，风衣（海边逆光）"
+    chapters = [{"title": f"章{i}", "text": "海边日落叙事铺陈。" * 60} for i in range(20)]
+    db.add(Brief(project_id=project.id, status="confirmed",
+                 content_json=jdump({"theme": "海边", "style": "电影感", "chapters": chapters})))
+    db.add(Storyboard(project_id=project.id, version=1, status="confirmed",
+                      spec_json=jdump({"style": "电影感暖色逆光", "characters": chars})))
+    db.add(Asset(id="canon-card", project_id=project.id, kind="image", source="generated",
+                 path="/nonexistent.jpg", description=chars, tags_json=jdump(["角色"])))
+    canon.record_decision(db, project, "S4 分镜 v1 确认：20镜")
+    block = canon.build_block(db, project)
+    assert len(block) <= canon.MAX_BLOCK_CHARS
+    # 保护段完整：身份锁/角色卡/决策日志逐字在场
+    assert f"[角色设定·身份锁·逐字] {chars}" in block
+    assert f"## 角色卡 asset_id=canon-card\n{chars}" in block
+    assert "S4 分镜 v1 确认：20镜" in block
+    # 章节标题全保留，正文被压缩
+    assert "### 第20章 章19" in block
+    assert "章节正文已压缩" in block
+
+
+async def test_story_writer_critique_round(db, project, session, monkeypatch):
+    """故事创作自检修订轮：草稿落库后强制注入一次清单自检，且只注入一次。"""
+    seen_last_user = []
+    state = {"n": 0}
+
+    async def fake_chat(messages, **kw):
+        state["n"] += 1
+        users = [m["content"] for m in messages if m["role"] == "user"]
+        seen_last_user.append(users[-1])
+        if state["n"] == 1:
+            return {"text": "", "usage": {}, "tool_calls": [
+                {"id": "c1", "name": "brief_create", "arguments": json.dumps({"content": {
+                    "theme": "海边", "chapters": [{"title": "第一章", "text": "海边日落。"}],
+                    "story": "海边日落。"}})}]}
+        if state["n"] == 2:
+            # 自检消息已注入；模拟修订：story_update 逐字保留原章
+            bid = json.loads(messages[-2]["content"])["brief_id"]
+            return {"text": "", "usage": {}, "tool_calls": [
+                {"id": "c2", "name": "story_update", "arguments": json.dumps({
+                    "brief_id": bid, "mode": "replace",
+                    "chapters": [{"title": "第一章", "text": "海边日落，浪声渐起。"}]})}]}
+        return {"text": "自检完成，交接", "tool_calls": [], "usage": {}}
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    r = await workers.run_worker(db, session, project, "story-writer", "S1 写故事")
+    assert r["summary"] == "自检完成，交接"
+    assert seen_last_user[1].startswith("[自检修订轮]")  # 第二次调用前已注入
+    assert seen_last_user[2].startswith("[自检修订轮]")  # 修订后不重复注入
+    assert [a["tool"] for a in r["artifacts"]] == ["brief_create", "story_update"]
+
+
+async def test_screenwriter_script_critique_round(db, project, session, monkeypatch):
+    """剧本草稿同样触发自检修订轮：script_create 落库后注入，script_update 修订后不重复。"""
+    def _call(name, args, cid):
+        return {"id": cid, "name": name, "arguments": json.dumps(args, ensure_ascii=False)}
+
+    r = await registry.dispatch(db, session, _call("brief_create", {"content": {
+        "theme": "海边", "total_duration": 12}}, "b0"))
+    bid = r["brief_id"]
+    await registry.dispatch(db, session, _call("brief_confirm", {"brief_id": bid}, "b1"))
+    seen_last_user = []
+    state = {"n": 0}
+
+    async def fake_chat(messages, **kw):
+        state["n"] += 1
+        users = [m["content"] for m in messages if m["role"] == "user"]
+        seen_last_user.append(users[-1])
+        if state["n"] == 1:
+            return {"text": "", "usage": {}, "tool_calls": [
+                {"id": "c1", "name": "script_create", "arguments": json.dumps({
+                    "brief_id": bid,
+                    "beats": [{"idx": 0, "scene": "外 日 海边", "duration_sec": 12}]})}]}
+        if state["n"] == 2:
+            sid = json.loads(messages[-2]["content"])["script_id"]
+            return {"text": "", "usage": {}, "tool_calls": [
+                {"id": "c2", "name": "script_update", "arguments": json.dumps({
+                    "script_id": sid, "mode": "append",
+                    "beats": [{"idx": 1, "scene": "外 夜 灯塔", "duration_sec": 5}]})}]}
+        return {"text": "剧本自检完成，交接", "tool_calls": [], "usage": {}}
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    r = await workers.run_worker(db, session, project, "screenwriter", f"S2 据简报写剧本 brief_id={bid}")
+    assert r["summary"] == "剧本自检完成，交接"
+    assert seen_last_user[1].startswith("[自检修订轮]")
+    assert seen_last_user[2].startswith("[自检修订轮]")
+    assert [a["tool"] for a in r["artifacts"]] == ["script_create", "script_update"]
+
+
+def test_story_script_worker_separation():
+    """故事/剧本双子代理物理隔离：故事工具只在 story-writer，剧本工具只在 screenwriter。"""
+    sw = workers.WORKERS["story-writer"]
+    scr = workers.WORKERS["screenwriter"]
+    assert {"brief_create", "story_update"} <= set(sw["tools"])
+    assert not {"script_create", "script_update"} & set(sw["tools"])
+    assert {"script_create", "script_update"} <= set(scr["tools"])
+    assert not {"brief_create", "story_update"} & set(scr["tools"])
+    assert sw["skills"] == ["story-craft"] and scr["skills"] == ["screenwriting-craft"]
+    # 自检规则分角色：故事草稿对照 story-craft，剧本草稿对照 screenwriting-craft
+    assert workers._CRITIQUE_RULES["story-writer"][2] is workers.STORY_CRITIQUE_PROMPT
+    assert workers._CRITIQUE_RULES["screenwriter"][2] is workers.SCRIPT_CRITIQUE_PROMPT
+    assert "story-craft" in workers.STORY_CRITIQUE_PROMPT
+    assert "screenwriting-craft" in workers.SCRIPT_CRITIQUE_PROMPT

@@ -1,0 +1,326 @@
+"""Supervisor-Worker 多智能体：专业 Worker 的一次性上下文与 DB 事实交接。
+
+防偏移设计（长短期记忆分层）：
+- 长期记忆 = canon 故事圣经（harness.canon，DB 工件确定性推导）+ 决策日志；
+- 短期记忆 = Worker 一次性上下文：角色 prompt + canon 逐字块 + 结构化任务书
+  + 工件快照（DB 实时事实），用完即弃，不做跨任务累积，防转述漂移；
+- 交接 = artifacts（Worker 工具结果原文，DB 事实）而非 summary 转述；
+  Supervisor 据 artifacts 路由，summary 仅供向用户播报。
+
+工具面物理隔离：Worker 只见本角色工具子集；计费闸口 ConfirmationRequired
+携带 worker 信封穿透到主 Loop 挂起，用户确认后 resume_worker 从断点重入。
+"""
+from __future__ import annotations
+
+import json
+import logging
+
+from sqlalchemy import select
+
+from .. import config
+from ..models import TERMINAL, Asset, Shot, Task, jdump, jload
+from ..providers import llm
+from . import canon, events, guardrails, pipeline, skills
+from .guardrails import ConfirmationRequired
+
+log = logging.getLogger("bv.workers")
+
+# 通用纪律：所有 Worker 共享（角色 prompt 之后拼接）
+WORKER_DISCIPLINE = """# 纪律（防故事/角色偏移）
+- 故事圣经（canon 逐字块）是故事与角色的唯一事实源：创作必须承接已确认的章节/节拍/设定，禁止另起炉灶。
+- 角色外观/风格一律逐字引用 canon 与身份锁，禁止转述、改写或"优化"设定；提示词中的身份锁块原样保留。
+- 工件快照是 DB 实时事实：ID 引用一律用快照中的完整值，不要凭空编造或凭记忆补全。
+- 需要改动故事/角色设定，或产物草稿需用户确认时：结束任务并在 summary 中说明，由 Supervisor 与用户交互，不要自行确认。
+- 每步只执行一个工具调用；领域知识按需 load_skill，不要凭记忆猜模型参数。
+- 完成任务后用中文输出交接摘要（≤200字）：做了什么/产物 ID/待 Supervisor 处理的事项。不要输出过程流水账。"""
+
+# 角色定义：tools 为物理工具子集；model 为 models.yaml defaults 档位；skills 全文注入（一次性上下文无缓存负担）
+WORKERS: dict[str, dict] = {
+    "story-writer": {
+        "title": "故事创作（S1 主题规划）",
+        "system": "你是故事创作 Worker，两种任务：①故事创作：brief_create 产分章文字故事（每章一个叙事段落，"
+                  "钩子开场/四拍推进/章末钩子）；用户不想写故事时按任务书用概要模式（synopsis=true，chapters 为幕概要）；"
+                  "用户提供小说素材时改编落库（novel=true，挖点保主线，分章承接小说章节）；"
+                  "②故事扩写/改稿：story_update（append 只传新章；replace 时未涉及章节逐字保留）。"
+                  "产出草稿即结束任务（用户确认由 Supervisor 负责）。",
+        "tools": ["brief_create", "story_update", "pipeline_get", "asset_list", "load_skill"],
+        "skills": ["story-craft"],
+        "model": "reasoning_strong",
+        "max_steps": 8,
+    },
+    "screenwriter": {
+        "title": "编剧（S2 剧本）",
+        "system": "你是专业编剧 Worker，三种任务：①故事转剧本：据已确认故事改编节拍（砍支线保主线，动作优先于台词；"
+                  "小说素材简报 novel=true 同铁则，保小说主线与名场面）；"
+                  "②剧本扩写/改稿：script_update 丰富节拍与台词（append 只传新拍；未涉及节拍与 manifest 逐字保留）；"
+                  "③剧本直达：据 story-writer 已产的概要简报（synopsis=true）script_create 直接产完整剧本，"
+                  "概要与剧本由 Supervisor 一并确认。"
+                  "产出草稿即结束任务（用户确认由 Supervisor 负责）。",
+        "tools": ["script_create", "script_update", "pipeline_get", "asset_list", "load_skill"],
+        "skills": ["screenwriting-craft"],
+        "model": "reasoning_strong",
+        "max_steps": 8,
+    },
+    "asset-manager": {
+        "title": "资产管理员（S3 定妆照/场景锚点 + 角色卡）",
+        "system": "你是资产管理 Worker：按剧本 manifest 产角色定妆照与场景锚点图。"
+                  "定妆照提示词必须逐字携带 canon 角色设定（身份锁）；产物归档后 asset_tag 打角色卡标签"
+                  "（tags 含『角色』，description 逐字复制角色设定）。异步任务提交后查一次进度即可结束交接。",
+        "tools": ["generate_image", "asset_tag", "asset_list", "asset_get",
+                  "task_status", "estimate_cost", "load_skill"],
+        "skills": ["bailian-pitfalls"],
+        "model": "fast",
+        "max_steps": 8,
+    },
+    "storyboarder": {
+        "title": "分镜师（S4 分镜 + S5 提示词优化）",
+        "system": "你是分镜师 Worker，两种入口：①剧本转分镜（主路径）：据剧本 beats 切镜；②小说转分镜（直达接力）："
+                  "小说已经故事/剧本 Worker 改编为 beats，切镜时对照 canon 小说章节核对主线覆盖，漏名场面即交接补拍。"
+                  "切镜工艺（shot_size/camera/seam_to_next/beat_idx）：按段落类型定景别运镜（环境→大全景/全景，"
+                  "进场→中远，对白→中近/特写，表情细节→大特写，动作→跟拍）；氛围推断色调/光线/音效；"
+                  "时长按场景类型（动作 0.5-2s/对白 3-6s/情绪 2-4s/环境 3-8s）。"
+                  "每镜 prompt 为画面描述（主体+场景+动作+镜头语言）；style/characters 逐字复用 canon 身份锁，"
+                  "anchors 绑定设定图。S5 逐镜 prompt_optimize：简单镜按万相公式；多主体/声画同步镜按"
+                  "『主体起始状态→动作因果链→运镜起幅落幅→声音台词预算』组织；台词按约4.5字/秒核算时长；"
+                  "规格只放 params 不写正文；身份锁与光线逐字保留。",
+        "tools": ["storyboard_create", "storyboard_update", "prompt_optimize", "storyboard_get",
+                  "pipeline_get", "asset_list", "asset_get", "load_skill"],
+        "skills": ["storyboard-craft", "wan-video-prompting"],
+        "model": "reasoning",
+        "max_steps": 14,
+    },
+    "gen-supervisor": {
+        "title": "生成督导（S6 逐镜生成 + S7 核查选片）",
+        "system": "你是生成督导 Worker：逐镜 generate_video（动作连续接缝传 chain_from_shot_id，关键镜 candidates=2-3），"
+                  "归档后 review_video 核查，多候选 select_shot_asset 选片；不合格先 load_skill wan-video-prompting，"
+                  "按 suggestion 改写重生成（动作因果链/运镜起落幅/台词时长预算），禁止原参数重试。"
+                  "异步任务在途时结束交接（task_id 写入 summary），系统唤醒后 Supervisor 会再派你续跑。",
+        "tools": ["generate_video", "task_status", "task_cancel", "review_video", "review_continuity",
+                  "select_shot_asset", "fetch_video_frames", "storyboard_get", "asset_list",
+                  "estimate_cost", "spawn_subagent", "load_skill"],
+        "skills": ["long-video-consistency"],
+        "model": "reasoning",
+        "max_steps": 14,
+    },
+    "editor": {
+        "title": "剪辑师（S8 剪辑合成 + S9 交付终检）",
+        "system": "你是剪辑师 Worker：review_continuity 逐缝裁决后 edit_plan_create（逐缝转场/裁剪/调色/声音），"
+                  "compose_video 传 edit_plan_id 合成；成片 review_video 终检后交接交付。裁决结论逐字引用，不要盲改接缝。",
+        "tools": ["review_continuity", "edit_plan_create", "compose_video", "review_video",
+                  "fetch_video_frames", "storyboard_get", "asset_list", "asset_get",
+                  "task_status", "estimate_cost", "load_skill"],
+        "skills": ["long-video-consistency"],
+        "model": "fast",
+        "max_steps": 10,
+    },
+}
+
+# Supervisor 工具面（长视频模式）：路由/验收/闸口/用户交互，创作工具物理隔离在 Worker
+SUPERVISOR_TOOLS = [
+    "dispatch_worker", "spawn_subagent",
+    "task_status", "task_cancel", "asset_list", "asset_get",
+    "estimate_cost", "load_skill", "pipeline_get", "storyboard_get",
+    "brief_confirm", "script_confirm", "storyboard_confirm",
+]
+
+# 计费工具：只读并行扇出时物理拦截（计费一律串行，闸口/预算口径不被并发击穿）
+BILLING_TOOLS = {"generate_image", "generate_video", "compose_video"}
+
+# 创作自检修订轮：草稿落库后强制一轮对照本角色 Skill 清单的自检（代码级保证，不靠模型自觉）
+STORY_CRITIQUE_PROMPT = (
+    "[自检修订轮] 故事草稿已落库。现在对照 story-craft 的自检清单逐条检查刚产出的草稿："
+    "开场钩子/章节四拍（目标→阻碍→转折→钩子）/情绪回报密度（无连续抽象抒情死区）/"
+    "可视化动作而非情绪宣布/与 canon 逐字块一致/扩写改稿时未涉及章节是否逐字保留。"
+    "有硬伤：用 story_update 修订一次（无需改动的章节逐字保留）；"
+    "全部达标：直接输出交接摘要。只允许这一轮修订，不要循环自检。"
+)
+SCRIPT_CRITIQUE_PROMPT = (
+    "[自检修订轮] 剧本草稿已落库。现在对照 screenwriting-craft 的自检清单逐条检查刚产出的草稿："
+    "每拍 scene 格式/action 与台词分离/单句台词≤15字/动作优先于台词/冲突密度与情绪曲线起伏/"
+    "manifest 与 canon 逐字一致/扩写时未涉及节拍是否逐字保留/无 AI 味表达（不由得/顿时/心中暗道）。"
+    "有硬伤：用 script_update 修订一次（无需改动的节拍逐字保留）；"
+    "全部达标：直接输出交接摘要。只允许这一轮修订，不要循环自检。"
+)
+# 角色 → (触发自检的工具, 产物 ID 键, 自检提示词)
+_CRITIQUE_RULES = {
+    "story-writer": (("brief_create", "story_update"), "brief_id", STORY_CRITIQUE_PROMPT),
+    "screenwriter": (("script_create", "script_update"), "script_id", SCRIPT_CRITIQUE_PROMPT),
+}
+
+
+def snapshot(db, project) -> dict:
+    """工件快照：DB 实时事实的确定性投影（Worker 任务书附件，mock 脑也据此驱动）。"""
+    brief = pipeline.latest_brief(db, project.id)
+    script = pipeline.latest_script(db, project.id)
+    sb = pipeline.latest_storyboard(db, project.id)
+    out: dict = {"stage": pipeline.stage_of(db, project)}
+    if brief is not None:
+        c = jload(brief.content_json)
+        out["brief"] = {"brief_id": brief.id, "status": brief.status,
+                        "theme": c.get("theme"), "style": c.get("style"),
+                        "chapters": [ch.get("title") for ch in c.get("chapters") or []]}
+    if script is not None:
+        c = jload(script.content_json)
+        out["script"] = {"script_id": script.id, "status": script.status,
+                         "beats": len(c.get("beats") or []), "manifest": c.get("manifest") or {}}
+    if sb is not None:
+        spec = jload(sb.spec_json)
+        shots = db.scalars(select(Shot).where(Shot.storyboard_id == sb.id)
+                           .order_by(Shot.idx).limit(30)).all()
+        out["storyboard"] = {
+            "storyboard_id": sb.id, "version": sb.version, "status": sb.status,
+            "style": spec.get("style"), "characters": spec.get("characters"),
+            "anchors": spec.get("anchors") or [],
+            "shots": [{"shot_id": s.id, "idx": s.idx, "prompt": s.prompt,
+                       "params": jload(s.params_json), "status": s.status,
+                       "optimized": s.optimized, "chosen_asset_id": s.chosen_asset_id,
+                       "review_pass": jload(s.last_review_json, {}).get("pass")} for s in shots],
+        }
+    assets = db.scalars(select(Asset).where(Asset.project_id == project.id)
+                        .order_by(Asset.created_at.desc()).limit(15)).all()
+    out["assets"] = [{"asset_id": a.id, "kind": a.kind, "source": a.source,
+                      "description": a.description[:80], "tags": jload(a.tags_json, [])} for a in assets]
+    tasks = db.scalars(select(Task).where(Task.project_id == project.id,
+                                          Task.status.not_in(TERMINAL))
+                       .order_by(Task.created_at.desc()).limit(10)).all()
+    out["active_tasks"] = [{"task_id": t.id, "kind": t.kind, "status": t.status,
+                            "shot_id": t.shot_id} for t in tasks]
+    composed = db.scalars(select(Asset).where(Asset.project_id == project.id,
+                                              Asset.source == "composed")).first()
+    out["composed_asset_id"] = composed.id if composed else None
+    return out
+
+
+def build_messages(db, project, role: str, task: str) -> list[dict]:
+    """Worker 一次性上下文：角色 prompt + canon 逐字块 + 任务书 + 工件快照。"""
+    spec = WORKERS[role]
+    system = f"[Worker:{role}] {spec['title']}\n{spec['system']}\n\n{WORKER_DISCIPLINE}"
+    for name in spec["skills"]:
+        try:
+            system += f"\n\n# Skill: {name}\n{skills.load(name)}"
+        except KeyError:
+            pass  # Skill 尚未创建时降级为目录（load_skill 按需）
+    system += "\n\n# 其他可用 Skills（load_skill 加载）\n" + skills.summary()
+    parts = []
+    canon_block = canon.build_block(db, project)
+    if canon_block:
+        parts.append(canon_block)
+    parts.append("# 任务书（Supervisor 派发）\n" + task)
+    parts.append("# 工件快照（DB 实时事实，JSON）\n```json\n"
+                 + json.dumps(snapshot(db, project), ensure_ascii=False) + "\n```")
+    return [{"role": "system", "content": system},
+            {"role": "user", "content": "\n\n".join(parts)}]
+
+
+def _result_message(call_id: str, result: dict) -> dict:
+    return {"role": "tool", "tool_call_id": call_id,
+            "content": json.dumps(result, ensure_ascii=False)[:config.TOOL_RESULT_CHARS]}
+
+
+async def run_worker(db, session, project, role: str, task: str, state: dict | None = None,
+                     readonly: bool = False) -> dict:
+    """执行 Worker 子 Loop。state 非空时从挂起断点重入（信封恢复）。
+
+    readonly=True 用于并行扇出：计费工具从工具面移除且执行时硬拦截。
+    返回 {role, summary, steps, artifacts}：artifacts 为工具结果原文（DB 事实交接）。
+    ConfirmationRequired 附 worker 信封上抛，由主 Loop 挂起等用户确认。
+    """
+    from ..tools import registry
+
+    spec = WORKERS[role]
+    if state is None:
+        messages = build_messages(db, project, role, task)
+        artifacts: list[dict] = []
+        steps = 0
+    else:
+        messages = state["messages"]
+        artifacts = state.get("artifacts") or []
+        steps = state.get("steps") or 0
+    tool_names = [t for t in spec["tools"] if not (readonly and t in BILLING_TOOLS)]
+    schemas = registry.openai_schemas(tool_names)
+    model = config.default_model(spec["model"])
+    events.emit(db, session.id, "worker_start", {
+        "role": role, "task": task[:200], "resumed": state is not None, "readonly": readonly})
+
+    for _ in range(max(1, spec["max_steps"] - steps)):
+        if guardrails.is_paused(session.id):
+            # 用户插话暂停：Worker 立即让位（在途任务自然结束，不再提交新生成）
+            summary = "用户已要求暂停：Worker 停止推进，未提交新生成任务。等用户恢复后由 Supervisor 重新派发。"
+            events.emit(db, session.id, "worker_done", {"role": role, "steps": steps, "paused": True})
+            return {"role": role, "summary": summary, "steps": steps,
+                    "artifacts": artifacts[-20:], "paused": True}
+        resp = await llm.chat(messages, tools=schemas, model=model, stream=False)
+        steps += 1
+        session.tokens_used += int((resp.get("usage") or {}).get("total_tokens") or 0)
+        if not resp["tool_calls"]:
+            events.emit(db, session.id, "worker_done", {
+                "role": role, "steps": steps, "summary": resp["text"][:300]})
+            return {"role": role, "summary": resp["text"], "steps": steps, "artifacts": artifacts[-20:]}
+        messages.append({
+            "role": "assistant", "content": resp["text"] or "",
+            "tool_calls": [
+                {"id": tc["id"], "type": "function",
+                 "function": {"name": tc["name"], "arguments": tc["arguments"]}}
+                for tc in resp["tool_calls"]
+            ],
+        })
+        call = resp["tool_calls"][0]  # 单步单调用（与主 Loop 同约束）
+        if len(resp["tool_calls"]) > 1:
+            result = {"error": "单步单调用约束：本调用被顺延，请在下一步重新发起。"}
+        elif readonly and call["name"] in BILLING_TOOLS:
+            # 并行只读硬拦截：不依赖模型自觉，计费必须回 Supervisor 串行派发
+            result = {"error": "并行只读模式：计费工具被拦截。请结束任务交回 Supervisor 串行派发。"}
+        else:
+            try:
+                result = await registry.dispatch(db, session, call, worker_role=role)
+            except ConfirmationRequired as cr:
+                # 挂起穿透：信封携带 Worker 断点，用户确认后 resume_worker 重入
+                cr.worker = {"role": role, "task": task, "call": call,
+                             "messages": messages, "artifacts": artifacts, "steps": steps}
+                raise
+            except Exception as e:
+                log.exception("Worker %s 工具 %s 执行失败", role, call["name"])
+                result = {"error": str(e)}
+        messages.append(_result_message(call["id"], result))
+        if isinstance(result, dict):
+            artifacts.append({"tool": call["name"], **result})
+        # 创作草稿落库后注入一次自检修订轮（故事/剧本各对照本角色 Skill；从 messages 推导已注入标记，断点重入不重复）
+        rule = _CRITIQUE_RULES.get(role)
+        if (rule and call["name"] in rule[0]
+                and isinstance(result, dict)
+                and result.get(rule[1]) and not result.get("error")
+                and not any(m.get("role") == "user"
+                            and str(m.get("content", "")).startswith("[自检修订轮]")
+                            for m in messages)):
+            messages.append({"role": "user", "content": rule[2]})
+        events.push(session.id, "worker_step", {
+            "role": role, "step": steps, "tool": call["name"],
+            "ok": not (isinstance(result, dict) and result.get("error")),
+        })
+    summary = "Worker 步数耗尽：已完成部分工作（见 artifacts），请 Supervisor 拆小任务后重新派发。"
+    events.emit(db, session.id, "worker_done", {"role": role, "steps": steps, "steps_exhausted": True})
+    return {"role": role, "summary": summary, "steps": steps,
+            "artifacts": artifacts[-20:], "steps_exhausted": True}
+
+
+async def resume_worker(db, session, project, envelope: dict, approved: bool) -> dict:
+    """用户确认后从 Worker 断点重入：先消化挂起的内层调用，再继续子 Loop。"""
+    from ..tools import registry
+
+    role = envelope["role"]
+    messages = envelope["messages"]
+    call = envelope["call"]
+    if approved:
+        try:
+            result = await registry.dispatch(db, session, call, confirm_override=True, worker_role=role)
+        except Exception as e:
+            result = {"error": str(e)}
+    else:
+        result = {"rejected": True,
+                  "message": "用户拒绝了本次执行。请调整方案（降低成本/换档位）或结束任务交由 Supervisor 询问用户，不要原样重试。"}
+    messages.append(_result_message(call["id"], result))
+    artifacts = envelope.get("artifacts") or []
+    if isinstance(result, dict):
+        artifacts.append({"tool": call["name"], **result})
+    state = {"messages": messages, "artifacts": artifacts, "steps": envelope.get("steps") or 0}
+    return await run_worker(db, session, project, role, envelope["task"], state=state)

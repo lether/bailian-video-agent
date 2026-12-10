@@ -9,7 +9,7 @@ from .. import config
 from ..models import Message, Project, Session, jdump, jload
 from ..providers import llm
 from . import context, events, progress
-from . import guardrails
+from . import guardrails, pipeline, workers
 from .guardrails import ConfirmationRequired
 
 log = logging.getLogger("bv.loop")
@@ -120,7 +120,28 @@ async def resume(db, session_id: str, approved: bool):
     guardrails.clear_paused(session_id)  # 确认即同意推进：解除暂停态
     events.emit(db, session_id, "confirmation_resolved", {"approved": approved, "call": call["name"]})
 
-    if approved:
+    worker_env = pending.get("worker")
+    if worker_env:
+        # Worker 内层闸口挂起：确认后从 Worker 断点重入，外层 dispatch_worker 调用拿到完整交接结果
+        try:
+            result = await workers.resume_worker(db, session, project, worker_env, approved)
+        except ConfirmationRequired as cr:
+            # 重入后又触发新闸口：再次挂起（信封更新）
+            session.status = "awaiting_confirmation"
+            session.pending_json = jdump({
+                "call": call, "reason": cr.reason, "detail": cr.detail,
+                "worker": getattr(cr, "worker", None),
+            })
+            db.flush()
+            events.emit(db, session_id, "confirmation_request", {
+                "reason": cr.reason, "detail": cr.detail, "tool": call["name"],
+                "arguments": call["arguments"][:1000],
+            })
+            progress.update(db, project, session)
+            return
+        except Exception as e:
+            result = {"error": str(e)}
+    elif approved:
         try:
             result = await registry.dispatch(db, session, call, confirm_override=True)
         except Exception as e:
@@ -140,8 +161,6 @@ async def resume(db, session_id: str, approved: bool):
 async def _continue(db, session, project, messages: list[dict]):
     from ..tools import registry
 
-    schemas = registry.openai_schemas()
-
     async def on_token(t: str):
         events.push(session.id, "agent_token", {"text": t})
 
@@ -149,6 +168,9 @@ async def _continue(db, session, project, messages: list[dict]):
         if _interrupts.pop(session.id, None):
             # 用户插话：重建上下文（含最新落库消息），优先响应最新指令
             messages = context.build(db, session, project)
+        # 工具面按模式每步重算：长视频=Supervisor 路由面（创作物理隔离在 Worker）；直接模式=全量快路径
+        names = None if pipeline.mode_of(db, project) == "direct" else workers.SUPERVISOR_TOOLS
+        schemas = registry.openai_schemas(names)
         try:
             resp = await llm.chat(messages, tools=schemas, on_token=on_token)
         except Exception as e:
@@ -190,10 +212,11 @@ async def _continue(db, session, project, messages: list[dict]):
                     try:
                         result = await registry.dispatch(db, session, call)
                     except ConfirmationRequired as cr:
-                        # 挂起：状态落库，用户确认后从断点续跑
+                        # 挂起：状态落库，用户确认后从断点续跑（Worker 内层闸口附信封重入）
                         session.status = "awaiting_confirmation"
                         session.pending_json = jdump({
                             "call": call, "reason": cr.reason, "detail": cr.detail,
+                            "worker": getattr(cr, "worker", None),
                         })
                         db.flush()
                         events.emit(db, session.id, "confirmation_request", {

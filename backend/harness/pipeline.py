@@ -55,6 +55,13 @@ def prospective_longform(db, project, args: dict) -> bool:
             or (args.get("total_duration") or 0) > LONGFORM_DURATION)
 
 
+def _direct_brief(brief) -> bool:
+    """直达简报：synopsis（用户不想写故事）/ novel（用户提供小说素材），
+    剧本可先产，与简报一并确认；分镜闸门仍要求剧本 confirmed。"""
+    c = jload(brief.content_json)
+    return bool(c.get("synopsis") or c.get("novel"))
+
+
 def stage_of(db, project) -> dict:
     """确定性推导产线阶段与下一步（不耗 LLM），供进度档案/注册表注入。"""
     brief = latest_brief(db, project.id)
@@ -79,6 +86,17 @@ def stage_of(db, project) -> dict:
     if brief is None:
         return st("S1", "主题规划", "brief_create 产出创意简报并向用户确认")
     if brief.status != "confirmed":
+        c = jload(brief.content_json)
+        if c.get("synopsis") or c.get("novel"):
+            # 直达模式：synopsis 概要 / novel 小说素材，简报与剧本一并确认
+            kind = "synopsis" if c.get("synopsis") else "novel"
+            if script is None:
+                return st("S2", f"剧本生成（{kind} 直达）",
+                          f"script_create 据{'概要' if kind == 'synopsis' else '小说'}简报直接产剧本（简报与剧本一并确认）")
+            if script.status != "confirmed":
+                return st("S2", f"剧本生成（{kind} 直达）",
+                          "向用户展示剧本与简报，获同意后 brief_confirm + script_confirm")
+            return st("S1", "主题规划", "直达简报待确认：brief_confirm")
         return st("S1", "主题规划", "向用户展示简报，获同意后 brief_confirm")
     if script is None:
         return st("S2", "剧本生成", "script_create 按简报写场景节拍与资产清单")
@@ -126,8 +144,10 @@ def _stage_pre(ctx, name, args):
         brief = latest_brief(db, pid)
         if brief is None:
             return _err("S1", "长视频产线缺主题规划：先 brief_create 产出创意简报。")
-        if brief.status != "confirmed":
+        if brief.status != "confirmed" and not _direct_brief(brief):
             return _err("S1", "创意简报尚未获用户确认：展示后 brief_confirm 再写剧本。")
+        # synopsis/novel 直达豁免：概要简报（synopsis=true）或小说素材简报（novel=true）
+        # 未确认也可产剧本，两者一并确认；分镜闸门仍要求剧本 confirmed，用户确认不会被绕过
     elif name == "storyboard_create":
         if prospective_longform(db, ctx.project, args):
             script = latest_script(db, pid)

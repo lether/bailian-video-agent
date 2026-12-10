@@ -52,7 +52,8 @@ def _create_task(ctx, kind: str, model_id: str, params: dict, est: int,
     ctx.db.add(t)
     ctx.db.flush()
     ctx.db.add(Ledger(project_id=ctx.project.id, task_id=t.id, model_id=model_id,
-                      spec_json=jdump({"kind": kind, **params.get("parameters", {})}),
+                      spec_json=jdump({"kind": kind, **params.get("parameters", {}),
+                                       **({"worker_role": ctx.worker_role} if ctx.worker_role else {})}),
                       est_cents=est))
     ctx.db.flush()
     return t

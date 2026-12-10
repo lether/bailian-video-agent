@@ -13,5 +13,11 @@ data/
 web/node_modules/
 web/dist/
 
+# Node/npx（skills CLI 缓存与第三方 skill 下载目录，本地参考不入库）
+.npm_cache/
+.agents/
+skills-lock.json
+.tmp_node/
+
 # 系统
 .DS_Store

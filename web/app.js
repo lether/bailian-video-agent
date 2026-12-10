@@ -9,7 +9,7 @@ const state = {
   mediaKind: "", assetQuery: "", tlSelected: null, tlManual: false, tlPlanTab: false,
   tlEdit: null, tlBusy: false, storyDirty: false, storyBid: null, storyAdd: null,
   storySel: 0, storyWork: null,
-  streamEl: null, lastTrace: null, gateEl: null, refreshTimer: null,
+  streamEl: null, lastTrace: null, gateEl: null, refreshTimer: null, workerEls: {},
 };
 
 /* ---------- 基础工具 ---------- */
@@ -124,7 +124,7 @@ function finalizeStream(text) {
 
 async function renderHistory() {
   chatBody().innerHTML = "";
-  state.streamEl = null; state.lastTrace = null; state.gateEl = null;
+  state.streamEl = null; state.lastTrace = null; state.gateEl = null; state.workerEls = {};
   const msgs = await api(`/api/sessions/${state.sid}/messages`);
   let lastTurn = null;
   for (const m of msgs) {
@@ -144,6 +144,15 @@ async function renderHistory() {
       }
     } else if (m.role === "tool") {
       const tr = state.lastTrace || traceOf(lastTurn || aiTurn(null), "执行轨迹");
+      if (m.name === "dispatch_worker") {
+        // Worker 交接的历史投影：从结果原文提取角色/步数/摘要（事件流仅实时可见）
+        try {
+          const r = JSON.parse(m.content);
+          for (const w of (r.parallel ? r.results : [r]))
+            traceStep(tr, `👷 <b>${esc(workerName(w.role))}</b> ${w.steps || 0}步 <span>${esc((w.summary || "").slice(0, 110))}</span>`, "ok");
+          continue;
+        } catch {}
+      }
       const isErr = /"error"/.test(m.content || "");
       traceStep(tr, `${isErr ? "✖" : "✔"} ${esc(m.name)} <span>${esc((m.content || "").slice(0, 110))}</span>`, isErr ? "err" : "ok");
     }
@@ -203,6 +212,38 @@ const ARTIFACT_TOOLS = new Set([
   "compose_video", "asset_tag", "generate_video", "generate_image",
 ]);
 
+/* Worker 轨迹：dispatch_worker 内层子 Loop 的嵌套投影（worker_start/step/done） */
+const WORKER_NAMES = {
+  "story-writer": "故事创作", screenwriter: "编剧", "asset-manager": "资产管理", storyboarder: "分镜师",
+  "gen-supervisor": "生成督导", editor: "剪辑师",
+};
+const workerName = (role) => `${WORKER_NAMES[role] || role} Worker`;
+function workerBlock(d) {
+  const turn = state.streamEl ? state.streamEl.closest(".msg.ai") : aiTurn(null);
+  const tr = traceOf(turn, "执行轨迹");
+  tr.open = true;
+  const el = document.createElement("details");
+  el.className = "worker";
+  el.open = true;
+  el.innerHTML = `<summary>👷 ${esc(workerName(d.role))}${d.resumed ? " · 断点重入" : ""}${d.readonly ? " · 只读" : ""}</summary><div class="steps"></div>`;
+  tr.querySelector(".steps").appendChild(el);
+  const head = document.createElement("div");
+  head.textContent = `📋 ${d.task || ""}`;
+  el.querySelector(".steps").appendChild(head);
+  state.workerEls[d.role] = el;
+  scrollBottom();
+  return el;
+}
+function workerStep(role, html, cls = "") {
+  const el = state.workerEls[role];
+  if (!el) return;
+  const d = document.createElement("div");
+  if (cls) d.className = cls;
+  d.innerHTML = html;
+  el.querySelector(".steps").appendChild(d);
+  scrollBottom();
+}
+
 function connectSSE() {
   if (state.es) state.es.close();
   const es = new EventSource(`/api/sessions/${state.sid}/events`);
@@ -232,6 +273,20 @@ function connectSSE() {
     finalizeStream(JSON.parse(e.data).text);
     state.busy = false;
     $("#btn-send").disabled = false;
+    scheduleRefresh();
+  });
+  es.addEventListener("worker_start", (e) => workerBlock(JSON.parse(e.data)));
+  es.addEventListener("worker_step", (e) => {
+    const d = JSON.parse(e.data);
+    workerStep(d.role, `🔧 ${esc(d.tool)} <span>第 ${d.step} 步</span>`, d.ok ? "ok" : "err");
+  });
+  es.addEventListener("worker_done", (e) => {
+    const d = JSON.parse(e.data);
+    const note = d.paused ? "⏸ 用户暂停，已让位" : d.steps_exhausted ? "⚠ 步数耗尽" : "✔ 交接";
+    workerStep(d.role, `${note}（${d.steps} 步）${d.summary ? "：" + esc(d.summary) : ""}`,
+      d.paused || d.steps_exhausted ? "err" : "ok");
+    const el = state.workerEls[d.role];
+    if (el) { el.open = false; delete state.workerEls[d.role]; }
     scheduleRefresh();
   });
   es.addEventListener("task_update", (e) => {

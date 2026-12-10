@@ -6,6 +6,7 @@ import re
 from sqlalchemy import select
 
 from .. import config
+from ..harness import canon
 from ..models import Asset, Shot, Storyboard, jdump, jload
 from . import registry
 
@@ -143,6 +144,11 @@ async def storyboard_confirm(ctx, args):
     if sb is None or sb.project_id != ctx.project.id:
         return {"error": f"分镜不存在: {args['storyboard_id']}"}
     sb.status = "confirmed"
+    spec = jload(sb.spec_json)
+    n = len(ctx.db.scalars(select(Shot).where(Shot.storyboard_id == sb.id)).all())
+    canon.record_decision(ctx.db, ctx.project,
+                          f"S4 分镜 v{sb.version} 确认：{n}镜，风格={spec.get('style', '')}，"
+                          f"角色设定={str(spec.get('characters', ''))[:120]}")
     ctx.db.flush()
     return {"ok": True, "storyboard_id": sb.id, "status": sb.status}
 

@@ -46,6 +46,7 @@ _MIGRATIONS = [
     ("shots", "last_review_json", "TEXT DEFAULT '{}'"),
     ("shots", "optimized", "BOOLEAN DEFAULT 0"),
     ("shots", "prompt_draft", "TEXT"),
+    ("projects", "canon_json", "TEXT DEFAULT '{}'"),
 ]
 
 

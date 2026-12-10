@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from sqlalchemy import select
 
-from ..harness import pipeline
+from ..harness import canon, pipeline
 from ..media import ffmpeg
 from ..models import Asset, Brief, EditPlan, Script, Shot, Storyboard, jdump, jload
 from . import registry
@@ -33,6 +33,10 @@ async def brief_confirm(ctx, args):
     if b is None or b.project_id != ctx.project.id:
         return {"error": f"简报不存在: {args['brief_id']}"}
     b.status = "confirmed"
+    c = jload(b.content_json)
+    canon.record_decision(ctx.db, ctx.project,
+                          f"S1 简报确认：主题={c.get('theme', '')}，风格={c.get('style', '')}，"
+                          f"{len(c.get('chapters') or [])}章/{c.get('total_duration', '?')}s")
     ctx.db.flush()
     return {"ok": True, "brief_id": b.id, "status": b.status}
 
@@ -61,8 +65,13 @@ async def story_update(ctx, args):
         chapters = existing + chapters
     c["chapters"] = chapters
     c["story"] = "\n\n".join(ch["text"] for ch in chapters)
+    if args.get("total_duration"):
+        c["total_duration"] = args["total_duration"]  # 剧本加长扩写时同步总时长
     b.content_json = jdump(c)
     b.status = "draft"
+    canon.record_decision(ctx.db, ctx.project,
+                          f"故事改稿（{args.get('mode') or 'replace'}）：现 {len(chapters)} 章，"
+                          f"新章标题={[ch['title'] for ch in chapters[-3:]]}，回草稿待重新确认")
     ctx.db.flush()
     return {"brief_id": b.id, "status": b.status, "chapters": len(chapters), "updated": True,
             **({"appended": appended} if appended else {}),
@@ -85,11 +94,41 @@ async def script_create(ctx, args):
             "note": "剧本为草稿：向用户展示节拍/台词/情绪曲线与资产清单，获同意后 script_confirm。"}
 
 
+async def script_update(ctx, args):
+    s = ctx.db.get(Script, args["script_id"])
+    if s is None or s.project_id != ctx.project.id:
+        return {"error": f"剧本不存在: {args['script_id']}"}
+    beats = args.get("beats") or []
+    if not beats:
+        return {"error": "beats 不能为空"}
+    c = jload(s.content_json)
+    appended = 0
+    if args.get("mode") == "append":
+        # 扩写追加：只传新节拍，现有节拍在库内逐字保留
+        appended = len(beats)
+        beats = (c.get("beats") or []) + beats
+    total = sum(b.get("duration_sec", 0) for b in beats)
+    manifest = args.get("manifest") if args.get("manifest") is not None else c.get("manifest") or {}
+    s.content_json = jdump({"beats": beats, "manifest": manifest, "total_duration_sec": total})
+    s.status = "draft"
+    canon.record_decision(ctx.db, ctx.project,
+                          f"剧本改稿（{args.get('mode') or 'replace'}）：现 {len(beats)} 节拍/{total}s，回草稿待重新确认")
+    ctx.db.flush()
+    return {"script_id": s.id, "status": s.status, "beats": len(beats), "total_duration_sec": total,
+            **({"appended": appended} if appended else {}),
+            "note": "剧本已更新并回草稿：向用户展示修改后节拍，获同意后重新 script_confirm；"
+                    "若分镜已存在，需据新剧本重新切镜；总时长变化时同步 brief.total_duration。"}
+
+
 async def script_confirm(ctx, args):
     s = ctx.db.get(Script, args["script_id"])
     if s is None or s.project_id != ctx.project.id:
         return {"error": f"剧本不存在: {args['script_id']}"}
     s.status = "confirmed"
+    c = jload(s.content_json)
+    canon.record_decision(ctx.db, ctx.project,
+                          f"S2 剧本确认：{len(c.get('beats') or [])}节拍，"
+                          f"角色={(c.get('manifest') or {}).get('characters', [])}")
     ctx.db.flush()
     return {"ok": True, "script_id": s.id, "status": s.status}
 
@@ -161,7 +200,8 @@ async def pipeline_get(ctx, args):
 registry.register(
     "brief_create", "S1 主题规划：产出创意故事简报（theme/chapters/story/logline/narrative_arc/style/audience/tone/"
     "total_duration/aspect/audio_plan）。故事按章生成：chapters=[{title,text}]（每章一个叙事段落），"
-    "story 为各章正文拼接全文；剧本据此改编。长视频产线起点，草稿需用户确认。",
+    "story 为各章正文拼接全文；剧本据此改编。用户不想写故事时走 synopsis 直达：content.synopsis=true，"
+    "chapters 为幕概要（每幕 1-2 句），随后 script_create 直接产剧本，概要与剧本一并确认。长视频产线起点，草稿需用户确认。",
     {"type": "object", "properties": {
         "content": {"type": "object", "description": "简报内容：theme, chapters(分章故事 [{title,text}]，至少 1 章), "
                     "story(各章正文拼接全文), logline, narrative_arc, style, audience, tone, total_duration, aspect, audio_plan"},
@@ -176,25 +216,42 @@ registry.register(
 registry.register(
     "story_update", "修改文字故事：mode=replace（默认，按用户意见整体重写 chapters [{title,text}]）；"
     "mode=append（新增章节：只传新章，现有章节自动保留，用户给主题时为新章补全标题与正文）。story 自动拼接。"
-    "简报回草稿需重新 brief_confirm；若剧本已产出，应据新故事重新 script_create。",
+    "可选 total_duration 同步总时长（剧本加长扩写时用）。"
+    "简报回草稿需重新 brief_confirm；若剧本已产出，应据新故事重新 script_create 或 script_update。",
     {"type": "object", "properties": {
         "brief_id": {"type": "string"},
         "mode": {"type": "string", "enum": ["replace", "append"],
                  "description": "replace=整体替换（默认）；append=只传新章追加到末尾"},
         "chapters": {"type": "array", "items": {"type": "object"},
                      "description": "replace 时为全部章节；append 时仅为新增章，至少 1 章"},
+        "total_duration": {"type": "number", "description": "可选：同步简报总时长（秒）"},
     }, "required": ["brief_id", "chapters"]},
     story_update,
 )
 registry.register(
     "script_create", "S2 剧本生成：按简报写场景节拍（scene/action/dialogue_or_narration/emotion/"
-    "duration_sec/shot_hints）与资产清单 manifest（characters/scenes/props）。草稿需用户确认。",
+    "duration_sec/shot_hints）与资产清单 manifest（characters/scenes/props）。草稿需用户确认。"
+    "synopsis 直达模式（简报 synopsis=true）下可据概要简报直接产剧本，与概要一并确认。",
     {"type": "object", "properties": {
         "brief_id": {"type": "string"},
         "beats": {"type": "array", "items": {"type": "object"}},
         "manifest": {"type": "object", "description": "S3 资产清单：characters/scenes/props"},
     }, "required": ["brief_id", "beats"]},
     script_create,
+)
+registry.register(
+    "script_update", "剧本扩写/改稿：mode=replace（默认，整体重写 beats，未涉及节拍逐字保留）；"
+    "mode=append（扩写追加：只传新节拍，现有节拍自动保留）。manifest 不传则逐字保留（身份锁源头）；"
+    "总时长自动按 beats 重算。剧本回草稿需重新 script_confirm；分镜已存在时需重新切镜。",
+    {"type": "object", "properties": {
+        "script_id": {"type": "string"},
+        "mode": {"type": "string", "enum": ["replace", "append"],
+                 "description": "replace=整体替换（默认）；append=只传新节拍追加到末尾"},
+        "beats": {"type": "array", "items": {"type": "object"},
+                  "description": "replace 时为全部节拍；append 时仅为新增节拍，至少 1 拍"},
+        "manifest": {"type": "object", "description": "可选：仅用户明确要求改设定时传，否则逐字保留"},
+    }, "required": ["script_id", "beats"]},
+    script_update,
 )
 registry.register(
     "script_confirm", "用户已同意剧本：置 confirmed（分镜阶段前置）。",

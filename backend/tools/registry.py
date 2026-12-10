@@ -36,6 +36,7 @@ class ToolContext:
     project: object
     session: object
     confirm_override: bool = False  # 用户已确认挂起调用：豁免本次闸口
+    worker_role: str = ""           # 调用方 Worker 角色（计费归属/Trace 可观测）
 
 
 def register(name: str, description: str, parameters: dict, handler):
@@ -45,17 +46,18 @@ def register(name: str, description: str, parameters: dict, handler):
 def _ensure_loaded():
     global _loaded
     if not _loaded:
-        from . import assets, compose, frames, generation, pipeline, review, storyboard, subagent  # noqa: F401
+        from . import assets, compose, dispatch, frames, generation, pipeline, review, storyboard, subagent  # noqa: F401
         _loaded = True
 
 
-def openai_schemas() -> list[dict]:
+def openai_schemas(names: list[str] | None = None) -> list[dict]:
+    """names=None 全量；否则按名单过滤（Supervisor/Worker 工具面物理隔离）。"""
     _ensure_loaded()
     return [
         {"type": "function", "function": {
             "name": name, "description": t["description"], "parameters": t["parameters"],
         }}
-        for name, t in _TOOLS.items()
+        for name, t in _TOOLS.items() if names is None or name in names
     ]
 
 
@@ -89,7 +91,7 @@ def _validate_args(schema: dict, args: dict):
     return None
 
 
-async def dispatch(db, session, call: dict, confirm_override: bool = False):
+async def dispatch(db, session, call: dict, confirm_override: bool = False, worker_role: str = ""):
     _ensure_loaded()
     name = call.get("name", "")
     tool = _TOOLS.get(name)
@@ -108,7 +110,8 @@ async def dispatch(db, session, call: dict, confirm_override: bool = False):
     if err:
         return {"error": err}
     project = db.get(Project, session.project_id)
-    ctx = ToolContext(db=db, project=project, session=session, confirm_override=confirm_override)
+    ctx = ToolContext(db=db, project=project, session=session,
+                      confirm_override=confirm_override, worker_role=worker_role)
     # Pre：策略钩子（权限层，与执行层分离）；钩子可返回结构化错误 dict（如 missing_stage）
     for hook in _PRE_HOOKS:
         err = hook(ctx, name, args)
@@ -155,6 +158,7 @@ def _metrics_post(ctx, name, result, duration_ms):
     ok = not (isinstance(result, dict) and result.get("error"))
     events.emit(ctx.db, ctx.session.id if ctx.session else None, "tool_metrics", {
         "name": name, "ok": ok, "duration_ms": round(duration_ms, 1),
+        **({"worker_role": ctx.worker_role} if ctx.worker_role else {}),
     })
 
 

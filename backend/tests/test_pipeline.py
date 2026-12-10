@@ -7,7 +7,7 @@ import pytest
 
 from backend.harness import pipeline, progress
 from backend.media import ffmpeg
-from backend.models import Asset, Shot, jdump
+from backend.models import Asset, Brief, Script, Shot, jdump, jload
 from backend.tools import registry
 
 
@@ -282,8 +282,16 @@ async def test_ui_story_edit(db, session, project):
     assert client.post("/api/briefs/nope/story", json={"chapters": chapters}).status_code == 404
 
 
+def _worker_msgs(role, task, snap):
+    """构造 run_worker 同格式的一次性上下文（角色标记+任务书+工件快照）。"""
+    return [{"role": "system", "content": f"[Worker:{role}] 测试角色"},
+            {"role": "user", "content": f"# 任务书（Supervisor 派发）\n{task}\n\n"
+             f"# 工件快照（DB 实时事实，JSON）\n```json\n{json.dumps(snap, ensure_ascii=False)}\n```"}]
+
+
 async def test_mock_story_modify_flow():
-    """Mock 对话：改故事意图 → story_update；改稿后提示重新确认 → brief_confirm。"""
+    """Supervisor-Worker 双层契约：改故事意图 → 派故事创作（携用户原文）→ Worker 脑 story_update；
+    改稿交接 → 提示重新确认 → Supervisor brief_confirm。"""
     from backend.providers import mock_llm
 
     def tool_msg(payload):
@@ -291,18 +299,32 @@ async def test_mock_story_modify_flow():
 
     msgs = [{"role": "user", "content": "做一个长视频：海边日落"}]
     r = await mock_llm._chat(msgs)
-    assert r["tool_calls"][0]["name"] == "brief_create"
-    # 简报草稿已产出 → 用户要求改故事（前端 AI 按钮 prefill 格式）
+    assert r["tool_calls"][0]["name"] == "dispatch_worker"
+    args = json.loads(r["tool_calls"][0]["arguments"])
+    assert args["role"] == "story-writer" and "海边日落" in args["task"]  # 任务书携用户原文
+    # Worker 脑：故事创作产简报草稿
+    wr = await mock_llm._chat(_worker_msgs("story-writer", args["task"], {}))
+    assert wr["tool_calls"][0]["name"] == "brief_create"
+    # 简报草稿交接 → 用户要求改故事（前端 AI 按钮 prefill 格式）→ 仍派编剧携原文
     msgs += [{"role": "assistant", "content": "", "tool_calls": r["tool_calls"]},
-             tool_msg({"brief_id": "b1", "status": "draft"}),
+             tool_msg({"role": "story-writer", "summary": "简报草稿", "steps": 1,
+                       "artifacts": [{"tool": "brief_create", "brief_id": "b1", "status": "draft"}]}),
              {"role": "user", "content": "请修改故事第1章「金色泡沫」（brief_id=b1）：更抒情一点"}]
     r2 = await mock_llm._chat(msgs)
-    assert r2["tool_calls"][0]["name"] == "story_update"
-    args = json.loads(r2["tool_calls"][0]["arguments"])
-    assert args["brief_id"] == "b1" and len(args["chapters"]) == 3
-    # 改稿落库 → 提示重新确认；用户确认 → brief_confirm
+    assert r2["tool_calls"][0]["name"] == "dispatch_worker"
+    args2 = json.loads(r2["tool_calls"][0]["arguments"])
+    assert args2["role"] == "story-writer" and "更抒情一点" in args2["task"]
+    # Worker 脑：改稿落 story_update（快照携 brief 事实）
+    wr2 = await mock_llm._chat(_worker_msgs("story-writer", args2["task"],
+                                            {"brief": {"brief_id": "b1", "status": "draft"}}))
+    assert wr2["tool_calls"][0]["name"] == "story_update"
+    wargs = json.loads(wr2["tool_calls"][0]["arguments"])
+    assert wargs["brief_id"] == "b1" and len(wargs["chapters"]) == 3
+    # 改稿交接 → 提示重新确认；用户确认 → Supervisor brief_confirm
     msgs += [{"role": "assistant", "content": "", "tool_calls": r2["tool_calls"]},
-             tool_msg({"brief_id": "b1", "status": "draft", "chapters": 3, "updated": True})]
+             tool_msg({"role": "story-writer", "summary": "已改稿", "steps": 1,
+                       "artifacts": [{"tool": "story_update", "brief_id": "b1", "status": "draft",
+                                      "chapters": 3, "updated": True}]})]
     r3 = await mock_llm._chat(msgs)
     assert "重新确认" in r3["text"]
     msgs += [{"role": "assistant", "content": r3["text"]},
@@ -312,18 +334,25 @@ async def test_mock_story_modify_flow():
 
 
 async def test_mock_story_add_chapter():
-    """Mock 对话：用户给主题新增一章 → story_update(mode=append) 只传新章，现有章由工具保留。"""
+    """新增一章：Supervisor 派故事创作携用户原文 → Worker 脑 story_update(append) 只传新章。"""
     from backend.providers import mock_llm
 
     msgs = [{"role": "user", "content": "做一个长视频：海边日落"}]
     r = await mock_llm._chat(msgs)
-    assert r["tool_calls"][0]["name"] == "brief_create"
+    assert r["tool_calls"][0]["name"] == "dispatch_worker"
     msgs += [{"role": "assistant", "content": "", "tool_calls": r["tool_calls"]},
-             {"role": "tool", "content": json.dumps({"brief_id": "b1", "status": "draft"})},
+             {"role": "tool", "content": json.dumps(
+                 {"role": "story-writer", "summary": "简报草稿", "steps": 1,
+                  "artifacts": [{"tool": "brief_create", "brief_id": "b1", "status": "draft"}]})},
              {"role": "user", "content": "请为故事新增一章（brief_id=b1），其余章节保持不变，新章主题：灯塔守夜"}]
     r2 = await mock_llm._chat(msgs)
-    assert r2["tool_calls"][0]["name"] == "story_update"
-    args = json.loads(r2["tool_calls"][0]["arguments"])
+    assert r2["tool_calls"][0]["name"] == "dispatch_worker"
+    args2 = json.loads(r2["tool_calls"][0]["arguments"])
+    assert args2["role"] == "story-writer" and "灯塔守夜" in args2["task"]
+    wr2 = await mock_llm._chat(_worker_msgs("story-writer", args2["task"],
+                                            {"brief": {"brief_id": "b1", "status": "confirmed"}}))
+    assert wr2["tool_calls"][0]["name"] == "story_update"
+    args = json.loads(wr2["tool_calls"][0]["arguments"])
     assert args["brief_id"] == "b1" and args["mode"] == "append"
     assert len(args["chapters"]) == 1                          # 只传新章，不复述现有章
     assert "灯塔守夜" in args["chapters"][0]["title"]      # 新章标题/正文围绕主题补全
@@ -430,3 +459,85 @@ async def test_storyboard_instruction_guard(db, session):
         "storyboard_id": r["storyboard_id"],
         "shots": [{"idx": 0, "prompt": "请生成一段视频3s：猫走路"}]}))
     assert "画面描述" in r2["error"]
+
+
+# ---- 剧本扩写 / synopsis 直达 / 时长同步 ----
+
+async def test_script_update_expansion(db, session, project):
+    """剧本扩写：append 只传新拍，旧拍与 manifest 逐字保留；回草稿；replace 整体重写。"""
+    bid = await _brief(db, session)
+    sid = await _script(db, session, bid)                      # confirmed，3拍×4s
+    r = await registry.dispatch(db, session, _call("script_update", {
+        "script_id": sid, "mode": "append",
+        "beats": [{"idx": 3, "scene": "外 夜 天台", "duration_sec": 5}]}))
+    assert r["appended"] == 1 and r["beats"] == 4 and r["total_duration_sec"] == 17
+    assert r["status"] == "draft"                              # 扩写回草稿待重新确认
+    c = jload(db.get(Script, sid).content_json)
+    assert c["beats"][0]["scene"] == "场0"                     # 旧拍逐字保留
+    assert c["manifest"]["characters"] == ["主角"]              # manifest 默认逐字保留
+    r = await registry.dispatch(db, session, _call("script_update", {
+        "script_id": sid, "mode": "replace",
+        "beats": [{"idx": 0, "scene": "内 日 客厅", "duration_sec": 6}]}))
+    assert r["beats"] == 1 and r["total_duration_sec"] == 6
+    r = await registry.dispatch(db, session, _call("script_update", {
+        "script_id": sid, "beats": []}))
+    assert "error" in r                                        # 空节拍拦截
+
+
+async def test_synopsis_direct_script_gate(db, session, project):
+    """synopsis 直达：概要简报未确认可产剧本；分镜闸门仍要求剧本确认，用户确认不被绕过。"""
+    r = await registry.dispatch(db, session, _call("brief_create", {"content": {
+        "theme": "直达", "synopsis": True, "total_duration": 12,
+        "chapters": [{"title": "第一幕", "text": "主角遭遇危机。"}], "story": "主角遭遇危机。"}}))
+    bid = r["brief_id"]
+    st = pipeline.stage_of(db, project)
+    assert st["stage"] == "S2" and "synopsis" in st["label"]
+    r = await registry.dispatch(db, session, _call("script_create", {
+        "brief_id": bid,
+        "beats": [{"idx": i, "scene": f"场{i}", "duration_sec": 4} for i in range(3)]}))
+    assert "script_id" in r, r                                 # 概要未确认也放行
+    sid = r["script_id"]
+    r = await registry.dispatch(db, session, _call("storyboard_create", {
+        "shots": [{"prompt": f"镜{i}"} for i in range(3)]}))
+    assert r.get("missing_stage") == "S2"                      # 剧本未确认仍拦分镜
+    await registry.dispatch(db, session, _call("brief_confirm", {"brief_id": bid}))
+    await registry.dispatch(db, session, _call("script_confirm", {"script_id": sid}))
+    assert pipeline.stage_of(db, project)["stage"] == "S4"     # 一并确认后推进
+    # 普通草稿简报（非 synopsis）仍被拦
+    r = await registry.dispatch(db, session, _call("brief_create", {"content": {
+        "theme": "普通", "total_duration": 12}}))
+    r = await registry.dispatch(db, session, _call("script_create", {
+        "brief_id": r["brief_id"], "beats": [{"duration_sec": 4}]}))
+    assert r.get("missing_stage") == "S1"
+
+
+async def test_novel_direct_storyboard_gate(db, session, project):
+    """novel 直达（小说转分镜接力）：小说简报未确认可产剧本；分镜闸门仍要求剧本确认。"""
+    r = await registry.dispatch(db, session, _call("brief_create", {"content": {
+        "theme": "小说改编", "novel": True, "total_duration": 12,
+        "chapters": [{"title": "第一章 雨夜", "text": "他把旧手套塞进船底的洞。"}],
+        "story": "他把旧手套塞进船底的洞。"}}))
+    bid = r["brief_id"]
+    st = pipeline.stage_of(db, project)
+    assert st["stage"] == "S2" and "novel" in st["label"]
+    r = await registry.dispatch(db, session, _call("script_create", {
+        "brief_id": bid,
+        "beats": [{"idx": i, "scene": f"场{i}", "duration_sec": 4} for i in range(3)]}))
+    assert "script_id" in r, r                                 # 小说简报未确认也放行
+    sid = r["script_id"]
+    r = await registry.dispatch(db, session, _call("storyboard_create", {
+        "shots": [{"prompt": f"镜{i}"} for i in range(3)]}))
+    assert r.get("missing_stage") == "S2"                      # 剧本未确认仍拦分镜（身份链不破）
+    await registry.dispatch(db, session, _call("brief_confirm", {"brief_id": bid}))
+    await registry.dispatch(db, session, _call("script_confirm", {"script_id": sid}))
+    assert pipeline.stage_of(db, project)["stage"] == "S4"     # 一并确认后推进分镜
+
+
+async def test_story_update_syncs_duration(db, session, project):
+    """加长扩写：story_update 可选 total_duration 同步简报总时长。"""
+    bid = await _brief(db, session)
+    r = await registry.dispatch(db, session, _call("story_update", {
+        "brief_id": bid, "mode": "append",
+        "chapters": [{"title": "第二章", "text": "续写。"}], "total_duration": 20}))
+    assert r["status"] == "draft" and r["appended"] == 1
+    assert jload(db.get(Brief, bid).content_json)["total_duration"] == 20

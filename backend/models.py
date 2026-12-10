@@ -51,6 +51,7 @@ class Project(Base):
     spent_cents: Mapped[int] = mapped_column(Integer, default=0)
     policy_json: Mapped[str] = mapped_column(Text, default="{}")  # {"auto_mode": bool}
     progress_md: Mapped[str] = mapped_column(Text, default="")  # 项目级进度档案（跨会话续跑）
+    canon_json: Mapped[str] = mapped_column(Text, default="{}")  # 故事圣经决策日志（防故事/角色偏移）
     created_at: Mapped[float] = mapped_column(Float, default=_now)
 
 

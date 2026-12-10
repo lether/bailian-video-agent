@@ -121,7 +121,7 @@ class Brief(Base):
 
 
 class Script(Base):
-    """S2 剧本工件：场景节拍/台词旁白/情绪曲线/时长预算 + S4 资产清单。"""
+    """S2 剧本工件：场景节拍/台词旁白/情绪曲线/时长预算 + S3 资产清单。"""
     __tablename__ = "scripts"
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
     project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), index=True)

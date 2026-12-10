@@ -180,10 +180,218 @@ async def test_stage_of_progression(db, session, project):
     await registry.dispatch(db, session, _call("brief_confirm", {"brief_id": bid}))
     assert pipeline.stage_of(db, project)["stage"] == "S2"
     sid = await _script(db, session, bid)
-    assert pipeline.stage_of(db, project)["stage"] == "S3"
+    assert pipeline.stage_of(db, project)["stage"] == "S3"      # 资产准备：manifest 有角色但无设定图
     sb = await _sb(db, session)
-    assert pipeline.stage_of(db, project)["stage"] == "S4"      # 无 anchors
+    db.add(Asset(project_id=project.id, kind="image", source="generated", path="/tmp/anchor.png"))
+    db.flush()
+    assert pipeline.stage_of(db, project)["stage"] == "S4"      # 分镜已建但无 anchors
     assert "产线阶段: S4" in progress.render(db, project, session)
+
+
+async def test_stage_mode_field(db, session, project):
+    """/stage 投影接口携带 mode：空项目 direct，brief 存在即 longform。"""
+    assert pipeline.stage_of(db, project)["mode"] == "direct"
+    await _brief(db, session)
+    assert pipeline.stage_of(db, project)["mode"] == "longform"
+
+
+async def test_restore_draft_endpoint(db, session, project):
+    """S5 恢复草稿 REST：正常恢复 / 无草稿 409 / 已有产物 409。"""
+    from fastapi.testclient import TestClient
+    from backend.app import app
+
+    bid = await _brief(db, session)
+    await _script(db, session, bid)
+    sb = await _sb(db, session)
+    sid = sb["shots"][0]["shot_id"]
+    await registry.dispatch(db, session, _call("prompt_optimize", {"shot_id": sid, "prompt": "优化稿"}))
+    db.commit()                                   # REST 另开连接，先提交可见
+    client = TestClient(app)
+    r = client.post(f"/api/shots/{sid}/restore-draft")
+    assert r.status_code == 200, r.text
+    db.expire_all()
+    shot = db.get(Shot, sid)
+    assert shot.prompt == "镜0" and shot.optimized is False and shot.prompt_draft is None
+    assert client.post(f"/api/shots/{sid}/restore-draft").status_code == 409   # 无草稿
+    await registry.dispatch(db, session, _call("prompt_optimize", {"shot_id": sid, "prompt": "再优化"}))
+    shot.status = "done"
+    db.commit()
+    assert client.post(f"/api/shots/{sid}/restore-draft").status_code == 409   # 已有产物
+
+
+async def test_story_update_tool(db, session, project):
+    """AI 改故事：chapters 整体替换回草稿，改稿后重新 brief_confirm。"""
+    from backend.models import Brief, jload
+
+    bid = await _brief(db, session)                            # 已确认
+    chapters = [{"title": "第一章 · 开场", "text": "新的开场。"},
+                {"title": "第二章 · 收尾", "text": "新的收尾。"}]
+    r = await registry.dispatch(db, session, _call("story_update", {"brief_id": bid, "chapters": chapters}))
+    assert r["updated"] is True and r["status"] == "draft" and r["chapters"] == 2
+    c = jload(db.get(Brief, bid).content_json)
+    assert c["chapters"] == chapters
+    assert c["story"] == "新的开场。\n\n新的收尾。"
+    # append：只传新章，现有章在库内保留
+    r = await registry.dispatch(db, session, _call("story_update", {
+        "brief_id": bid, "mode": "append",
+        "chapters": [{"title": "第三章 · 守夜", "text": "灯塔亮起。"}]}))
+    assert r["appended"] == 1 and r["chapters"] == 3 and r["status"] == "draft"
+    c = jload(db.get(Brief, bid).content_json)
+    assert c["chapters"][:2] == chapters and c["chapters"][2]["title"] == "第三章 · 守夜"
+    # 旧简报无 chapters：append 按 story 空行分段降级后追加
+    bid2 = await _brief(db, session)
+    b2 = db.get(Brief, bid2)
+    b2.content_json = jdump({"theme": "旧版", "story": "第一段。\n\n第二段。"})
+    db.flush()
+    r = await registry.dispatch(db, session, _call("story_update", {
+        "brief_id": bid2, "mode": "append",
+        "chapters": [{"title": "新章 · 灯塔", "text": "守夜人的灯。"}]}))
+    assert r["chapters"] == 3
+    c2 = jload(db.get(Brief, bid2).content_json)
+    assert [ch["text"] for ch in c2["chapters"]] == ["第一段。", "第二段。", "守夜人的灯。"]
+    # 校验：空章节 / 缺正文 / 不存在简报
+    assert "error" in await registry.dispatch(db, session, _call("story_update", {"brief_id": bid, "chapters": []}))
+    assert "error" in await registry.dispatch(db, session, _call("story_update", {
+        "brief_id": bid, "chapters": [{"title": "x", "text": " "}]}))
+    assert "error" in await registry.dispatch(db, session, _call("story_update", {"brief_id": "nope", "chapters": chapters}))
+    r2 = await registry.dispatch(db, session, _call("brief_confirm", {"brief_id": bid}))
+    assert r2["ok"] and r2["status"] == "confirmed"
+
+
+async def test_ui_story_edit(db, session, project):
+    """UI 直接改故事 REST：按章保存回草稿；空章节/空标题 400，不存在 404。"""
+    from fastapi.testclient import TestClient
+    from backend.app import app
+    from backend.models import Brief, jload
+
+    bid = await _brief(db, session)
+    db.commit()                                   # REST 另开连接，先提交可见
+    client = TestClient(app)
+    chapters = [{"title": "第一章", "text": "黄昏的海。"}, {"title": "第二章", "text": "夜幕降临。"}]
+    r = client.post(f"/api/briefs/{bid}/story", json={"chapters": chapters})
+    assert r.status_code == 200, r.text
+    assert r.json()["status"] == "draft" and r.json()["chapters"] == 2
+    db.expire_all()
+    b = db.get(Brief, bid)
+    c = jload(b.content_json)
+    assert b.status == "draft"
+    assert c["chapters"] == chapters and c["story"] == "黄昏的海。\n\n夜幕降临。"
+    assert client.post(f"/api/briefs/{bid}/story", json={"chapters": []}).status_code == 400
+    assert client.post(f"/api/briefs/{bid}/story",
+                       json={"chapters": [{"title": "", "text": "x"}]}).status_code == 400
+    assert client.post("/api/briefs/nope/story", json={"chapters": chapters}).status_code == 404
+
+
+async def test_mock_story_modify_flow():
+    """Mock 对话：改故事意图 → story_update；改稿后提示重新确认 → brief_confirm。"""
+    from backend.providers import mock_llm
+
+    def tool_msg(payload):
+        return {"role": "tool", "content": json.dumps(payload, ensure_ascii=False)}
+
+    msgs = [{"role": "user", "content": "做一个长视频：海边日落"}]
+    r = await mock_llm._chat(msgs)
+    assert r["tool_calls"][0]["name"] == "brief_create"
+    # 简报草稿已产出 → 用户要求改故事（前端 AI 按钮 prefill 格式）
+    msgs += [{"role": "assistant", "content": "", "tool_calls": r["tool_calls"]},
+             tool_msg({"brief_id": "b1", "status": "draft"}),
+             {"role": "user", "content": "请修改故事第1章「金色泡沫」（brief_id=b1）：更抒情一点"}]
+    r2 = await mock_llm._chat(msgs)
+    assert r2["tool_calls"][0]["name"] == "story_update"
+    args = json.loads(r2["tool_calls"][0]["arguments"])
+    assert args["brief_id"] == "b1" and len(args["chapters"]) == 3
+    # 改稿落库 → 提示重新确认；用户确认 → brief_confirm
+    msgs += [{"role": "assistant", "content": "", "tool_calls": r2["tool_calls"]},
+             tool_msg({"brief_id": "b1", "status": "draft", "chapters": 3, "updated": True})]
+    r3 = await mock_llm._chat(msgs)
+    assert "重新确认" in r3["text"]
+    msgs += [{"role": "assistant", "content": r3["text"]},
+             {"role": "user", "content": "确认"}]
+    r4 = await mock_llm._chat(msgs)
+    assert r4["tool_calls"][0]["name"] == "brief_confirm"
+
+
+async def test_mock_story_add_chapter():
+    """Mock 对话：用户给主题新增一章 → story_update(mode=append) 只传新章，现有章由工具保留。"""
+    from backend.providers import mock_llm
+
+    msgs = [{"role": "user", "content": "做一个长视频：海边日落"}]
+    r = await mock_llm._chat(msgs)
+    assert r["tool_calls"][0]["name"] == "brief_create"
+    msgs += [{"role": "assistant", "content": "", "tool_calls": r["tool_calls"]},
+             {"role": "tool", "content": json.dumps({"brief_id": "b1", "status": "draft"})},
+             {"role": "user", "content": "请为故事新增一章（brief_id=b1），其余章节保持不变，新章主题：灯塔守夜"}]
+    r2 = await mock_llm._chat(msgs)
+    assert r2["tool_calls"][0]["name"] == "story_update"
+    args = json.loads(r2["tool_calls"][0]["arguments"])
+    assert args["brief_id"] == "b1" and args["mode"] == "append"
+    assert len(args["chapters"]) == 1                          # 只传新章，不复述现有章
+    assert "灯塔守夜" in args["chapters"][0]["title"]      # 新章标题/正文围绕主题补全
+    assert "灯塔守夜" in args["chapters"][0]["text"]
+
+
+async def test_ui_timeline_edit_and_compose(db, session, project, monkeypatch, fake_provider):
+    """时间线手动剪辑 REST：重排/剪切/转场保存 → 合成；未过检 409 → force 放行。"""
+    from pathlib import Path
+    from fastapi.testclient import TestClient
+    from backend.app import app
+
+    bid = await _brief(db, session)
+    await _script(db, session, bid)
+    sb = await _sb(db, session)
+    await _reviewed_shots(db, sb)
+    db.commit()
+
+    async def fake_dur(path):
+        return 4.0
+
+    captured = {}
+
+    async def fake_concat_plan(clips, seams, out, **kw):
+        captured.update(clips=clips, seams=seams)
+        Path(out).parent.mkdir(parents=True, exist_ok=True)
+        Path(out).write_bytes(b"composed")
+        return str(out)
+
+    async def fake_probe(path):
+        return {"duration_sec": 10.0}
+
+    monkeypatch.setattr(ffmpeg, "probe_duration", fake_dur)
+    monkeypatch.setattr(ffmpeg, "concat_plan", fake_concat_plan)
+    monkeypatch.setattr(ffmpeg, "probe_info", fake_probe)
+    client = TestClient(app)
+    pid = project.id
+    body = {"storyboard_id": sb["storyboard_id"], "order": [2, 1, 0],
+            "trims": [{"shot_idx": 2, "in_sec": 0.5, "out_sec": 3.0}],
+            "seams": [{"after_idx": 0, "transition": "xfade", "fade_sec": 0.5},
+                      {"after_idx": 1, "transition": "cut"}]}
+    # 校验：order 非排列 / trim 越界 → 400
+    assert client.post(f"/api/projects/{pid}/edit-plan",
+                       json={**body, "order": [0, 0, 1]}).status_code == 400
+    assert client.post(f"/api/projects/{pid}/edit-plan",
+                       json={**body, "trims": [{"shot_idx": 2, "in_sec": 0, "out_sec": 99}]}).status_code == 400
+    # 正常保存 + 合成
+    r = client.post(f"/api/projects/{pid}/edit-plan", json=body)
+    assert r.status_code == 200, r.text
+    plan_id = r.json()["edit_plan_id"]
+    r = client.post(f"/api/edit-plans/{plan_id}/compose", json={})
+    assert r.status_code == 200, r.text
+    assert r.json()["shots"] == 3
+    # 重排生效：首片段是镜2（带 trim），seams 按成片位置透传
+    assert captured["clips"][0]["in_sec"] == 0.5
+    assert captured["clips"][0]["out_sec"] == 3.0
+    assert captured["clips"][1]["in_sec"] == 0
+    assert captured["seams"][0]["fade_sec"] == 0.5
+    # 未过检 → 409；用户确认 force → 放行
+    db.expire_all()
+    shot0 = db.get(Shot, sb["shots"][0]["shot_id"])
+    shot0.last_review_json = jdump({"pass": False})
+    db.commit()
+    r = client.post(f"/api/edit-plans/{plan_id}/compose", json={})
+    assert r.status_code == 409
+    assert r.json()["detail"]["blocked_shots"] == [0]
+    r = client.post(f"/api/edit-plans/{plan_id}/compose", json={"force": True})
+    assert r.status_code == 200, r.text
 
 
 # ---- ffmpeg concat_plan 集成（真实二进制，离线零计费） ----
@@ -206,3 +414,19 @@ async def test_concat_plan_integration(tmp_path):
     # 1.5 + 2 + 2 - 0.5 = 5.0s（音频 acrossfade 多叠 0.3 由 apad/-shortest 对齐视频）
     assert abs(info["duration_sec"] - 5.0) < 0.2, info
     assert info["has_audio"]
+
+
+# ---- 分镜 prompt 画面描述质量门（指令式/参数式写法拦截） ----
+
+async def test_storyboard_instruction_guard(db, session):
+    r = await registry.dispatch(db, session, _call("storyboard_create", {
+        "shots": [{"prompt": "给我生成一个猫在夜色中行走的，视频2s"}]}))
+    assert "画面描述" in r["error"]
+    r = await registry.dispatch(db, session, _call("storyboard_create", {
+        "shots": [{"prompt": "橘猫从窗台跃上屋顶，尾巴轻扫，中景缓慢推近"}]}))
+    assert "storyboard_id" in r, r
+    # 改稿同样拦截指令式 prompt
+    r2 = await registry.dispatch(db, session, _call("storyboard_update", {
+        "storyboard_id": r["storyboard_id"],
+        "shots": [{"idx": 0, "prompt": "请生成一段视频3s：猫走路"}]}))
+    assert "画面描述" in r2["error"]

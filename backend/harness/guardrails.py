@@ -5,10 +5,39 @@
 """
 from __future__ import annotations
 
+import re
+
 from sqlalchemy import select
 
 from .. import config
 from ..models import TERMINAL, Task, jload
+
+# ---- 用户插话暂停态（进程内）----
+# 暂停类指令确定性禁止新生成（不依赖模型自觉）；恢复类指令或闸口确认解除。
+# 放在守护栏低层模块：不导入 provider/harness 上层，避免循环依赖。
+PAUSE_RE = re.compile(r"先别|先不要|先不|别生成|不要生成|别再生成|别再|暂停|停一下|停下|先停|等一下")
+RESUME_RE = re.compile(r"继续|恢复|可以生成|开始生成|接着")
+_paused: dict[str, bool] = {}
+
+
+def apply_user_intent(session_id: str, text: str):
+    """按用户最新发言更新暂停态：暂停词优先于恢复词。"""
+    if PAUSE_RE.search(text):
+        _paused[session_id] = True
+    elif RESUME_RE.search(text):
+        _paused.pop(session_id, None)
+
+
+def set_paused(session_id: str):
+    _paused[session_id] = True
+
+
+def clear_paused(session_id: str):
+    _paused.pop(session_id, None)
+
+
+def is_paused(session_id: str) -> bool:
+    return _paused.get(session_id, False)
 
 
 class ConfirmationRequired(Exception):

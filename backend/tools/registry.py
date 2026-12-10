@@ -11,7 +11,7 @@ import time
 from dataclasses import dataclass
 
 from ..harness import events
-from ..harness.guardrails import ConfirmationRequired
+from ..harness.guardrails import ConfirmationRequired, is_paused
 from ..models import Project, jload
 
 log = logging.getLogger("bv.tools")
@@ -141,6 +141,15 @@ def _policy_pre(ctx, name, args):
     return None
 
 
+def _pause_pre(ctx, name, args):
+    """用户插话暂停闸：暂停期间确定性禁止新生成任务（不依赖模型自觉）。"""
+    if name in ("generate_image", "generate_video") and ctx.session is not None \
+            and is_paused(ctx.session.id):
+        return {"error": "用户已要求暂停生成：不要提交新的生成任务。请先响应用户最新指令，"
+                         "等用户明确表示继续/恢复后再生成。"}
+    return None
+
+
 def _metrics_post(ctx, name, result, duration_ms):
     """工具级可观测：每次调用落一条耗时/成败事件（Trace 事实源）。"""
     ok = not (isinstance(result, dict) and result.get("error"))
@@ -150,4 +159,5 @@ def _metrics_post(ctx, name, result, duration_ms):
 
 
 add_pre_hook(_policy_pre)
+add_pre_hook(_pause_pre)
 add_post_hook(_metrics_post)

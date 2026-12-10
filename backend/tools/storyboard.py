@@ -1,11 +1,26 @@
 """分镜工具：创建 / 版本化更新 / 确认。改稿产生新版本，可回滚。"""
 from __future__ import annotations
 
+import re
+
 from sqlalchemy import select
 
 from .. import config
 from ..models import Asset, Shot, Storyboard, jdump, jload
 from . import registry
+
+# 分镜 prompt 必须是画面描述而非生成指令：指令式/参数式写法硬拦截，逼 LLM 改写
+_INSTRUCTION_RE = re.compile(r"(生成|制作|帮我|请|给我).{0,20}(视频|短片|片子)|视频\s*\d+\s*s|\d+\s*s\s*视频")
+
+
+def _instruction_error(shots) -> dict | None:
+    bad = [i + 1 for i, s in enumerate(shots)
+           if _INSTRUCTION_RE.search(str(s.get("prompt") or ""))]
+    if not bad:
+        return None
+    return {"error": f"镜 {bad} 的 prompt 是生成指令而非画面描述：请改写为「主体+场景+动作+镜头语言」的自然语言"
+                     "（如『橘猫从窗台跃上屋顶，尾巴轻扫，中景缓慢推近』）；时长/分辨率走 duration/resolution 字段，"
+                     "生成提示词在 S5 由 prompt_optimize 产出。"}
 
 
 def _shot_summary(s: Shot) -> dict:
@@ -16,6 +31,9 @@ def _shot_summary(s: Shot) -> dict:
 
 
 async def storyboard_create(ctx, args):
+    err = _instruction_error(args.get("shots") or [])
+    if err:
+        return err
     # 设定锚点质量门：定妆图/场景图必须是本项目图片素材（防上游资产错误级联到所有镜头）
     for aid in args.get("anchors", []):
         a = ctx.db.get(Asset, aid)
@@ -64,6 +82,9 @@ async def storyboard_update(ctx, args):
         return {"error": f"分镜不存在: {args['storyboard_id']}"}
     old_shots = ctx.db.scalars(select(Shot).where(Shot.storyboard_id == old.id).order_by(Shot.idx)).all()
     updates = {u["idx"]: u for u in args["shots"]}
+    err = _instruction_error([u for u in args["shots"] if u.get("prompt")])
+    if err:
+        return err
     sb = Storyboard(project_id=ctx.project.id, version=old.version + 1,
                     spec_json=old.spec_json, status="draft")
     ctx.db.add(sb)
@@ -154,12 +175,13 @@ async def prompt_optimize(ctx, args):
     ctx.db.flush()
     return {"ok": True, "shot_id": shot.id, "optimized": True,
             "prompt_draft": shot.prompt_draft,
-            "note": "优化稿已锁定。自检清单：主体/动作平稳/运镜单步/光线与角色块逐字/"
-                    "chain 镜尾帧目标声明——详见 wan-video-prompting Skill。"}
+            "note": "优化稿已锁定。自检：官方公式（主体+场景+运动+美学控制+风格化+景别运镜）/动作平稳/运镜单步/"
+                    "身份锁与光线逐字/chain 镜尾帧目标声明——详见 wan-video-prompting Skill。"}
 
 
 registry.register(
-    "storyboard_create", "把创作需求拆解为结构化分镜脚本（草稿）。每镜含提示词/时长/分辨率/模式/参考素材。"
+    "storyboard_create", "把创作需求拆解为结构化分镜脚本（草稿）。每镜 prompt 为画面描述（主体+场景+动作+镜头语言），"
+    "不是生成指令；另含时长/分辨率/模式/参考素材。"
     "style/characters 为全局连续性块（逐字注入每镜提示词，防身份/风格漂移）；anchors 为定妆图/场景图（自动绑定每镜参考）。",
     {"type": "object", "properties": {
         "title": {"type": "string"},
@@ -168,7 +190,9 @@ registry.register(
         "anchors": {"type": "array", "items": {"type": "string"}, "description": "角色定妆照/场景锚点图 asset_id"},
         "total_duration": {"type": "integer"},
         "shots": {"type": "array", "items": {"type": "object", "properties": {
-            "prompt": {"type": "string"},
+            "prompt": {"type": "string", "description": "本镜画面描述：主体+场景+动作+镜头语言的自然语言"
+                       "（如『橘猫从窗台跃上屋顶，尾巴轻扫，中景缓慢推近』）；禁止『生成一个…视频』『视频Ns』等"
+                       "指令/参数式写法（会被拦截）；生成提示词在 S5 由 prompt_optimize 产出"},
             "duration": {"type": "integer", "description": "秒，2-30"},
             "resolution": {"type": "string", "enum": ["480P", "720P", "1080P"]},
             "mode": {"type": "string", "enum": ["t2v", "i2v", "r2v"]},
@@ -188,7 +212,8 @@ registry.register(
     {"type": "object", "properties": {
         "storyboard_id": {"type": "string"},
         "shots": {"type": "array", "items": {"type": "object", "properties": {
-            "idx": {"type": "integer"}, "prompt": {"type": "string"},
+            "idx": {"type": "integer"},
+            "prompt": {"type": "string", "description": "改稿后的画面描述（主体+场景+动作+镜头语言，非生成指令）"},
             "duration": {"type": "integer"}, "resolution": {"type": "string"},
             "mode": {"type": "string"}, "model": {"type": "string"},
             "refs": {"type": "array", "items": {"type": "string"}},
@@ -214,7 +239,8 @@ registry.register(
     storyboard_get,
 )
 registry.register(
-    "prompt_optimize", "S5 提示词优化闭环：按 wan-video-prompting 自检清单 refine 镜头提示词"
+    "prompt_optimize", "S5 提示词优化闭环：按万相官方公式（主体+场景+运动+美学控制+风格化，叠加景别/运镜；"
+    "i2v/chain 只写运动+运镜）与 wan-video-prompting 自检清单 refine 镜头提示词"
     "（草稿自动留存可恢复）。长视频模式下未 optimize 的镜头禁止生成。",
     {"type": "object", "properties": {
         "shot_id": {"type": "string"},

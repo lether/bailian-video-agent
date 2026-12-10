@@ -9,12 +9,22 @@ from .. import config
 from ..models import Message, Project, Session, jdump, jload
 from ..providers import llm
 from . import context, events, progress
+from . import guardrails
 from .guardrails import ConfirmationRequired
 
 log = logging.getLogger("bv.loop")
 
 # 连续自动唤醒计数（进程内）：用户发言/确认后重置，防自动循环失控
 _auto_wakes: dict[str, int] = {}
+
+# 运行中插话队列（进程内）：消息已落库，步边界消费时重建上下文优先响应
+_interrupts: dict[str, list[str]] = {}
+
+
+def queue_interrupt(session_id: str, text: str):
+    """运行中插话：暂停意图立即生效，文本排队等步边界消费。"""
+    guardrails.apply_user_intent(session_id, text)
+    _interrupts.setdefault(session_id, []).append(text)
 
 
 def _save_message(db, session_id: str, role: str, content: dict):
@@ -28,23 +38,35 @@ def _truncate(s: str) -> str:
     return s[:config.TOOL_RESULT_CHARS] + "...(上下文截断，全文已落消息库可恢复)"
 
 
-async def run_turn(db, session_id: str, user_text: str, system_event: bool = False):
+async def run_turn(db, session_id: str, user_text: str, system_event: bool = False,
+                   pre_saved: bool = False):
     session = db.get(Session, session_id)
     if session is None:
         raise KeyError(f"会话不存在: {session_id}")
-    if session.status == "running":
-        raise RuntimeError("会话正在运行中，请等待本轮结束")
-    if session.status == "awaiting_confirmation":
-        raise RuntimeError("会话有待确认事项，请先调用确认接口")
+    if not pre_saved:
+        if session.status == "running":
+            # 并发连发/插话竞态：落库+排队交给运行中回合步边界消费，不另起新回合丢消息
+            content = {"text": user_text}
+            if system_event:
+                content["system_event"] = True
+            _save_message(db, session_id, "user", content)
+            events.emit(db, session_id, "user_message", {"text": user_text, "system_event": system_event})
+            if not system_event:
+                queue_interrupt(session_id, user_text)
+            return
+        if session.status == "awaiting_confirmation":
+            raise RuntimeError("会话有待确认事项，请先调用确认接口")
     project = db.get(Project, session.project_id)
     session.status = "running"
     if not system_event:
         _auto_wakes.pop(session_id, None)  # 真实用户发言重置唤醒计数
-    content = {"text": user_text}
-    if system_event:
-        content["system_event"] = True
-    _save_message(db, session_id, "user", content)
-    events.emit(db, session_id, "user_message", {"text": user_text, "system_event": system_event})
+        guardrails.apply_user_intent(session_id, user_text)  # 暂停/恢复意图确定性生效
+    if not pre_saved:
+        content = {"text": user_text}
+        if system_event:
+            content["system_event"] = True
+        _save_message(db, session_id, "user", content)
+        events.emit(db, session_id, "user_message", {"text": user_text, "system_event": system_event})
     await context.maybe_compress(db, session)
     messages = context.build(db, session, project)
     await _continue(db, session, project, messages)
@@ -65,10 +87,17 @@ def schedule_auto_wake(session_id: str, text: str):
                 s = db.get(Session, session_id)
                 if s is None or s.status != "idle":
                     return  # 运行中/待确认：不打断，状态里的任务信息已可见
+                if guardrails.is_paused(session_id):
+                    return  # 用户已要求暂停：不自动续跑，等用户明确恢复
                 if _auto_wakes.get(session_id, 0) >= config.MAX_AUTO_WAKES:
                     return
                 _auto_wakes[session_id] = _auto_wakes.get(session_id, 0) + 1
-                await run_turn(db, session_id, text, system_event=True)
+                pending = _interrupts.pop(session_id, None)
+                if pending:
+                    # 插话已落库但上一轮恰好结束：以最新指令续跑（不重复落库）
+                    await run_turn(db, session_id, pending[-1], pre_saved=True)
+                else:
+                    await run_turn(db, session_id, text, system_event=True)
         except Exception:
             log.exception("自动唤醒执行失败")
 
@@ -88,6 +117,7 @@ async def resume(db, session_id: str, approved: bool):
     session.pending_json = ""
     session.status = "running"
     _auto_wakes.pop(session_id, None)  # 用户确认动作重置唤醒计数
+    guardrails.clear_paused(session_id)  # 确认即同意推进：解除暂停态
     events.emit(db, session_id, "confirmation_resolved", {"approved": approved, "call": call["name"]})
 
     if approved:
@@ -116,6 +146,9 @@ async def _continue(db, session, project, messages: list[dict]):
         events.push(session.id, "agent_token", {"text": t})
 
     for _step in range(config.MAX_STEPS):
+        if _interrupts.pop(session.id, None):
+            # 用户插话：重建上下文（含最新落库消息），优先响应最新指令
+            messages = context.build(db, session, project)
         try:
             resp = await llm.chat(messages, tools=schemas, on_token=on_token)
         except Exception as e:
@@ -182,6 +215,10 @@ async def _continue(db, session, project, messages: list[dict]):
                     "name": call["name"], "result": result_str[:500],
                 })
         else:
+            if _interrupts.pop(session.id, None):
+                # 插话在本轮收尾时到达：不置 idle，重建上下文优先响应
+                messages = context.build(db, session, project)
+                continue
             session.status = "idle"
             _save_message(db, session.id, "assistant", {"text": resp["text"]})
             events.emit(db, session.id, "message_done", {"text": resp["text"]})

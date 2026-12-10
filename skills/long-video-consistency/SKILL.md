@@ -14,8 +14,8 @@ description: 长视频多镜头一致性原理与逐缝裁决：身份锁/锚点
 
 ## 五阶段产线（已升级为九阶段，地图见 longform-pipeline）
 本 Skill 聚焦一致性原理与裁决；阶段顺序/工件/闸门以 longform-pipeline 为准：
-1. 设定固化（S4）：generate_image 产角色定妆照（面部特写+全身三视图）与场景锚点图，asset_tag 标记角色卡。图片修改成本远低于视频，先把设定锁死。
-2. 分镜（S3）：storyboard_create 填 style（全局风格/光线/色调，全片只声明一次）与 characters（角色外观逐字块）。系统把二者逐字注入每镜提示词（身份锁），anchors 定妆图自动绑定每镜参考。
+1. 设定固化（S3）：据剧本 manifest generate_image 产角色定妆照（面部特写+全身三视图）与场景锚点图，asset_tag 标记角色卡。图片修改成本远低于视频，先把设定锁死。
+2. 分镜（S4）：storyboard_create 填 style（全局风格/光线/色调，全片只声明一次）与 characters（角色外观逐字块）。系统把二者逐字注入每镜提示词（身份锁），anchors 定妆图自动绑定每镜参考。
 3. 逐镜生成（S6）：generate_video。动作连续的接缝传 chain_from_shot_id（上镜尾帧=本镜首帧，像素级咬合）；关键镜头 candidates=2-3 批量候选。
 4. 核查（S7）：review_video（首/中/尾帧+定妆图身份比对）→ select_shot_asset 选片 → review_continuity 逐缝裁决。
 5. 剪辑合成（S8）：裁决结论落 edit_plan_create，compose_video 传 edit_plan_id 执行（逐缝转场/裁剪/调色/J-cut/BGM）。

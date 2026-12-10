@@ -1,6 +1,6 @@
 """长视频产线：模式判定 / 阶段推导 / 阶段硬闸门（Pre 钩子）。
 
-九阶段：S1 主题规划 → S2 剧本 → S3 分镜 → S4 资产准备 → S5 提示词优化
+九阶段：S1 主题规划 → S2 剧本 → S3 资产准备 → S4 分镜 → S5 提示词优化
 → S6 逐镜生成 → S7 核查选片 → S8 剪辑 → S9 交付。
 长视频模式（brief 存在 / 分镜>=3 镜 / 总时长>15s）才启用阶段闸门；
 单镜直接生成路径不受影响。闸门返回结构化错误（missing_stage）供 LLM 自纠补阶段。
@@ -69,6 +69,7 @@ def stage_of(db, project) -> dict:
 
     def st(code, label, nxt):
         return {"stage": code, "label": label, "next": nxt,
+                "mode": mode_of(db, project),
                 "brief": brief.status if brief else None,
                 "script": script.status if script else None,
                 "edit_plan": plan.id if plan else None}
@@ -83,12 +84,20 @@ def stage_of(db, project) -> dict:
         return st("S2", "剧本生成", "script_create 按简报写场景节拍与资产清单")
     if script.status != "confirmed":
         return st("S2", "剧本生成", "向用户展示剧本，获同意后 script_confirm")
+    # S3 资产先行：剧本 manifest 要求设定图且项目尚无图片素材 → 先产定妆照/场景锚点
+    manifest = jload(script.content_json).get("manifest") or {}
+    needs_assets = bool(manifest.get("characters") or manifest.get("scenes"))
+    has_image = db.scalars(select(Asset).where(Asset.project_id == project.id,
+                                               Asset.kind == "image",
+                                               Asset.source.in_(("generated", "upload"))).limit(1)).first()
+    if needs_assets and has_image is None:
+        return st("S3", "资产准备", "按剧本 manifest generate_image 产角色定妆照/场景锚点图")
     if sb is None:
-        return st("S3", "分镜", "storyboard_create 按剧本 beats 切镜（填景别/运镜/接缝预设）")
+        return st("S4", "分镜", "storyboard_create 按剧本 beats 切镜，anchors 绑定设定图（填景别/运镜/接缝预设）")
     if sb.status == "draft":
-        return st("S3", "分镜", "向用户展示分镜与总预估，获同意后 storyboard_confirm")
+        return st("S4", "分镜", "向用户展示分镜与总预估，获同意后 storyboard_confirm")
     if not jload(sb.spec_json).get("anchors"):
-        return st("S4", "资产准备", "按剧本 manifest 生成定妆照/场景锚点图并回填 anchors")
+        return st("S4", "分镜", "绑定设定图回填 anchors（尚无设定图则先 generate_image）")
     unoptimized = [s.idx for s in shots if not s.optimized]
     if unoptimized:
         return st("S5", "提示词优化", f"对镜头 {unoptimized} 执行 prompt_optimize 闭环")

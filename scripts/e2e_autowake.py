@@ -3,11 +3,12 @@
 用法：先启动服务（Mock 模式），再 .venv/bin/python scripts/e2e_autowake.py
 """
 import json
+import os
 import time
 import urllib.parse
 import urllib.request
 
-BASE = "http://127.0.0.1:8000"
+BASE = os.environ.get("BV_BASE", "http://127.0.0.1:8000")
 
 
 def req(method, path, body=None):

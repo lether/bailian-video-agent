@@ -3,110 +3,205 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>BV Studio · 百炼视频创作台</title>
+  <title>片语 · 智能融合工作台</title>
   <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
-  <div class="bg-blobs" aria-hidden="true"></div>
+  <div class="app">
 
-  <header class="topbar">
-    <div class="brand">
-      <div class="brand-mark">🌱</div>
-      <div class="brand-text">
-        <b>BV Studio</b>
-        <small>Give it a seed. Grow into a film.</small>
+    <!-- 顶栏 -->
+    <div class="topbar">
+      <span class="home" id="btn-home" title="切换项目">
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <path d="M3 10.5 12 3l9 7.5" /><path d="M5 9.5V21h14V9.5" />
+        </svg>
+      </span>
+      <select id="project-select" class="pname-select" title="切换项目"></select>
+      <span id="mock-badge" class="mockbadge hidden">MOCK</span>
+      <div class="tabgroup" id="tabgroup">
+        <button class="tab on" data-view="story">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" /><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" /></svg>
+          故事版<span class="badge hidden" id="badge-story"></span>
+        </button>
+        <button class="tab" data-view="script">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="3" width="16" height="18" rx="2" /><path d="M8 8h8M8 12h8M8 16h5" /></svg>
+          剧本<span class="badge hidden" id="badge-script"></span>
+        </button>
+        <button class="tab" data-view="assets">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" /></svg>
+          素材
+        </button>
+        <button class="tab" data-view="board">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1" /><rect x="14" y="3" width="7" height="7" rx="1" /><rect x="3" y="14" width="7" height="7" rx="1" /><rect x="14" y="14" width="7" height="7" rx="1" /></svg>
+          分镜<span class="badge hidden" id="badge-board"></span>
+        </button>
+        <button class="tab" data-view="prompt">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3l2 5 5 2-5 2-2 5-2-5-5-2 5-2z" /></svg>
+          提示词<span class="badge hidden" id="badge-prompt"></span>
+        </button>
+        <button class="tab" data-view="media">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="5" width="13" height="14" rx="2" /><path d="M16 10l5-3v10l-5-3" /></svg>
+          媒体
+        </button>
+        <button class="tab" data-view="timeline">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="13" r="8" /><path d="M12 9v4l2.5 2.5M9 2h6" /></svg>
+          时间线<span class="badge hidden" id="badge-timeline"></span>
+        </button>
       </div>
+      <span class="spacer"></span>
+      <span class="saved" id="budget-pill" title="项目预算 / 已花费">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M4 12.5 9.5 18 20 6" /></svg>
+        <span id="budget-text">本地已保存</span>
+      </span>
+      <button class="icobtn" id="btn-new-project" title="创建新项目">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12h14" /></svg>
+      </button>
     </div>
-    <span id="mock-badge" class="badge badge-mock hidden">MOCK 占位模式</span>
-    <div class="topbar-right">
-      <div class="budget-pill" id="budget-pill" title="项目预算"><span class="dot"></span><span id="budget-text">-</span></div>
-      <select id="project-select" title="切换项目"></select>
-      <button id="btn-new-session" class="btn">＋ 会话</button>
-      <button id="btn-new-project" class="btn btn-primary">＋ 创建新项目</button>
-    </div>
-  </header>
 
-  <main class="layout">
-    <!-- 左：资产与观测 -->
-    <aside class="side glass">
-      <nav class="tabs">
-        <button class="tab active" data-tab="assets">素材</button>
-        <button class="tab" data-tab="tasks">任务</button>
-        <button class="tab" data-tab="ledger">账本</button>
-        <button class="tab" data-tab="trace">Trace</button>
-      </nav>
-      <div class="panels">
-        <div id="panel-assets" class="panel active">
-          <div class="panel-toolbar">
-            <button id="btn-upload" class="btn btn-mini">⬆ 上传素材</button>
-            <input type="file" id="upload-input" hidden accept=".jpg,.jpeg,.png,.webp,.mp4,.mov,.webm,.mp3,.wav,.m4a" />
+    <div class="body">
+
+      <!-- 主工作区（左）：harness 中间产物投影 -->
+      <div class="panel main">
+
+        <!-- 提示词（S5） -->
+        <div class="view" id="v-prompt">
+          <div class="pw-top">S5 提示词优化 · 身份锁逐字注入 · 优化前草稿保留可恢复 · 未优化镜头禁止进入生成</div>
+          <div class="pw-scroll" id="prompt-list"></div>
+        </div>
+
+        <!-- 故事版（S1 文字故事） -->
+        <div class="view on" id="v-story">
+          <div class="script-toolbar" id="story-toolbar"></div>
+          <div class="story-wrap">
+            <aside class="story-toc hidden" id="story-toc"></aside>
+            <div class="story-main" id="story-main"></div>
           </div>
-          <div id="assets-grid" class="assets-grid"></div>
         </div>
-        <div id="panel-tasks" class="panel"></div>
-        <div id="panel-ledger" class="panel"></div>
-        <div id="panel-trace" class="panel"></div>
-      </div>
-    </aside>
 
-    <!-- 中：预览舞台 + 分镜时间线 -->
-    <section class="stage-col">
-      <div class="stage glass">
-        <div class="stage-head">
-          <b id="stage-title">预览舞台</b>
-          <div id="stage-meta" class="stage-meta"></div>
-          <a id="stage-download" class="btn btn-mini hidden" download>⬇ 下载</a>
+        <!-- 剧本（S2 据故事改编） -->
+        <div class="view" id="v-script">
+          <div class="script-toolbar" id="script-toolbar"></div>
+          <div class="script-scroll">
+            <div class="screenplay" id="screenplay"></div>
+          </div>
         </div>
-        <div class="stage-body" id="stage-body">
-          <div class="stage-empty">
-            <div class="seed">🌱</div>
-            <div class="slogan">Give it a seed. Grow into a film.</div>
-            <p>描述一个创意，Agent 会把它拆解成分镜、逐镜生成、核查并合成成片。<br>产物将在这里预览。</p>
-            <div class="seed-chips">
-              <button class="chip" data-seed="生成一个6秒的产品宣传短片"> 产品宣传短片</button>
-              <button class="chip" data-seed="把这张产品图变成奢侈品广告风格的视频">🖼 图生视频</button>
-              <button class="chip" data-seed="复刻参考视频的节奏，做一个我的版本">🎬 拉片复刻</button>
+
+        <!-- 素材（S3） -->
+        <div class="view" id="v-assets">
+          <div class="mat-scroll">
+            <div class="search">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></svg>
+              <input id="asset-search" placeholder="搜索素材..." />
+              <button class="addbtn" id="btn-upload">⬆ 上传素材</button>
+              <input type="file" id="upload-input" hidden multiple accept=".jpg,.jpeg,.png,.webp,.mp4,.mov,.webm,.mp3,.wav,.m4a" />
+            </div>
+            <div id="asset-sections"></div>
+          </div>
+        </div>
+
+        <!-- 分镜（S4/S6/S7） -->
+        <div class="view" id="v-board">
+          <div class="sb-head">
+            <span>片段</span><span>时间</span><span>视觉描述</span><span>引用</span>
+            <span class="h-aud">景别 / 运镜 / 接缝</span><span class="h-pv">预览</span>
+          </div>
+          <div class="sb-scroll" id="board-body"></div>
+        </div>
+
+        <!-- 媒体（产物库） -->
+        <div class="view" id="v-media">
+          <div class="media-top">
+            <span class="n" id="media-count">0 个</span>
+            <span class="spacer"></span>
+            <span class="filters" id="media-filters">
+              <button class="fbtn on" data-kind="">全部</button>
+              <button class="fbtn" data-kind="image">图片</button>
+              <button class="fbtn" data-kind="video">视频</button>
+              <button class="fbtn" data-kind="audio">音频</button>
+            </span>
+          </div>
+          <div class="media-scroll" id="media-body"></div>
+        </div>
+
+        <!-- 时间线（S8/S9） -->
+        <div class="view" id="v-timeline">
+          <div class="tl-wrap">
+            <div class="tl-left">
+              <div class="seg"><span class="on">片段</span><span id="tl-plan-tab">剪辑计划</span></div>
+              <div id="tl-left-body"></div>
+            </div>
+            <div class="tl-right">
+              <div class="preview" id="tl-preview"></div>
+              <div class="transport">
+                <span class="tc" id="tl-title">成片 / 镜头预览</span>
+                <span class="spacer"></span>
+                <button class="playbtn" id="tl-play" title="播放/暂停">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><path d="M7 4l13 8-13 8z" /></svg>
+                </button>
+                <span class="tc" id="tl-time">00:00.00 / 00:00.00</span>
+                <span class="spacer"></span>
+                <a class="gbtn hidden" id="tl-download" download>⬇ 下载</a>
+              </div>
+              <div class="tl-editbar hidden" id="tl-editbar">
+                <span class="tc" id="tl-total"></span>
+                <span class="spacer"></span>
+                <span class="tc hint">◀▶ 排序 · ✂ 剪切入出点 · 缝上选转场</span>
+                <button class="gbtn pri" id="tl-compose">🎬 合成成片</button>
+              </div>
+              <div class="tl-track" id="tl-track"></div>
             </div>
           </div>
         </div>
+
       </div>
 
-      <div class="filmstrip glass">
-        <div class="film-head">
-          <b>分镜时间线</b>
-          <span id="film-status" class="film-status"></span>
-          <button id="btn-confirm-sb" class="btn btn-mini hidden">确认分镜</button>
+      <!-- 右栏：与 harness 对话 -->
+      <div class="panel chat">
+        <div class="chat-head">
+          <button class="newchat" id="btn-new-session">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M12 9v6M9 12h6" /></svg>
+            新对话
+          </button>
+          <select id="session-select" class="session-select" title="切换会话"></select>
         </div>
-        <div class="film-track" id="film-track">
-          <div class="film-empty">暂无分镜 · 在右侧对话描述需求后自动拆解</div>
+        <div class="assistant-row">
+          <span class="lb">视频助手</span>
+          <span class="assistant"><span class="ic">🎬</span><span id="stage-label">片语 Agent</span></span>
+        </div>
+        <div class="chat-body" id="chat-body"></div>
+        <div class="chat-input">
+          <textarea id="input" placeholder="输入想法，Agent 会推进产线并把中间产物写入左侧工作区"></textarea>
+          <div class="ci-foot">
+            <label class="attach" title="上传附件">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m21 12-8.5 8.5a5 5 0 0 1-7-7L14 5a3.5 3.5 0 0 1 5 5l-8.5 8.5a2 2 0 0 1-3-3L16 7" /></svg>
+              <input type="file" id="attach-input" multiple hidden />
+            </label>
+            <span id="attach-list" class="attach-list"></span>
+            <span class="spacer"></span>
+            <span class="confirm-mode" id="confirm-mode" title="预算/合成等高风险操作需人工确认">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M8 13V5.5a1.5 1.5 0 0 1 3 0V12m0-6.5v-1a1.5 1.5 0 0 1 3 0V12m0-5.5a1.5 1.5 0 0 1 3 0V12m0-3.5a1.5 1.5 0 0 1 3 0V16a6 6 0 0 1-6 6h-2c-3 0-4.5-1-6-3.5L4 14a1.7 1.7 0 0 1 3-1.5l1 1.5" /></svg>
+              手动确认
+            </span>
+            <button class="send" id="btn-send" title="发送">↵</button>
+          </div>
         </div>
       </div>
-    </section>
 
-    <!-- 右：创作对话 -->
-    <section class="chat glass">
-      <div class="col-head"><b>创作对话</b><span class="col-sub">Agent 规划 · 生成 · 核查 · 合成</span></div>
-      <div id="messages" class="messages"></div>
+    </div>
+  </div>
 
-      <div id="confirm-banner" class="confirm-banner hidden">
-        <div class="confirm-text">
-          <strong>⚠️ 需要你的确认</strong>
-          <p id="confirm-detail"></p>
-        </div>
-        <div class="confirm-actions">
-          <button id="btn-approve" class="btn btn-primary">批准</button>
-          <button id="btn-reject" class="btn">拒绝</button>
-        </div>
+  <!-- 素材预览弹层 -->
+  <div class="modal hidden" id="preview-modal">
+    <div class="modal-card">
+      <div class="modal-head">
+        <b id="preview-title">预览</b>
+        <span class="spacer"></span>
+        <a class="gbtn" id="preview-download" download>⬇ 下载</a>
+        <button class="icobtn" id="preview-close">✕</button>
       </div>
-
-      <div class="composer">
-        <label class="attach" title="上传素材附件">📎<input type="file" id="attach-input" multiple hidden /></label>
-        <textarea id="input" rows="2" placeholder="给一个创意种子…例如：把这款凉鞋拍成买不起的奢侈品广告，15秒"></textarea>
-        <button id="btn-send" class="btn btn-primary send">发送</button>
-      </div>
-      <div id="attach-list" class="attach-list"></div>
-    </section>
-  </main>
+      <div class="modal-body" id="preview-body"></div>
+    </div>
+  </div>
 
   <div id="toasts" class="toasts"></div>
   <script src="/app.js"></script>

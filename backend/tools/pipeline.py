@@ -25,7 +25,7 @@ async def brief_create(ctx, args):
     ctx.db.add(b)
     ctx.db.flush()
     return {"brief_id": b.id, "status": b.status,
-            "note": "简报为草稿：向用户展示主题/叙事结构/规格/声音计划，获同意后 brief_confirm。"}
+            "note": "故事为草稿：向用户展示分章文字故事（chapters）与主题/规格/声音计划，获同意后 brief_confirm。"}
 
 
 async def brief_confirm(ctx, args):
@@ -35,6 +35,38 @@ async def brief_confirm(ctx, args):
     b.status = "confirmed"
     ctx.db.flush()
     return {"ok": True, "brief_id": b.id, "status": b.status}
+
+
+async def story_update(ctx, args):
+    b = ctx.db.get(Brief, args["brief_id"])
+    if b is None or b.project_id != ctx.project.id:
+        return {"error": f"简报不存在: {args['brief_id']}"}
+    chapters = []
+    for i, ch in enumerate(args.get("chapters") or []):
+        title = str(ch.get("title") or "").strip()
+        text = str(ch.get("text") or "").strip()
+        if not title or not text:
+            return {"error": f"第 {i + 1} 章缺少标题或正文"}
+        chapters.append({"title": title, "text": text})
+    if not chapters:
+        return {"error": "chapters 不能为空"}
+    c = jload(b.content_json)
+    appended = 0
+    if args.get("mode") == "append":
+        # 新增章：只传新章，现有章节在库内保留（旧简报无 chapters 按空行分段降级）
+        existing = c.get("chapters") or [
+            {"title": f"第{i + 1}章", "text": p}
+            for i, p in enumerate(x.strip() for x in str(c.get("story") or "").split("\n") if x.strip())]
+        appended = len(chapters)
+        chapters = existing + chapters
+    c["chapters"] = chapters
+    c["story"] = "\n\n".join(ch["text"] for ch in chapters)
+    b.content_json = jdump(c)
+    b.status = "draft"
+    ctx.db.flush()
+    return {"brief_id": b.id, "status": b.status, "chapters": len(chapters), "updated": True,
+            **({"appended": appended} if appended else {}),
+            "note": "故事已更新并回草稿：向用户展示修改后各章，获同意后重新 brief_confirm（剧本需据新故事改编）。"}
 
 
 async def script_create(ctx, args):
@@ -127,11 +159,12 @@ async def pipeline_get(ctx, args):
 
 
 registry.register(
-    "brief_create", "S1 主题规划：产出创意简报（theme/logline/narrative_arc/style/audience/tone/"
-    "total_duration/aspect/audio_plan）。长视频产线起点，草稿需用户确认。",
+    "brief_create", "S1 主题规划：产出创意故事简报（theme/chapters/story/logline/narrative_arc/style/audience/tone/"
+    "total_duration/aspect/audio_plan）。故事按章生成：chapters=[{title,text}]（每章一个叙事段落），"
+    "story 为各章正文拼接全文；剧本据此改编。长视频产线起点，草稿需用户确认。",
     {"type": "object", "properties": {
-        "content": {"type": "object", "description": "简报内容：theme, logline, narrative_arc, "
-                    "style, audience, tone, total_duration, aspect, audio_plan"},
+        "content": {"type": "object", "description": "简报内容：theme, chapters(分章故事 [{title,text}]，至少 1 章), "
+                    "story(各章正文拼接全文), logline, narrative_arc, style, audience, tone, total_duration, aspect, audio_plan"},
     }, "required": ["content"]},
     brief_create,
 )
@@ -141,12 +174,25 @@ registry.register(
     brief_confirm,
 )
 registry.register(
+    "story_update", "修改文字故事：mode=replace（默认，按用户意见整体重写 chapters [{title,text}]）；"
+    "mode=append（新增章节：只传新章，现有章节自动保留，用户给主题时为新章补全标题与正文）。story 自动拼接。"
+    "简报回草稿需重新 brief_confirm；若剧本已产出，应据新故事重新 script_create。",
+    {"type": "object", "properties": {
+        "brief_id": {"type": "string"},
+        "mode": {"type": "string", "enum": ["replace", "append"],
+                 "description": "replace=整体替换（默认）；append=只传新章追加到末尾"},
+        "chapters": {"type": "array", "items": {"type": "object"},
+                     "description": "replace 时为全部章节；append 时仅为新增章，至少 1 章"},
+    }, "required": ["brief_id", "chapters"]},
+    story_update,
+)
+registry.register(
     "script_create", "S2 剧本生成：按简报写场景节拍（scene/action/dialogue_or_narration/emotion/"
     "duration_sec/shot_hints）与资产清单 manifest（characters/scenes/props）。草稿需用户确认。",
     {"type": "object", "properties": {
         "brief_id": {"type": "string"},
         "beats": {"type": "array", "items": {"type": "object"}},
-        "manifest": {"type": "object", "description": "S4 资产清单：characters/scenes/props"},
+        "manifest": {"type": "object", "description": "S3 资产清单：characters/scenes/props"},
     }, "required": ["brief_id", "beats"]},
     script_create,
 )

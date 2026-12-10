@@ -159,3 +159,114 @@ async def test_handler_exception_normalized(db, session):
     r = await registry.dispatch(db, session, {
         "id": "e1", "name": "load_skill", "arguments": json.dumps({"name": "不存在的skill"})})
     assert "error" in r                                     # 异常规范化为结构化错误，不穿透
+
+
+# ---- 运行中插话打断（暂停闸 + 步边界重建 + API 插话落库） ----
+
+async def test_pause_intent_and_gate(db, session):
+    """暂停词确定性禁生成；恢复词解除；不依赖模型自觉。"""
+    from backend.harness import guardrails
+
+    assert guardrails.PAUSE_RE.search("先别生图")
+    assert guardrails.PAUSE_RE.search("别生成视频了")
+    assert not guardrails.PAUSE_RE.search("继续生成下一镜")
+    guardrails.apply_user_intent(session.id, "先别生图")
+    assert guardrails.is_paused(session.id)
+    r = await registry.dispatch(db, session, {
+        "id": "p1", "name": "generate_image", "arguments": json.dumps({"prompt": "测试"})})
+    assert "暂停" in r["error"]                              # 暂停期间硬拦截新生成
+    guardrails.apply_user_intent(session.id, "继续")
+    assert not guardrails.is_paused(session.id)              # 恢复词解除
+    # 用不存在的镜头验证闸已放行（不实际提交任务，避免污染共享测试库）
+    r2 = await registry.dispatch(db, session, {
+        "id": "p2", "name": "generate_video", "arguments": json.dumps({"shot_id": "nope"})})
+    assert "暂停" not in (r2.get("error") or "")
+
+
+async def test_interrupt_rebuilds_context(db, project, session, monkeypatch):
+    """运行中插话：步边界重建上下文，最新指令进入 LLM 视野并带暂停态注入。"""
+    from backend.harness import guardrails
+
+    seen = []
+
+    async def fake_chat(messages, **kw):
+        seen.append(messages)
+        if len(seen) == 1:
+            # 模拟运行中用户插话：落库+排队（与 API 插话同路径）
+            db.add(Message(session_id=session.id, role="user", content_json=jdump({"text": "先别生图"})))
+            db.flush()
+            loop.queue_interrupt(session.id, "先别生图")
+            return {"text": "", "tool_calls": [{"id": "i1", "name": "asset_list", "arguments": "{}"}], "usage": {}}
+        return {"text": "好的，已暂停生成", "tool_calls": [], "usage": {}}
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    await loop.run_turn(db, session.id, "做一个长视频：海边日落")
+    assert len(seen) == 2
+    assert any(m.get("role") == "user" and "先别生图" in str(m.get("content")) for m in seen[1])
+    assert "[暂停态]" in seen[1][-1]["content"]              # 尾部状态注入暂停态
+    assert guardrails.is_paused(session.id)
+    assert session.status == "idle"
+    guardrails.clear_paused(session.id)
+
+
+async def test_running_message_interrupt_api(db, session, project, monkeypatch):
+    """running 时 POST 不再 409：插话立即落库不丢，暂停意图即时生效。"""
+    from fastapi.testclient import TestClient
+    from backend.app import app
+    from backend.harness import guardrails
+
+    async def fake_chat(messages, **kw):
+        return {"text": "好的", "tool_calls": [], "usage": {}}
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    session.status = "running"
+    db.commit()                                             # REST 另开连接，先提交可见
+    client = TestClient(app)
+    r = client.post(f"/api/sessions/{session.id}/messages", data={"text": "先别生图"})
+    assert r.status_code == 200, r.text
+    assert r.json()["interrupt"] is True
+    db.expire_all()
+    rows = db.scalars(select(Message).where(Message.session_id == session.id,
+                                            Message.role == "user")).all()
+    assert jload(rows[-1].content_json)["text"] == "先别生图"  # 插话落库不丢
+    assert guardrails.is_paused(session.id)
+    assert loop._interrupts.get(session.id)
+    guardrails.clear_paused(session.id)
+    loop._interrupts.pop(session.id, None)
+
+
+async def test_mock_pause_intent_no_tool_call():
+    """Mock 暂停意图：返回确认文本而非惯性续跑生成工具。"""
+    from backend.providers import mock_llm
+
+    msgs = [{"role": "user", "content": "做一个长视频：海边日落"},
+            {"role": "assistant", "content": "",
+             "tool_calls": [{"id": "b1", "name": "brief_create", "arguments": "{}"}]},
+            {"role": "tool", "tool_call_id": "b1",
+             "content": json.dumps({"brief_id": "b1", "status": "draft"})},
+            {"role": "user", "content": "先别生图，等一下"}]
+    r = await mock_llm._chat(msgs)
+    assert not r["tool_calls"] and "暂停" in r["text"]
+
+
+async def test_run_turn_running_falls_back_to_interrupt(db, session, monkeypatch):
+    """并发连发竞态：running 时 run_turn 不抛错丢消息，转为插话落库+排队。"""
+    from backend.harness import guardrails
+
+    calls = []
+
+    async def fake_chat(messages, **kw):
+        calls.append(1)
+        return {"text": "ok", "tool_calls": [], "usage": {}}
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    session.status = "running"
+    db.flush()
+    await loop.run_turn(db, session.id, "先别生图")
+    assert not calls                                        # 不另起新回合
+    rows = db.scalars(select(Message).where(Message.session_id == session.id,
+                                            Message.role == "user")).all()
+    assert jload(rows[-1].content_json)["text"] == "先别生图"
+    assert loop._interrupts.get(session.id) and guardrails.is_paused(session.id)
+    guardrails.clear_paused(session.id)
+    loop._interrupts.pop(session.id, None)

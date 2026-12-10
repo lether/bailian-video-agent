@@ -53,10 +53,10 @@
 工件 = 阶段事实源（brief/script/edit_plan 落库），硬闸门按 `missing_stage` 结构化报错引导补阶段；单镜 ≤15s 简单请求走直接生成豁免（仍过核查/预算闸门）。
 
 ```
-S1 主题规划 ──→ S2 剧本生成 ──→ S3 分镜 ──→ S4 资产准备 ──→ S5 提示词优化
- brief_create    script_create   storyboard   generate_image   prompt_optimize
- brief_confirm   script_confirm  _create      +asset_tag       (逐镜闭环，
- (用户确认)      (用户确认)      _confirm     (锚点预检)        改稿自动重置)
+S1 主题规划 ──→ S2 剧本生成 ──→ S3 资产准备 ──→ S4 分镜 ──→ S5 提示词优化
+ brief_create    script_create   generate_image  storyboard     prompt_optimize
+ brief_confirm   script_confirm  +asset_tag      _create        (逐镜闭环，
+ (用户确认)      (用户确认)      (锚点预检)      _confirm        改稿自动重置)
                                                                   │
 S9 交付 ←── S8 剪辑 ←── S7 核查选片 ←── S6 逐镜生成 ←─────────────┘
  review_video  edit_plan_create  review_video    generate_video

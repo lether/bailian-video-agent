@@ -1,0 +1,422 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>片语（bv-agent）AI 技术报告 · Agent 架构 / 上下文工程 / 模型路由</title>
+<style>
+  :root{
+    --bg:#f5f7fa; --card:#ffffff; --ink:#14202e; --sub:#56637a; --line:#e3e8f0;
+    --accent:#0d7a8f; --accent-soft:#e6f6f9; --violet:#6d28d9; --violet-soft:#f3efff;
+    --green:#15803d; --green-soft:#ecfdf3; --amber:#b45309; --amber-soft:#fffbeb;
+    --red:#b91c1c; --red-soft:#fef2f2; --mono:"SF Mono",Menlo,Consolas,monospace;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;background:var(--bg);color:var(--ink);line-height:1.7;font-size:15px}
+  .wrap{max-width:1080px;margin:0 auto;padding:32px 24px 80px}
+  .hero{background:linear-gradient(135deg,#0f2b3d 0%,#0d7a8f 60%,#14b8a6 100%);border-radius:20px;color:#fff;padding:44px 40px;margin-bottom:28px}
+  .hero .tag{display:inline-block;background:rgba(255,255,255,.16);border:1px solid rgba(255,255,255,.3);border-radius:999px;padding:2px 14px;font-size:12px;letter-spacing:1px;margin-bottom:14px}
+  .hero h1{font-size:29px;font-weight:700;margin-bottom:10px}
+  .hero p{opacity:.92;max-width:800px;font-size:15px}
+  .stats{display:flex;gap:12px;margin-top:24px;flex-wrap:wrap}
+  .stat{background:rgba(255,255,255,.13);border:1px solid rgba(255,255,255,.22);border-radius:12px;padding:10px 16px;min-width:118px}
+  .stat b{display:block;font-size:20px}
+  .stat span{font-size:12px;opacity:.85}
+  nav{position:sticky;top:0;z-index:50;background:rgba(245,247,250,.93);backdrop-filter:blur(8px);border-bottom:1px solid var(--line);margin:0 -24px 28px;padding:10px 24px;display:flex;gap:6px;flex-wrap:wrap}
+  nav a{font-size:13px;color:var(--sub);text-decoration:none;padding:4px 12px;border-radius:999px;white-space:nowrap}
+  nav a:hover{background:var(--accent-soft);color:var(--accent)}
+  section{margin-bottom:38px}
+  h2{font-size:21px;margin-bottom:6px;display:flex;align-items:center;gap:10px}
+  h2 .no{background:var(--accent);color:#fff;border-radius:8px;font-size:13px;width:28px;height:28px;display:inline-flex;align-items:center;justify-content:center;flex:none}
+  .lead{color:var(--sub);margin-bottom:16px;font-size:14px}
+  h3{font-size:16px;margin:20px 0 10px}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:22px 24px;margin-bottom:14px}
+  .grid2{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  .grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}
+  @media(max-width:820px){.grid2,.grid3{grid-template-columns:1fr}}
+  table{width:100%;border-collapse:collapse;font-size:13.5px;background:var(--card)}
+  th{background:#eef2f7;text-align:left;padding:9px 12px;font-weight:600;color:var(--sub);border-bottom:1px solid var(--line);white-space:nowrap}
+  td{padding:9px 12px;border-bottom:1px solid var(--line);vertical-align:top}
+  tr:last-child td{border-bottom:none}
+  code{font-family:var(--mono);font-size:12.5px;background:#eef2f7;border-radius:5px;padding:1px 6px;color:#0d5a6b}
+  pre{font-family:var(--mono);font-size:12.5px;background:#12212e;color:#d7e5ee;border-radius:12px;padding:18px 20px;overflow-x:auto;line-height:1.65;margin:10px 0}
+  pre .c{color:#67e8f9}pre .g{color:#86efac}pre .y{color:#fcd34d}pre .p{color:#c4b5fd}pre .dim{color:#7d93a5}pre .r{color:#fca5a5}
+  .pill{display:inline-block;border-radius:999px;padding:1px 10px;font-size:12px;font-weight:600;margin-right:4px}
+  .pill.ok{background:var(--green-soft);color:var(--green)}
+  .pill.warn{background:var(--amber-soft);color:var(--amber)}
+  .pill.err{background:var(--red-soft);color:var(--red)}
+  .pill.info{background:var(--accent-soft);color:var(--accent)}
+  .pill.vio{background:var(--violet-soft);color:var(--violet)}
+  .note{background:var(--accent-soft);border-left:3px solid var(--accent);border-radius:0 10px 10px 0;padding:12px 16px;font-size:13.5px;margin:12px 0}
+  .note.vio{background:var(--violet-soft);border-color:var(--violet)}
+  .note.warn{background:var(--amber-soft);border-color:var(--amber)}
+  ul.tight{padding-left:20px;font-size:13.5px}
+  ul.tight li{margin-bottom:6px}
+  .kv{font-size:13.5px}
+  .prin{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px 18px}
+  .prin b{display:block;font-size:14px;margin-bottom:4px;color:var(--accent)}
+  .prin p{font-size:13px;color:var(--sub)}
+  .ctxlayer{display:flex;flex-direction:column;gap:6px}
+  .cl{border-radius:10px;padding:10px 16px;border:1.5px solid;font-size:13px;display:flex;gap:12px;align-items:baseline}
+  .cl b{flex:none;width:150px;font-size:13px}
+  .cl span{color:var(--sub)}
+  .cl.stable{background:var(--green-soft);border-color:#bbf7d0}
+  .cl.volatile{background:var(--amber-soft);border-color:#fde68a}
+  .flow{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:13px;margin:8px 0}
+  .flow .step{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:6px 14px;font-weight:600}
+  .flow .arr{color:var(--sub)}
+  footer{color:var(--sub);font-size:12.5px;text-align:center;margin-top:40px;border-top:1px solid var(--line);padding-top:20px}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<div class="hero">
+  <span class="tag">AI 技术报告 · Agent Engineering 视角 · 与代码实现逐条对齐</span>
+  <h1>片语（bv-agent）的 AI 工程实践</h1>
+  <p>一个垂直领域（视频生产）Agent 系统的完整技术拆解：自研 Agent Loop 与可中断执行、KV-cache 友好的上下文工程、能力分档的模型路由、"确定性护栏 + 模型自纠"的可靠性设计、LLM-as-Judge 质检闭环，以及无 Key 可复现的 Agent 评测体系。核心命题：<b>模型负责创造力，Harness 负责可靠性</b>。</p>
+  <div class="stats">
+    <div class="stat"><b>&lt;30K</b><span>主循环上下文目标 tokens</span></div>
+    <div class="stat"><b>25 / 8</b><span>主 Loop / 子代理步数上限</span></div>
+    <div class="stat"><b>24K</b><span>滚动压缩触发阈值</span></div>
+    <div class="stat"><b>12</b><span>连续自动唤醒上限</span></div>
+    <div class="stat"><b>47 ✓</b><span>测试全绿 + Mock E2E</span></div>
+  </div>
+</div>
+
+<nav>
+  <a href="#s1">设计哲学</a><a href="#s2">Agent 架构</a><a href="#s3">上下文工程</a><a href="#s4">知识注入</a><a href="#s5">模型选取与路由</a><a href="#s6">可靠性护栏</a><a href="#s7">LLM-as-Judge</a><a href="#s8">评测体系</a><a href="#s9">可观测性</a><a href="#s10">对标与演进</a>
+</nav>
+
+<!-- ============ 1 设计哲学 ============ -->
+<section id="s1">
+  <h2><span class="no">1</span>设计哲学：模型与 Harness 的职责切分</h2>
+  <p class="lead">视频生产是"长流程 + 真金白银 + 异步分钟级任务"的场景，纯 Prompt 驱动的 Agent 在这里必然失控。系统的每个 AI 工程决策都围绕一个切分展开。</p>
+  <div class="grid2">
+    <div class="card"><b>🧠 交给模型（概率性能力）</b>
+      <ul class="tight" style="margin-top:8px">
+        <li>创意规划：简报 / 剧本节拍 / 分镜拆解</li>
+        <li>提示词工艺：按 Skill 清单逐镜优化</li>
+        <li>视觉判断：核查比对 / 逐缝连续性裁决 / 拉片</li>
+        <li>工具编排：在闸门约束内自主选择下一步</li>
+        <li>错误自纠：读结构化报错调整参数重试</li>
+      </ul>
+    </div>
+    <div class="card"><b>⚙️ 交给 Harness（确定性保证）</b>
+      <ul class="tight" style="margin-top:8px">
+        <li>阶段顺序：九阶段硬闸门（Pre 钩子代码拦截）</li>
+        <li>资金安全：预算闸门不可豁免 + 幂等键防重复扣费</li>
+        <li>质检处置：未过检镜头不得进成片（读库裁决）</li>
+        <li>任务生命周期：状态机落库 / 崩溃恢复 / 先落盘再确认</li>
+        <li>执行纪律：单步单调用 / 步数上限 / 唤醒上限</li>
+      </ul>
+    </div>
+  </div>
+  <div class="note">推论：<b>模型可替换</b>。所有 LLM 调用收敛在 Provider 层，换模型只动注册表；工作流可靠性不随模型能力波动——这也是无 Key 时能用 Mock LLM 验证全链路的前提。</div>
+</section>
+
+<!-- ============ 2 Agent 架构 ============ -->
+<section id="s2">
+  <h2><span class="no">2</span>Agent 架构：可中断、事件驱动的执行内核</h2>
+  <p class="lead">自研轻量 Loop（不用 LangChain）：Function Calling 驱动的 ReAct 式循环，但把"挂起/恢复/自动唤醒"做成一等公民——这是与一次性脚本的本质区别。</p>
+
+  <h3>2.1 主循环（harness/loop.py 实际逻辑）</h3>
+  <div class="card">
+<pre><span class="c">async def</span> _continue(db, session, project, messages):
+    <span class="c">for</span> step <span class="c">in</span> range(MAX_STEPS):                <span class="dim"># 25 步上限，防失控</span>
+        resp = <span class="c">await</span> llm.chat(messages, tools=schemas, on_token=stream)
+        session.tokens_used += resp.usage.total_tokens  <span class="dim"># token 监控，超 200K 告警</span>
+        <span class="c">if</span> resp.tool_calls:
+            <span class="c">for</span> i, call <span class="c">in</span> enumerate(resp.tool_calls):
+                <span class="c">if</span> i > 0:                          <span class="y"># 单步单调用：多余调用结构化顺延</span>
+                    result = {<span class="g">"error"</span>: <span class="g">"本调用被顺延，请下一步重新发起"</span>}
+                <span class="c">else</span>:
+                    <span class="c">try</span>: result = <span class="c">await</span> registry.dispatch(call)
+                    <span class="c">except</span> ConfirmationRequired <span class="c">as</span> cr:
+                        session.status = <span class="g">"awaiting_confirmation"</span>
+                        session.pending_json = {call, reason, detail}  <span class="r"># 挂起状态落库</span>
+                        <span class="c">return</span>                     <span class="dim"># Loop 中断，进程可重启</span>
+            messages.append(tool_result)           <span class="dim"># 截断投影，全文落消息库</span>
+            events.emit(tool_call / tool_result)   <span class="dim"># 事件先行：Trace 即事实源</span>
+        <span class="c">else</span>:
+            session.status = <span class="g">"idle"</span>; <span class="c">return</span>       <span class="dim"># 本轮结束，等待用户/事件</span>
+    <span class="c">return</span> summarize_and_stop()                <span class="dim"># 步数耗尽：交代进展，不静默</span></pre>
+  </div>
+
+  <div class="grid3">
+    <div class="prin"><b>单步单调用约束</b><p>模型一步发多个 tool_calls 时只执行第一个，其余返回结构化"顺延"错误。杜绝并行副作用（重复扣费/竞态写库），也简化了挂起语义。</p></div>
+    <div class="prin"><b>Human-in-the-Loop 挂起</b><p>闸门抛 ConfirmationRequired → 待执行调用完整落库（pending_json）→ 进程重启也不丢。用户批准后 confirm_override=True 从断点续跑；拒绝则回注"调整方案，不要原样重试"引导模型改道。</p></div>
+    <div class="prin"><b>会话状态机</b><p>idle / running / awaiting_confirmation 三态落库。running 拒新消息、待确认拒新消息——并发安全靠状态机而非锁。</p></div>
+  </div>
+
+  <h3>2.2 事件驱动自动唤醒（对标 Background Agents）</h3>
+  <div class="card">
+    <div class="flow">
+      <span class="step">Worker：任务终态</span><span class="arr">→</span>
+      <span class="step">注入 [系统事件] 消息</span><span class="arr">→</span>
+      <span class="step">会话 idle？</span><span class="arr">→</span>
+      <span class="step">run_turn(system_event=True)</span><span class="arr">→</span>
+      <span class="step">Agent 续跑：核查→下一镜→合成</span>
+    </div>
+    <ul class="tight">
+      <li><b>防失控三重闸</b>：连续自动唤醒 ≤12 次（用户真实发言/确认后重置计数）；会话非 idle 不打断；步数上限照常生效。</li>
+      <li><b>语义区分</b>：系统事件带 system_event 标记，System Prompt 明确告知模型"任务终态会自动唤醒你，不要让用户手动催促"——把运行时机制写进模型的行为契约。</li>
+      <li>效果：用户提交需求后可以离开，Agent 自主推进整条产线，只在闸门处停下等人。</li>
+    </ul>
+  </div>
+
+  <h3>2.3 子代理分治（spawn_subagent）</h3>
+  <div class="card">
+    <ul class="tight">
+      <li><b>上下文隔离</b>：独立子 Loop（独立 system + 任务描述），中间工具结果不污染主会话——主 Loop 只接收 ≤300 字结论摘要。</li>
+      <li><b>能力裁剪</b>：只读分析工具子集（asset_list / task_status / review_video / review_continuity / fetch_video_frames / estimate_cost / load_skill），<b>不含任何生成/合成/计费工具</b>——子代理天然无副作用权限。</li>
+      <li><b>预算独立</b>：子代理 8 步上限；步数耗尽返回"拆小任务重试"而非静默。闸口异常在子代理内结构化回传，不挂起主会话。</li>
+      <li>适用：并行核查多镜头、独立拉片分析、素材检索汇总。</li>
+    </ul>
+  </div>
+</section>
+
+<!-- ============ 3 上下文工程 ============ -->
+<section id="s3">
+  <h2><span class="no">3</span>上下文工程：KV-cache 友好的分层组装</h2>
+  <p class="lead">目标：主循环稳定 &lt;30K tokens。设计对标 Manus 的上下文实践——稳定前缀、尾部 recitation、append-only 窗口、可恢复压缩。</p>
+
+  <h3>3.1 五层组装（context.build）</h3>
+  <div class="card">
+    <div class="ctxlayer">
+      <div class="cl stable"><b>[1] System Prompt</b><span>角色 + 九阶段工作流规范 + 纪律（错误语义/确认规则/输出要求）——<b>完全不变</b>，KV-cache 前缀命中</span></div>
+      <div class="cl stable"><b>[2] Skills 目录摘要</b><span>五个 Skill 的名称+一句话描述（全文按需 load_skill）——随目录变化，会话内稳定</span></div>
+      <div class="cl stable"><b>[3] 早前会话摘要</b><span>ctx_summary（滚动压缩产物）——压缩发生时才变</span></div>
+      <div class="cl stable"><b>[4] 会话历史窗口</b><span>近 K 轮原文 + 工具结果截断投影——append-only，窗口起点整段跳变</span></div>
+      <div class="cl volatile"><b>[5] 尾部状态注入</b><span>[系统状态注入]：产线阶段/预算/活跃任务/分镜状态/最近素材/进度档案——<b>每轮重建，放最后</b>（recitation）</span></div>
+    </div>
+    <p class="kv" style="margin-top:10px">绿色 = 稳定前缀（缓存友好）；黄色 = 易变内容。关键决策：<b>易变状态不进 System、不插历史中间</b>，以尾部 user 消息注入靠近最新输入——既利用注意力近因效应（recitation），又不破坏前缀缓存。</p>
+  </div>
+
+  <h3>3.2 四个核心机制</h3>
+  <div class="grid2">
+    <div class="card"><b>① 滞回窗口（Hysteresis Window）</b>
+<pre style="margin-bottom:6px"><span class="c">def</span> _window_start(n):
+    w = HISTORY_WINDOW  <span class="dim"># 40</span>
+    <span class="c">if</span> n <= 2*w: <span class="c">return</span> 0
+    <span class="c">return</span> (n // w - 1) * w</pre>
+      <p class="kv">窗口起点按 40 条整段跳变，两次跳变之间历史前缀严格 append-only——避免"每轮滑动一条"导致 KV-cache 全量失效。截断后用 _sanitize_window 清理孤儿 tool 消息 / 无结果的 tool_calls，保证消息序列合法。</p>
+    </div>
+    <div class="card"><b>② 可恢复截断（Recoverable Truncation）</b>
+      <p class="kv">工具结果进上下文只保留前 4000 字符 + 显式标记"全文已落消息库可恢复"；<b>全文永远在 DB</b>。长 JSON/列表回传摘要 + 注册表 ID，模型需要细节时可用工具重查——上下文是投影，不是事实源。</p>
+      <p class="kv" style="margin-top:6px">素材引用化同理：图片/视频永不以 base64/长 URL 进上下文，一律 <code>asset_id + 一句话描述</code>；需要"看"时由 VL 工具单独抽帧调用。</p>
+    </div>
+    <div class="card"><b>③ 滚动压缩（Rolling Compaction）</b>
+      <p class="kv">触发条件：消息数 &gt;80 条 或 估算 &gt;24K tokens。把窗口外旧消息（含旧摘要）交给 <b>flash 档小模型</b>压缩为 ≤300 字要点摘要（用户目标/已确认决策/已产出工件/未决事项），写回 session.ctx_summary。原文仍在消息库，可追溯可回放。</p>
+      <p class="kv" style="margin-top:6px">压缩用便宜模型、非流式、低温度——压缩本身也是成本工程的一部分。</p>
+    </div>
+    <div class="card"><b>④ 状态注入的冲突裁决</b>
+      <p class="kv">System Prompt 明确规则："[系统状态注入]是系统实时状态，非用户发言；<b>与早前历史冲突时以注入为准</b>"。解决长会话中模型引用过期状态（旧预算/旧分镜版本）的幻觉问题——每轮尾部重述最新事实。</p>
+      <p class="kv" style="margin-top:6px">注册表 ID 一律展示完整值：截断 ID 会诱导模型拿 8 位前缀调工具报"不存在"（实测踩坑后固化）。</p>
+    </div>
+  </div>
+
+  <h3>3.3 Token 经济学</h3>
+  <div class="card" style="padding:0">
+    <table>
+      <tr><th>控制点</th><th>阈值</th><th>动作</th></tr>
+      <tr><td>主循环上下文</td><td>目标 &lt;30K tokens</td><td>分层组装 + 引用化 + 截断投影</td></tr>
+      <tr><td>压缩触发</td><td>24K 估算 tokens / 80 条消息</td><td>flash 模型摘要写回 ctx_summary</td></tr>
+      <tr><td>工具结果投影</td><td>4000 字符</td><td>截断 + 可恢复标记，全文落库</td></tr>
+      <tr><td>会话累计用量</td><td>200K tokens 告警线</td><td>usage 逐轮累计，超线 SSE 推送 token_budget_warning</td></tr>
+      <tr><td>子代理</td><td>8 步 / 结果 4000 字符</td><td>隔离上下文，只回 ≤300 字摘要</td></tr>
+    </table>
+  </div>
+</section>
+
+<!-- ============ 4 知识注入 ============ -->
+<section id="s4">
+  <h2><span class="no">4</span>知识注入：System Prompt 工艺 + Skills 渐进式披露</h2>
+
+  <h3>4.1 System Prompt 的三段式结构</h3>
+  <div class="card">
+    <ul class="tight">
+      <li><b>工作流规范</b>：九阶段产线地图写进 Prompt（S1→S9 每阶段的工具与确认点），但<b>不依赖模型自觉遵守</b>——硬闸门兜底。Prompt 给"地图"，代码给"护栏"。</li>
+      <li><b>错误语义教学</b>：把运行时错误的处置规则写成纪律——"闸门报错带 missing_stage，补对应阶段工件再重试，不要原参数硬试"、"CONTENT_BLOCKED 不得原参数重试"、"重生成必须采纳核查 suggestion 改写提示词"。结构化错误 + 处置规则 = 模型自纠闭环。</li>
+      <li><b>运行时契约</b>：自动唤醒机制、状态注入语义、单步单调用、异步任务"不要假装已完成"——把 Harness 的行为提前告知模型，消除人机预期错位。</li>
+    </ul>
+  </div>
+
+  <h3>4.2 Skills：Markdown 渐进式披露（对标 Anthropic Agent Skills 范式）</h3>
+  <div class="card">
+    <div class="flow">
+      <span class="step">System 只注入目录摘要（5 行）</span><span class="arr">→</span>
+      <span class="step">模型判断需要某领域知识</span><span class="arr">→</span>
+      <span class="step">load_skill 工具拉全文进上下文</span><span class="arr">→</span>
+      <span class="step">按清单执行</span>
+    </div>
+    <table style="margin-top:10px">
+      <tr><th>Skill</th><th>注入的领域知识</th></tr>
+      <tr><td><code>wan-video-prompting</code></td><td>万相官方提示词公式（主体+场景+运动+美学控制+风格化+景别运镜）、时长/分辨率选择、多镜头一致性写法、有声参数——防止模型凭记忆猜参数</td></tr>
+      <tr><td><code>storyboard-craft</code></td><td>需求→分镜拆解工艺（每 beat 1–2 镜）、节奏/接缝预设、执行纪律（测试镜→候选→核查→选片）</td></tr>
+      <tr><td><code>long-video-consistency</code></td><td>身份锁/锚点帧/首尾帧咬合/批量选片/逐缝裁决表——长视频一致性的核心方法论</td></tr>
+      <tr><td><code>bailian-pitfalls</code></td><td>TTL/幂等/限流/审核拦截的错误语义与合规应对</td></tr>
+      <tr><td><code>longform-pipeline</code></td><td>九阶段产线地图、工件与闸门顺序</td></tr>
+    </table>
+    <p class="kv" style="margin-top:8px">工程收益：领域知识与代码解耦（改 Markdown 即生效）、上下文按需付费（不用时只占一行摘要）、用户自定义 Skill 目录放入即注册。</p>
+  </div>
+</section>
+
+<!-- ============ 5 模型选取与路由 ============ -->
+<section id="s5">
+  <h2><span class="no">5</span>模型选取与路由：能力分档 + 注册表驱动</h2>
+  <p class="lead">没有"一个最强模型打天下"：按任务能力需求分档，注册表（config/models.yaml）集中维护 model_id / 能力 / 单价 / 限流 / 端点类型，路由决策交给模型但信息来自注册表。</p>
+
+  <h3>5.1 能力分档矩阵</h3>
+  <div class="card" style="padding:0">
+    <table>
+      <tr><th>任务</th><th>能力需求</th><th>默认档</th><th>升降档策略</th></tr>
+      <tr><td>主推理（Agent Loop）</td><td>Function Calling 长循环稳定性 + 规划</td><td><code>qwen3.7-plus</code></td><td>复杂规划升 qwen4-max；FC 漏调/幻觉参数率高时升档（25 步压测验证）</td></tr>
+      <tr><td>意图分类 / 历史压缩</td><td>轻量快速、低成本</td><td><code>qwen3.8-flash</code></td><td>压缩摘要非流式低温度，便宜模型足够</td></tr>
+      <tr><td>视觉核查 / 拉片</td><td>VL 多图比对</td><td><code>qwen3.7-plus</code>（VL）</td><td>判准不可靠时升 qwen4-max 或降级"仅提示不拦截"</td></tr>
+      <tr><td>视频生成</td><td>t2v/i2v/首尾帧/参考生视频</td><td><code>wan3.0-video</code></td><td>测试镜/草稿用快速档 prime；交付用标准档；备选 happyhorse/wan2.7</td></tr>
+      <tr><td>图像生成</td><td>参考图/角色定妆</td><td><code>qwen-image-3.0-pro</code></td><td>构图草稿用 z-image-turbo 验证后再精品档</td></tr>
+    </table>
+  </div>
+
+  <h3>5.2 路由机制：模型自主决策 + 确定性信息供给</h3>
+  <div class="card">
+    <ul class="tight">
+      <li><b>决策规则进 Skill</b>：草稿→turbo/prime、交付→标准/精品；用户显式指定优先。</li>
+      <li><b>信息进工具</b>：<code>estimate_cost</code> 返回注册表单价/档位/能力，模型读数据做选择——路由不硬编码，但决策依据是确定性数据而非模型记忆。</li>
+      <li><b>协议差异进注册表</b>：endpoint_type 驱动新旧路径（wan2.7/3.0 统一 video-synthesis 新路径，万相 2.2 首尾帧走 image2video 旧路径）；同步协议（qwen-image multimodal 直接返回 URL）与异步协议（task_id 轮询）由 Provider 统一抹平。</li>
+    </ul>
+  </div>
+
+  <h3>5.3 Provider 层工程细节</h3>
+  <div class="grid2">
+    <div class="card"><b>流式 Function Calling 解析</b>
+      <p class="kv">SSE 分片中 tool_calls 按 index 累积 id/name/arguments 碎片（arguments 是逐 token 流式拼接的 JSON 字符串）；content 分片实时回调 on_token → SSE 推前端打字机效果；stream_options.include_usage 拿真实 token 用量。</p>
+    </div>
+    <div class="card"><b>错误语义分类（retryable 标记）</b>
+      <p class="kv">429 → THROTTLED（retryable，指数退避 5s→15s→45s ≤5 次）；5xx → NETWORK（retryable）；欠费/未开通 → 用户可读指引并暂停队列；审核拦截 → CONTENT_BLOCKED（<b>不可重试</b>，走 Skill 合规替代）。错误分类决定 Worker 与模型两侧的重试行为。</p>
+    </div>
+  </div>
+</section>
+
+<!-- ============ 6 可靠性护栏 ============ -->
+<section id="s6">
+  <h2><span class="no">6</span>可靠性护栏：结构化错误驱动的模型自纠</h2>
+  <p class="lead">核心模式：护栏拦截 → 返回<b>结构化、可行动</b>的错误 → 模型读错误自纠 → 重试。错误信息是给模型看的 API，措辞经过设计。</p>
+
+  <h3>6.1 工具调度的统一生命周期</h3>
+  <div class="card">
+    <div class="flow">
+      <span class="step">Schema 校验</span><span class="arr">→</span>
+      <span class="step">Pre 钩子（策略/阶段闸门）</span><span class="arr">→</span>
+      <span class="step">Execute（预算闸口在 handler 内）</span><span class="arr">→</span>
+      <span class="step">Post 钩子（指标/审计）</span>
+    </div>
+    <ul class="tight">
+      <li><b>Schema 校验</b>：类型/枚举/范围/数组元素逐项检查，非法参数返回"参数 X 类型错误：期望 number，实际 str"——模型下一轮自纠，不崩溃不静默。</li>
+      <li><b>阶段硬闸门（Pre 钩子）</b>：longform 模式下 script_create 查 brief 状态、generate_video 查 optimized、compose_video 查 edit_plan 与逐镜核查。拦截返回 <code>{"missing_stage": "S5", ...}</code> 结构化错误，System Prompt 已教模型"补阶段再重试"。</li>
+      <li><b>direct 模式全放行</b>：简单请求不被产线官僚化——护栏强度随任务复杂度自适应。</li>
+      <li><b>异常规范化</b>：任何工具异常转为 {"error": str} 回传上下文供模型学习，Post 钩子落 tool_metrics 事件（耗时/成败）。</li>
+    </ul>
+  </div>
+
+  <h3>6.2 资金与执行安全</h3>
+  <div class="card" style="padding:0">
+    <table>
+      <tr><th>风险</th><th>机制</th><th>为什么不能靠 Prompt</th></tr>
+      <tr><td>超预算生成</td><td>计费工具执行前：已花费+在途预估+本次预估 &gt; 预算 → 挂起等确认，<b>不可豁免</b>；账本事务写入</td><td>模型会"乐观估计"，资金判断必须是代码</td></tr>
+      <tr><td>重复扣费</td><td>幂等键 (shot_id, prompt_hash, params_hash, attempt) UNIQUE，提交前查重；provider_task_id 拿到即落库</td><td>模型重试/进程重启都可能重复提交</td></tr>
+      <tr><td>失控循环</td><td>单轮 25 步 / 子代理 8 步 / 连续自动唤醒 12 次 / 单镜自动重试 ≤2 次</td><td>概率性系统必须有硬上界</td></tr>
+      <tr><td>临时产物丢失</td><td>结果 URL 24h / 临时存储 48h → SUCCEEDED 立即下载归档，校验可解码后才置 ARCHIVED</td><td>TTL 是平台事实，与模型无关</td></tr>
+      <tr><td>审核拦截绕过</td><td>CONTENT_BLOCKED 不做参数级绕过重试（代码分类 + Prompt 纪律双保险）</td><td>合规红线不能依赖模型自觉</td></tr>
+    </table>
+  </div>
+</section>
+
+<!-- ============ 7 LLM-as-Judge ============ -->
+<section id="s7">
+  <h2><span class="no">7</span>LLM-as-Judge：视觉质检闭环</h2>
+  <p class="lead">生成质量不靠人眼盯守：VL 模型做两级核查，裁决结果落库成为下游硬闸门的依据——"模型判断"被固化为"确定性事实"。</p>
+
+  <div class="grid2">
+    <div class="card"><b>单镜核查（review_video）</b>
+      <ul class="tight" style="margin-top:6px">
+        <li>抽首/中/尾 3 帧（控制视觉 token 成本）+ 分镜提示词为比对基准，可传角色定妆图做身份比对。</li>
+        <li>输出结构化 verdict：{pass, issues, suggestion}，落 Shot.last_review_json。</li>
+        <li><b>处置写死</b>：compose 闸门读 last_review.pass；不合格必须采纳 suggestion 改写提示词重生成（禁止原参数重试）；select_shot_asset 换产物自动作废旧核查。</li>
+      </ul>
+    </div>
+    <div class="card"><b>接缝核查（review_continuity）</b>
+      <ul class="tight" style="margin-top:6px">
+        <li>相邻镜尾帧×首帧成对送 VL（单次 ≤6 缝控帧数），逐缝裁决连续性。</li>
+        <li>三态修复语义：<b>cut</b>=可接受硬切 / <b>chain</b>=前镜尾帧作后镜首帧重生成（首尾帧咬合）/ <b>bridge</b>=桥接镜头或叠化。</li>
+        <li>裁决结论进 edit_plan（S8），compose 按 plan 执行转场——判断与执行分离。</li>
+      </ul>
+    </div>
+  </div>
+  <div class="note warn"><b>判准可靠性是已知风险</b>：VL 误杀/漏检需标定——准备 10 组"达标/不达标"样本校准 prompt，误杀率 &gt;20% 则降级为"仅提示不拦截"。Judge 的权威来自标定数据，不来自模型自信。</div>
+</section>
+
+<!-- ============ 8 评测体系 ============ -->
+<section id="s8">
+  <h2><span class="no">8</span>Agent 评测体系：无 Key 可复现的全链路验证</h2>
+  <p class="lead">Agent 系统测试的难点：LLM 输出不确定 + 真实 API 扣费。解法：把"模型"也变成可替换组件——Mock LLM 是脚本化状态机，但工具调用格式与真实 LLM 完全一致。</p>
+
+  <h3>8.1 三层测试金字塔</h3>
+  <div class="card" style="padding:0">
+    <table>
+      <tr><th>层</th><th>手段</th><th>验证什么</th></tr>
+      <tr><td>单元/集成（47 用例）</td><td>pytest + respx mock 百炼 HTTP + 假生成 Provider</td><td>任务状态机/幂等/崩溃恢复、闸门拦截矩阵、Schema 校验、上下文窗口合法性、REST 投影契约</td></tr>
+      <tr><td>Mock E2E</td><td>Mock LLM 状态机 + Mock 生成（ffmpeg 本地合成真实可播放产物）</td><td>九阶段全链路（longform）与短路径（direct）跑到成片；UI 确认/闸门批准/自动唤醒/投影完整性</td></tr>
+      <tr><td>真实冒烟（待 Key）</td><td>scripts/smoke_real_api.py + 风险核销清单</td><td>真实参数结构/单价/FC 稳定性/VL 判准——只验证"模型侧未知项"，工作流逻辑已被下两层覆盖</td></tr>
+    </table>
+  </div>
+
+  <h3>8.2 Mock LLM 的设计要点</h3>
+  <div class="card">
+    <ul class="tight">
+      <li><b>状态从工具结果推导</b>：读会话历史中的 tool results（brief_id/optimized/ARCHIVED/seams…）决定下一步调用——与真实 LLM 读上下文决策同构，因此能暴露 Harness 侧的状态传递缺陷（实测抓到：自动唤醒时历史缺终态结果、接缝核查结果误入单镜分支死循环）。</li>
+      <li><b>格式零差异</b>：tool_calls 的 id/name/arguments 结构与真实 Provider 一致，Harness 其余部分零改动——测的是真实工作流，不是 Mock 专用路径。</li>
+      <li><b>视觉 Mock 按 schema 应答</b>：核查请求回 {pass:true}，逐缝裁决按提示中的接缝编号回 seams 数组——Judge 接口契约也被测试覆盖。</li>
+      <li><b>产物真实</b>：Mock 生成用 ffmpeg testsrc2 合成真实 mp4（含音轨），归档/抽帧/拼接/时长校验全走真实媒体链路。</li>
+    </ul>
+  </div>
+  <div class="note">方法论：<b>把不确定性隔离在 Provider 边界内</b>。模型不确定 → Mock 脚本化；API 扣费 → 本地合成；于是 Agent 工作流变成确定性可回归系统，CI 可跑、零成本、分钟级。</div>
+</section>
+
+<!-- ============ 9 可观测性 ============ -->
+<section id="s9">
+  <h2><span class="no">9</span>AI 可观测性：事件溯源 + 双账本</h2>
+  <div class="grid3">
+    <div class="prin"><b>Event Sourcing</b><p>每个 user_message / agent_token / tool_call / tool_result / confirmation / task_update 先写 Event 再推进。Trace 是事实源，前端只是投影；支持历史回放与断点重建。</p></div>
+    <div class="prin"><b>工具级指标</b><p>Post 钩子统一落 tool_metrics（名称/成败/耗时 ms），不逐工具重复埋点；失败任务带 error_code/msg 透出到 UI 角标。</p></div>
+    <div class="prin"><b>双账本监控</b><p>token 账本：usage 逐轮累计，超 200K 告警；资金账本：ledger 逐笔预估/实际，预算胶囊实时展示。两种"预算"都是一等公民。</p></div>
+  </div>
+</section>
+
+<!-- ============ 10 对标与演进 ============ -->
+<section id="s10">
+  <h2><span class="no">10</span>业界对标与演进方向</h2>
+  <div class="card" style="padding:0">
+    <table>
+      <tr><th>业界实践</th><th>本系统对应</th><th>状态</th></tr>
+      <tr><td>Manus 上下文工程（KV-cache 友好 / 可恢复压缩 / recitation）</td><td>稳定前缀 + 滞回窗口 + 4000 字符可恢复截断 + 尾部状态注入</td><td><span class="pill ok">已实现</span></td></tr>
+      <tr><td>Background Agents（事件驱动自主续跑）</td><td>任务终态自动唤醒 + 12 次防失控上限</td><td><span class="pill ok">已实现</span></td></tr>
+      <tr><td>Anthropic Agent Skills（Markdown 渐进式披露）</td><td>skills/*/SKILL.md + load_skill 按需加载</td><td><span class="pill ok">已实现</span></td></tr>
+      <tr><td>Subagent 分治（上下文隔离 / 能力裁剪）</td><td>spawn_subagent 只读子集 + 摘要回传</td><td><span class="pill ok">已实现</span></td></tr>
+      <tr><td>LLM-as-Judge + 标定</td><td>两级视觉核查；判准标定样本集</td><td><span class="pill warn">核查已实现 / 标定待真实 Key</span></td></tr>
+      <tr><td>MCP 工具生态</td><td>产线包装为 MCP server，供通用 harness 驱动</td><td><span class="pill vio">P2 规划</span></td></tr>
+      <tr><td>多模型集成/抽卡推荐</td><td>同提示词多档位候选 + 核查选片</td><td><span class="pill vio">M2 规划</span></td></tr>
+    </table>
+  </div>
+  <div class="note vio"><b>演进判断</b>：Harness 的护城河不在 Loop 本身（人人会写），而在<b>领域闸门 + 错误语义 + 质检闭环 + 可复现评测</b>这四件"脏活"。模型升档只提升创意质量上限，系统可靠性由 Harness 存量资产保证。</div>
+</section>
+
+<footer>
+  片语（bv-agent）AI 技术报告 · 依据 backend/harness、backend/providers、backend/tools 代码实现撰写 ·
+  姊妹篇：docs/技术报告.html（系统/产品视角） · 测试基线：pytest 47 passed + Mock E2E_ALL_OK
+</footer>
+
+</div>
+</body>
+</html>

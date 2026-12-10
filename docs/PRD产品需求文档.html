@@ -1,0 +1,665 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>片语（bv-agent）PRD · 对话执导的智能融合视频产线</title>
+<style>
+  :root{
+    --bg:#faf7f2; --card:#ffffff; --ink:#27201a; --sub:#7a6f63; --line:#ece4d8;
+    --accent:#c2410c; --accent-soft:#fff3eb; --blue:#1d4ed8; --blue-soft:#eff4ff;
+    --green:#15803d; --green-soft:#ecfdf3; --amber:#b45309; --amber-soft:#fffbeb;
+    --red:#b91c1c; --red-soft:#fef2f2; --violet:#6d28d9; --violet-soft:#f3efff;
+    --mono:"SF Mono",Menlo,Consolas,monospace;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;background:var(--bg);color:var(--ink);line-height:1.7;font-size:15px}
+  .wrap{max-width:1100px;margin:0 auto;padding:32px 24px 80px}
+  .hero{background:linear-gradient(135deg,#431407 0%,#c2410c 55%,#f59e0b 100%);border-radius:20px;color:#fff;padding:44px 40px;margin-bottom:28px}
+  .hero .tag{display:inline-block;background:rgba(255,255,255,.16);border:1px solid rgba(255,255,255,.3);border-radius:999px;padding:2px 14px;font-size:12px;letter-spacing:1px;margin-bottom:14px}
+  .hero h1{font-size:29px;font-weight:700;margin-bottom:10px}
+  .hero p{opacity:.93;max-width:840px;font-size:15px}
+  .stats{display:flex;gap:12px;margin-top:24px;flex-wrap:wrap}
+  .stat{background:rgba(255,255,255,.13);border:1px solid rgba(255,255,255,.22);border-radius:12px;padding:10px 16px;min-width:112px}
+  .stat b{display:block;font-size:20px}
+  .stat span{font-size:12px;opacity:.85}
+  nav{position:sticky;top:0;z-index:50;background:rgba(250,247,242,.93);backdrop-filter:blur(8px);border-bottom:1px solid var(--line);margin:0 -24px 28px;padding:10px 24px;display:flex;gap:6px;flex-wrap:wrap}
+  nav a{font-size:13px;color:var(--sub);text-decoration:none;padding:4px 12px;border-radius:999px;white-space:nowrap}
+  nav a:hover{background:var(--accent-soft);color:var(--accent)}
+  section{margin-bottom:40px}
+  h2{font-size:21px;margin-bottom:6px;display:flex;align-items:center;gap:10px}
+  h2 .no{background:var(--accent);color:#fff;border-radius:8px;font-size:13px;width:28px;height:28px;display:inline-flex;align-items:center;justify-content:center;flex:none}
+  .lead{color:var(--sub);margin-bottom:16px;font-size:14px}
+  h3{font-size:16px;margin:22px 0 10px}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:22px 24px;margin-bottom:14px}
+  .grid2{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  .grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}
+  @media(max-width:840px){.grid2,.grid3{grid-template-columns:1fr}}
+  table{width:100%;border-collapse:collapse;font-size:13.5px;background:var(--card)}
+  th{background:#f6efe6;text-align:left;padding:9px 12px;font-weight:600;color:var(--sub);border-bottom:1px solid var(--line);white-space:nowrap}
+  td{padding:9px 12px;border-bottom:1px solid var(--line);vertical-align:top}
+  tr:last-child td{border-bottom:none}
+  code{font-family:var(--mono);font-size:12.5px;background:#f6efe6;border-radius:5px;padding:1px 6px;color:#9a3412}
+  .pill{display:inline-block;border-radius:999px;padding:1px 10px;font-size:12px;font-weight:600;margin-right:4px;white-space:nowrap}
+  .pill.p0{background:var(--red-soft);color:var(--red)}
+  .pill.p1{background:var(--amber-soft);color:var(--amber)}
+  .pill.p2{background:var(--blue-soft);color:var(--blue)}
+  .pill.ok{background:var(--green-soft);color:var(--green)}
+  .pill.info{background:var(--accent-soft);color:var(--accent)}
+  .pill.vio{background:var(--violet-soft);color:var(--violet)}
+  .note{background:var(--accent-soft);border-left:3px solid var(--accent);border-radius:0 10px 10px 0;padding:12px 16px;font-size:13.5px;margin:12px 0}
+  .note.warn{background:var(--amber-soft);border-color:var(--amber)}
+  .note.blue{background:var(--blue-soft);border-color:var(--blue)}
+  ul.tight{padding-left:20px;font-size:13.5px}
+  ul.tight li{margin-bottom:6px}
+  .kv{font-size:13.5px}
+  .prin{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px 18px}
+  .prin b{display:block;font-size:14px;margin-bottom:4px;color:var(--accent)}
+  .prin p{font-size:13px;color:var(--sub)}
+  /* 横向流程 */
+  .flow{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:13px;margin:8px 0}
+  .flow .step{background:var(--card);border:1.5px solid var(--line);border-radius:10px;padding:6px 14px;font-weight:600}
+  .flow .step.hot{border-color:#fdba74;background:var(--accent-soft);color:var(--accent)}
+  .flow .step.gate{border-color:#fcd34d;background:var(--amber-soft);color:var(--amber)}
+  .flow .arr{color:var(--sub);font-weight:700}
+  /* 纵向流程 */
+  .vflow{display:flex;flex-direction:column;align-items:stretch;gap:0;margin:10px 0}
+  .vn{background:var(--card);border:1.5px solid var(--line);border-radius:12px;padding:10px 16px;font-size:13.5px;display:flex;gap:12px;align-items:baseline}
+  .vn b{flex:none;min-width:120px;font-size:13px}
+  .vn span{color:var(--sub);font-size:13px}
+  .vn.gate{border-color:#fcd34d;background:var(--amber-soft)}
+  .vn.gate b{color:var(--amber)}
+  .vn.start{border-color:#fdba74;background:var(--accent-soft)}
+  .vn.start b{color:var(--accent)}
+  .vn.end{border-color:#bbf7d0;background:var(--green-soft)}
+  .vn.end b{color:var(--green)}
+  .varr{align-self:center;color:#c9b8a3;font-size:15px;line-height:1.4;padding:1px 0}
+  .branch{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:4px 0}
+  @media(max-width:840px){.branch{grid-template-columns:1fr}}
+  .branch .bn{border-radius:12px;padding:10px 16px;font-size:13px;border:1.5px solid}
+  .branch .yes{background:var(--green-soft);border-color:#bbf7d0}
+  .branch .no{background:var(--red-soft);border-color:#fecaca}
+  .branch .bn b{display:block;margin-bottom:2px}
+  /* 分层架构图 */
+  .arch{display:flex;flex-direction:column;gap:8px}
+  .al{border-radius:12px;padding:12px 18px;border:1.5px solid;font-size:13px}
+  .al b{display:block;font-size:13.5px;margin-bottom:6px}
+  .al .chips{display:flex;gap:6px;flex-wrap:wrap}
+  .al .chip{background:rgba(255,255,255,.75);border:1px solid var(--line);border-radius:8px;padding:2px 10px;font-size:12.5px;font-weight:600}
+  .al.user{background:var(--accent-soft);border-color:#fdba74}
+  .al.ui{background:var(--blue-soft);border-color:#bfdbfe}
+  .al.pipe{background:var(--amber-soft);border-color:#fde68a}
+  .al.base{background:var(--green-soft);border-color:#bbf7d0}
+  .al.infra{background:var(--violet-soft);border-color:#ddd6fe}
+  /* 对象树 */
+  pre.tree{font-family:var(--mono);font-size:12.5px;background:#2b1d12;color:#f3e3d3;border-radius:12px;padding:18px 20px;overflow-x:auto;line-height:1.7;margin:10px 0}
+  pre.tree .c{color:#fdba74}pre.tree .g{color:#86efac}pre.tree .dim{color:#a89684}
+  /* 里程碑 */
+  .ms{display:flex;gap:0;flex-wrap:wrap;margin:10px 0}
+  .ms .m{flex:1;min-width:130px;border-top:3px solid var(--line);padding:10px 12px 0;font-size:12.5px;position:relative}
+  .ms .m.done{border-color:var(--green)}
+  .ms .m.now{border-color:var(--accent)}
+  .ms .m b{display:block;font-size:13px}
+  .ms .m span{color:var(--sub)}
+  footer{color:var(--sub);font-size:12.5px;text-align:center;margin-top:40px;border-top:1px solid var(--line);padding-top:20px}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<div class="hero">
+  <span class="tag">PRD v0.2 · 产品需求文档 · 以「智能融合产线」为唯一主线</span>
+  <h1>片语：对话执导的智能融合视频产线</h1>
+  <p>人是导演：用对话下指令、在闸门做裁决；Harness 是产线：九阶段确定性执行；工作台是产线的透明投影：故事、剧本、分镜、提示词、媒体、剪辑计划——所有中间产物全程可见、可介入。单条视频的质量上限由模型决定，谁都能做；<b>片语卖的是确定性</b>。</p>
+  <div class="stats">
+    <div class="stat"><b>3</b><span>角色：导演/产线/投影</span></div>
+    <div class="stat"><b>9</b><span>产线阶段 S1→S9</span></div>
+    <div class="stat"><b>7</b><span>工作台视图</span></div>
+    <div class="stat"><b>4</b><span>代码级确定性支柱</span></div>
+    <div class="stat"><b>2</b><span>模式：longform / direct</span></div>
+    <div class="stat"><b>47 ✓</b><span>测试全绿 + Mock E2E</span></div>
+  </div>
+</div>
+
+<nav>
+  <a href="#s1">定位与角色</a><a href="#s2">用户与场景</a><a href="#s3">功能架构总览</a><a href="#s4">九阶段产线</a><a href="#s5">七视图模块</a><a href="#s6">对话与闸门</a><a href="#s7">底座保障</a><a href="#s8">关键流程图</a><a href="#s9">数据对象</a><a href="#s10">非功能与验收</a><a href="#s11">里程碑与风险</a><a href="#s12">成功指标</a>
+</nav>
+
+<!-- ============ 1 定位与角色 ============ -->
+<section id="s1">
+  <h2><span class="no">1</span>定位与三角色模型</h2>
+  <p class="lead">工程代号 <code>bv-agent</code>。产品形态：自建 Harness + 阿里云百炼模型 API + 片语工作台（产线透明投影）。</p>
+
+  <div class="grid3">
+    <div class="prin"><b>🎬 导演 = 用户</b><p>提需求、纠偏、在闸口确认/退回。<br><b>不做</b>：不写提示词、不管任务、不盯进度。</p></div>
+    <div class="prin"><b>⚙️ 产线 = Harness</b><p>Agent Loop + 九阶段闸门 + 任务引擎：规划、生成、核查、剪辑、归档、记账。<br><b>不做</b>：不跳阶段、不超预算、不漏质检。</p></div>
+    <div class="prin"><b>🖥️ 投影 = 工作台</b><p>七视图 + 对话，只读展示事实源，把人的介入转回产线。<br><b>不做</b>：不持有状态、不绕过闸门写数据。</p></div>
+  </div>
+
+  <h3>1.1 与通用 Harness（Codex / Claude Code + Skill）的差异：四根代码级支柱</h3>
+  <div class="card" style="padding:0">
+    <table>
+      <tr><th>支柱</th><th>承诺</th><th>为什么 Skill（软约束）做不到</th></tr>
+      <tr><td><b>① 归档必经</b></td><td>生成成功 → 立即下载 → 入库注册是代码路径</td><td>百炼 URL 24h 失效；模型「忘了下载」= 产物永久丢失</td></tr>
+      <tr><td><b>② 预算拦截</b></td><td>累计账本落库，超预算请求在工具层被物理拦截</td><td>与模型「想不想遵守」无关，资金判断必须是代码</td></tr>
+      <tr><td><b>③ 质检处置写死</b></td><td>S7 不过不得进 S8；换产物旧核查自动作废</td><td>处置逻辑在代码里，不随上下文衰减</td></tr>
+      <tr><td><b>④ 任务状态落库</b></td><td>任务生命周期与会话解耦，关页/重启续跑</td><td>不重复计费；进程内存态在通用 harness 里必丢</td></tr>
+    </table>
+  </div>
+  <div class="note"><b>长视频质量是 min 不是 avg</b>：观众感知取决于最差一镜与最跳一缝。身份锁逐字注入、首尾帧参数级咬合、强制选片压力，把一致性缺陷的方差压掉——片子越长、批量越大，产线优势越明显。</div>
+
+  <h3>1.2 双模式（都是一等公民）</h3>
+  <div class="card" style="padding:0">
+    <table>
+      <tr><th>模式</th><th>判定</th><th>路径</th><th>UI 表现</th></tr>
+      <tr><td><span class="pill info">longform</span></td><td>brief 存在 / 分镜 ≥3 镜 / 总时长 &gt;15s</td><td>九阶段硬闸门产线（S1→S9）</td><td>产线视图逐步落位，阶段进度可见</td></tr>
+      <tr><td><span class="pill vio">direct</span></td><td>单镜 ≤15s 短请求</td><td>直接生成，不受阶段闸门约束</td><td>显式「直接生成」标识；产线视图给引导性空态而非「看起来坏了」</td></tr>
+    </table>
+  </div>
+</section>
+
+<!-- ============ 2 用户与场景 ============ -->
+<section id="s2">
+  <h2><span class="no">2</span>用户与核心场景</h2>
+  <div class="grid3">
+    <div class="card"><b>🥇 P1 短视频创作者（主）</b>
+      <p class="kv" style="margin-top:6px">个人 UP 主/自媒体：会写文案不会写提示词，不用终端。</p>
+      <p class="kv" style="margin-top:6px;color:var(--accent)"><b>核心诉求</b>：一句话出片、连续改稿、素材不丢、过程看得见。</p>
+    </div>
+    <div class="card"><b>🥈 P2 电商/营销运营（次）</b>
+      <p class="kv" style="margin-top:6px">批量商品短视频、广告素材。</p>
+      <p class="kv" style="margin-top:6px;color:var(--accent)"><b>核心诉求</b>：批量任务、成本封顶、失败可追溯、账算得清。</p>
+    </div>
+    <div class="card"><b>🥉 P3 开发者（远期）</b>
+      <p class="kv" style="margin-top:6px">把视频能力嵌入自己的 Agent/产品。</p>
+      <p class="kv" style="margin-top:6px;color:var(--accent)"><b>核心诉求</b>：REST/SSE（后续 MCP）接入，产线即后端。</p>
+    </div>
+  </div>
+
+  <h3>2.1 八大核心用户故事</h3>
+  <div class="card" style="padding:0">
+    <table>
+      <tr><th>#</th><th>故事</th><th>产线行为</th></tr>
+      <tr><td>1</td><td><b>一句话出片</b>：「把这款凉鞋拍成买不起的奢侈品广告，30 秒」</td><td>自动走完文字故事→剧本→分镜→定妆→优化→逐镜生成→核查→剪辑→交付，人只在闸口确认</td></tr>
+      <tr><td>2</td><td><b>中间产物可见</b></td><td>七视图看到故事/剧本落位、提示词草稿与优化稿对照、分镜逐行变绿、媒体卡片增多、剪辑计划与成片上屏——不用问「现在到哪了」</td></tr>
+      <tr><td>3</td><td><b>参考图驱动</b>：上传商品图「让它动起来」</td><td>图生视频完成任务，商品图归档进素材库供复用</td></tr>
+      <tr><td>4</td><td><b>连续改稿</b>：「第 3 镜换成夜景，其他不动」</td><td>分镜出新版本，只重生成第 3 镜并重新合成，账本与 Trace 可验证</td></tr>
+      <tr><td>5</td><td><b>跨会话复用</b>：「用上次那个女主角形象再拍一条」</td><td>从素材库按角色卡检索引用</td></tr>
+      <tr><td>6</td><td><b>拉片复刻</b>：「按这个视频结构复刻我的产品版」</td><td>抽帧解析节奏产出复刻脚本再执行</td></tr>
+      <tr><td>7</td><td><b>预算护栏</b>：设 50 元预算</td><td>每次生成前预估，累计将超时闸门卡片挂起，确认才继续</td></tr>
+      <tr><td>8</td><td><b>断点恢复</b>：关页面去吃饭</td><td>回来后会话、闸门卡片、任务进度、产物完好，未完成任务继续执行</td></tr>
+    </table>
+  </div>
+</section>
+
+<!-- ============ 3 功能架构总览 ============ -->
+<section id="s3">
+  <h2><span class="no">3</span>功能架构总览（四层分解）</h2>
+  <p class="lead">自上而下：导演在投影层介入 → 执导层理解意图 → 产线层九阶段执行 → 底座层跨阶段保障。每层职责单一，介入一律经闸门或白名单 REST 回到产线。</p>
+  <div class="card">
+    <div class="arch">
+      <div class="al user"><b>🎬 执导层（对话，D1–D5）</b>
+        <div class="chips"><span class="chip">D1 自然语言创作对话</span><span class="chip">D2 意图理解与模式判定</span><span class="chip">D3 局部改稿</span><span class="chip">D4 拉片复刻 (P1)</span><span class="chip">D5 多方案抽卡推荐 (P1)</span></div>
+      </div>
+      <div class="al ui"><b>🖥️ 投影层（片语工作台，七视图 + 对话栏）</b>
+        <div class="chips"><span class="chip">故事版</span><span class="chip">剧本</span><span class="chip">素材</span><span class="chip">分镜</span><span class="chip">提示词</span><span class="chip">媒体</span><span class="chip">时间线（含轻量剪辑）</span><span class="chip">闸门卡片</span><span class="chip">预算胶囊 + 账本抽屉</span><span class="chip">执行轨迹 Trace</span></div>
+      </div>
+      <div class="al pipe"><b>⚙️ 产线层（九阶段，执行 × 闸门 × 投影 × 介入）</b>
+        <div class="chips"><span class="chip">S1 文字故事</span><span class="chip">S2 剧本</span><span class="chip">S3 资产</span><span class="chip">S4 分镜</span><span class="chip">S5 提示词优化</span><span class="chip">S6 逐镜生成</span><span class="chip">S7 核查选片</span><span class="chip">S8 剪辑合成</span><span class="chip">S9 交付</span></div>
+      </div>
+      <div class="al base"><b>🛡️ 底座层（跨阶段保障，B1–B14）</b>
+        <div class="chips"><span class="chip">B1 自动归档</span><span class="chip">B2 素材检索引用</span><span class="chip">B3 分组稳定化</span><span class="chip">B4 异步任务引擎</span><span class="chip">B5 模型路由</span><span class="chip">B6 预算账本</span><span class="chip">B7 观测三入口</span><span class="chip">B8 Trace 恢复</span><span class="chip">B9 上下文压缩</span><span class="chip">B10 direct 标识</span></div>
+      </div>
+      <div class="al infra"><b>🔌 基础设施</b>
+        <div class="chips"><span class="chip">阿里云百炼 API（LLM / VL / 万相视频 / 图像）</span><span class="chip">SQLite 事实源</span><span class="chip">本地素材库（OSS 可配 P1）</span><span class="chip">ffmpeg 合成</span><span class="chip">Docker Compose 部署</span></div>
+      </div>
+    </div>
+    <p class="kv" style="margin-top:10px">写路径只有两条：<b>对话指令</b>（生成/优化类，由 Agent 走正常闸门执行）与<b>确定性白名单 REST</b>（确认/恢复/上传/时间线剪辑类，直接落库）。前端零写状态。</p>
+  </div>
+</section>
+
+<!-- ============ 4 九阶段产线 ============ -->
+<section id="s4">
+  <h2><span class="no">4</span>产线层：九阶段功能模块（P0）</h2>
+  <p class="lead">每阶段四要素：执行工具 × 硬闸门 × 投影位置 × 人的介入点。硬闸门读工件状态拦截跳阶段，返回 <code>missing_stage</code> 结构化错误供 LLM 自纠。</p>
+
+  <div class="card">
+    <div class="flow">
+      <span class="step hot">S1 文字故事</span><span class="arr">→🔒→</span>
+      <span class="step hot">S2 剧本</span><span class="arr">→🔒→</span>
+      <span class="step">S3 资产</span><span class="arr">→</span>
+      <span class="step hot">S4 分镜</span><span class="arr">→🔒→</span>
+      <span class="step">S5 优化</span><span class="arr">→🔒→</span>
+      <span class="step">S6 生成</span><span class="arr">→🔒→</span>
+      <span class="step">S7 核查</span><span class="arr">→</span>
+      <span class="step">S8 剪辑</span><span class="arr">→</span>
+      <span class="step hot">S9 交付</span>
+    </div>
+    <p class="kv">🔒 = 硬闸门（确认闸 / 阶段闸 / 预算闸 / 质检闸）。S6 预算闸门常驻：每次计费调用前检查累计账本。</p>
+  </div>
+
+  <div class="card" style="padding:0">
+    <table>
+      <tr><th>阶段</th><th>执行工具</th><th>硬闸门</th><th>投影</th><th>介入</th></tr>
+      <tr><td><b>S1 主题规划</b></td><td><code>brief_create / story_update</code></td><td>—</td><td>故事版（分章文字故事）</td><td>brief_confirm 确认（改稿后需重新确认）</td></tr>
+      <tr><td><b>S2 剧本</b></td><td><code>script_create</code></td><td>brief 未确认不得写剧本</td><td>剧本视图（beats + manifest）</td><td>script_confirm 确认</td></tr>
+      <tr><td><b>S3 资产准备</b></td><td><code>generate_image + asset_tag</code></td><td>anchors 须为本项目图片</td><td>素材视图（据剧本 manifest 产定妆照/场景锚点）</td><td>上传 / 对话</td></tr>
+      <tr><td><b>S4 分镜</b></td><td><code>storyboard_create / update</code></td><td>剧本未确认不得切镜（longform）</td><td>分镜逐镜行（anchors 绑定设定图）</td><td>storyboard_confirm 确认</td></tr>
+      <tr><td><b>S5 提示词优化</b></td><td><code>prompt_optimize</code></td><td>未优化镜头禁止生成</td><td>提示词视图双栏对照</td><td>优化（对话）/ 恢复草稿（REST）</td></tr>
+      <tr><td><b>S6 逐镜生成</b></td><td><code>generate_video</code>（candidates 批量）</td><td>预算闸门常驻</td><td>分镜状态 / 媒体网格</td><td>预算确认卡片</td></tr>
+      <tr><td><b>S7 核查选片</b></td><td><code>review_video / select_shot_asset / review_continuity</code></td><td>未过检不得合成（force 需用户确认）</td><td>分镜状态角标</td><td>强制合成确认</td></tr>
+      <tr><td><b>S8 剪辑</b></td><td><code>edit_plan_create + compose_video</code></td><td>缺剪辑计划不得合成；seams 须覆盖全部缝</td><td>时间线</td><td>对话改计划 / 轻量手动剪辑（REST）</td></tr>
+      <tr><td><b>S9 交付</b></td><td><code>review_video</code> 终检</td><td>—</td><td>时间线成片</td><td>下载 / 对话</td></tr>
+    </table>
+  </div>
+  <div class="note blue"><b>direct 模式例外</b>：单镜 ≤15s 请求跳过阶段闸门直接 <code>generate_video</code>，UI 标识「直接生成」——简单请求不被产线官僚化，护栏强度随任务复杂度自适应。</div>
+</section>
+
+<!-- ============ 5 七视图模块 ============ -->
+<section id="s5">
+  <h2><span class="no">5</span>投影层：七视图功能模块规格</h2>
+  <p class="lead">布局：顶栏（项目切换 + 七视图 Tab + 预算胶囊）+ 左侧主工作区 + 右侧对话（400px）。Tab 从左到右：<b>故事版 → 剧本 → 素材 → 分镜 → 提示词 → 媒体 → 时间线</b>，对应创作链：文字故事 → 据故事改编剧本 → 据剧本切分镜。每视图三要素：<b>事实源</b>（后端 ORM）、<b>投影内容</b>、<b>介入点</b>。Tab 角标 = 待办数。</p>
+
+  <div class="grid2">
+    <div class="card"><b>📖 故事版视图（S1 分章文字故事）</b>
+      <ul class="tight" style="margin-top:8px">
+        <li><b>事实源</b>：Brief.content_json（chapters=[{title,text}]，story 为各章拼接全文）</li>
+        <li><b>投影</b>：左侧章节目录（切换章节 + 「＋ 新增章节」）+ 右侧单章小说式阅读/编辑（宋体正文/居中标题/上下章导航）+ 一句话故事 logline + 风格/声音/规格元信息</li>
+        <li><b>介入</b>：确认故事（REST brief confirm + 自动唤醒 Agent）；直接改故事（REST story 按章保存，回草稿需重新确认）；「✦ AI 修改本章」预填对话指令走 story_update；新增章节：用户给主题，AI 补全标题正文（story_update mode=append，现有章自动保留）</li>
+        <li><b>角标</b>：故事草稿待确认</li>
+      </ul>
+    </div>
+    <div class="card"><b>📜 剧本视图（S2 据故事改编）</b>
+      <ul class="tight" style="margin-top:8px">
+        <li><b>事实源</b>：Script.content_json</li>
+        <li><b>投影</b>：据故事改编的剧本排版（场景 slug/动作/台词/情绪/切至）+ 资产清单 manifest</li>
+        <li><b>介入</b>：确认剧本（REST confirm + 唤醒）；改稿走对话</li>
+        <li><b>角标</b>：剧本草稿待确认</li>
+      </ul>
+    </div>
+    <div class="card"><b>🗂️ 素材视图（S3）</b>
+      <ul class="tight" style="margin-top:8px">
+        <li><b>事实源</b>：Asset + Script.manifest + Storyboard.spec</li>
+        <li><b>投影</b>：风格 chip（spec.style）、角色（身份锁逐字块 + 定妆卡）、地点/场景、道具、其他图片；搜索/上传</li>
+        <li><b>介入</b>：上传（REST）；点击预览；打标/引用走对话</li>
+        <li><b>分组规则</b>：manifest 名字 + anchors asset_id 优先，tags 兜底（B3）</li>
+      </ul>
+    </div>
+    <div class="card"><b>🎞️ 分镜视图（S4/S6/S7）</b>
+      <ul class="tight" style="margin-top:8px">
+        <li><b>事实源</b>：Storyboard + Shot + Task</li>
+        <li><b>投影</b>：逐镜行——编号/时间轴/视觉描述/引用 chips/景别·运镜·接缝/预览缩略图 + 状态（待生成/生成中/已过检/核查未过/失败重试）</li>
+        <li><b>观测</b>：失败行错误角标可查 error_code/msg（B7）</li>
+        <li><b>介入</b>：确认分镜（REST confirm + 唤醒）；点击预览；改稿走对话</li>
+      </ul>
+    </div>
+    <div class="card"><b>✍️ 提示词视图（S5）</b>
+      <ul class="tight" style="margin-top:8px">
+        <li><b>事实源</b>：Shot.prompt_draft / prompt / optimized</li>
+        <li><b>投影</b>：每镜双栏对照——优化前草稿 vs 优化稿（身份锁注入）；状态：已优化/待优化/已生成</li>
+        <li><b>介入</b>：优化本镜/重新优化（对话指令）；恢复草稿（REST restore-draft）</li>
+        <li><b>角标</b>：未优化镜头数</li>
+      </ul>
+    </div>
+    <div class="card"><b>🖼️ 媒体视图（全阶段）</b>
+      <ul class="tight" style="margin-top:8px">
+        <li><b>事实源</b>：Asset</li>
+        <li><b>投影</b>：全量产物网格，图片/视频/音频过滤，时长角标，成片/上传标记</li>
+        <li><b>介入</b>：点击弹层预览/下载；上传</li>
+      </ul>
+    </div>
+    <div class="card" style="border-color:#fdba74"><b>🎬 时间线视图（S8/S9）· 含轻量手动剪辑</b>
+      <ul class="tight" style="margin-top:8px">
+        <li><b>事实源</b>：EditPlan + Asset(composed)</li>
+        <li><b>投影</b>：轨道 + 播放器 + 剪辑计划面板（逐缝转场/裁剪/调色/声音）、成片/单镜预览播放</li>
+        <li><b>轻量剪辑</b>：全部镜头就绪后轨道可编辑——◀▶ 排序 / ✂ 剪切入出点 / 缝上选硬切·叠化 + 成片时长实时预估 + 一键合成</li>
+        <li><b>介入</b>：手动剪辑走白名单 REST（edit-plan 保存 + compose；未过检 409 需确认 force）；调色/配乐/J-cut 等高级剪辑仍走对话</li>
+        <li><b>角标</b>：挂起闸门数</li>
+      </ul>
+    </div>
+  </div>
+
+  <h3>5.1 边界裁决与原型修正清单（9 项）</h3>
+  <div class="card" style="padding:0">
+    <table>
+      <tr><th>#</th><th>原型问题</th><th>裁决</th></tr>
+      <tr><td>1</td><td>单一「确认剧本」闸门</td><td>改为 S1/S2/S4 三个独立确认（与后端硬闸门一致）</td></tr>
+      <tr><td>2</td><td>「1:1 单镜映射切镜」</td><td>改为按节拍切镜（每 beat 1–2 镜，storyboard-craft 为准）</td></tr>
+      <tr><td>3</td><td>badge 硬编码、「本地已保存」</td><td>badge 动态待办数；事实源在后端 DB，顶栏改为预算胶囊</td></tr>
+      <tr><td>4</td><td>「输入 @ 提及」</td><td>后端无补全，placeholder 不做假承诺（P2）</td></tr>
+      <tr><td>5</td><td>分镜音频/音效列</td><td>删除（无后端能力），改为景别/运镜/接缝；音频列 P2</td></tr>
+      <tr><td>6</td><td>素材分组靠自由 tags</td><td>manifest + anchors 为分组事实源，tags 兜底</td></tr>
+      <tr><td>7</td><td>剧本 @引用可点击</td><td>S2 阶段素材尚不存在，渲染为不可点 chip（P2 模糊匹配跳转）</td></tr>
+      <tr><td>8</td><td>时间线暗示剪辑编辑器</td><td><b>轻量剪辑已落地</b>（排序/剪切/转场/一键合成，白名单 REST）；专业多轨编辑仍不做</td></tr>
+      <tr><td>9</td><td>「手动确认 ▾」可切换暗示</td><td>只读显示 policy.auto_mode；切换接口 P2</td></tr>
+    </table>
+  </div>
+  <div class="note warn"><b>明确不做（本期）</b>：无限画布/节点编辑器；专业多轨编辑（拖拽/zoom）；逐镜音效与混音（P2 整体音频能力）；多租户 SaaS 与计费；模型训练/微调；移动端；确认模式在线切换、@提及补全、剧本引用跳转、分镜版本回看 UI（均 P2）。</div>
+</section>
+
+<!-- ============ 6 对话与闸门 ============ -->
+<section id="s6">
+  <h2><span class="no">6</span>执导层：对话栏与闸门 UX 契约</h2>
+
+  <h3>6.1 消息流四类型</h3>
+  <div class="card">
+    <div class="flow">
+      <span class="step">用户气泡</span>
+      <span class="step hot">AI 气泡（流式 token）</span>
+      <span class="step">系统事件（自动唤醒等，不冒充用户发言）</span>
+      <span class="step">执行轨迹（details 折叠：工具调用 + 结果 = Trace 入口）</span>
+    </div>
+    <ul class="tight">
+      <li><b>刷新恢复</b>：<code>GET /sessions/{sid}/pending</code> 恢复挂起卡片；会话 running 时发送禁用。</li>
+      <li><b>UI 便捷确认</b>（故事/剧本/分镜）= REST 落库 + 自动发一条确认消息唤醒 Agent 续跑；Agent 忙/有待确认闸门时提示稍后。</li>
+      <li><b>附件上传</b>：入库并注入引用（asset_id + 描述），不以 base64 进上下文。</li>
+    </ul>
+  </div>
+
+  <h3>6.2 闸门卡片交互流程</h3>
+  <div class="card">
+    <div class="vflow">
+      <div class="vn start"><b>confirmation_request</b><span>SSE 事件 → 渲染闸门卡片：标题按 reason 映射（预算超限 / 强制合成 / 生成花费），正文取 detail.message</span></div>
+      <div class="varr">↓</div>
+      <div class="vn gate"><b>🔒 会话挂起</b><span>status = awaiting_confirmation，待执行调用完整落库（pending_json）——进程重启也不丢</span></div>
+      <div class="varr">↓ 用户二选一</div>
+      <div class="branch">
+        <div class="bn yes"><b>✅ 确认执行</b>POST /sessions/{sid}/confirmations {approved:true} → confirm_override=True 从断点续跑原调用</div>
+        <div class="bn no"><b>✏️ 我要改</b>{approved:false} → Agent 收到拒绝并调整方案（不原样重试）；输入框聚焦引导用户说明修改意见</div>
+      </div>
+    </div>
+  </div>
+
+  <h3>6.3 执导层功能需求</h3>
+  <div class="card" style="padding:0">
+    <table>
+      <tr><th>编号</th><th>需求</th><th>优先级</th><th>说明</th></tr>
+      <tr><td>D1</td><td>自然语言创作对话</td><td><span class="pill p0">P0</span></td><td>流式输出 + 执行轨迹；附件上传入库并注入引用</td></tr>
+      <tr><td>D2</td><td>意图理解与模式判定</td><td><span class="pill p0">P0</span></td><td>自动识别 直接生成 / 完整成片 / 改稿 / 拉片复刻</td></tr>
+      <tr><td>D3</td><td>局部改稿</td><td><span class="pill p0">P0</span></td><td>指定镜重生成，其余复用；新版本草稿需再确认</td></tr>
+      <tr><td>D4</td><td>拉片复刻</td><td><span class="pill p1">P1</span></td><td>抽帧 + 视觉模型解析结构节奏 → 复刻脚本</td></tr>
+      <tr><td>D5</td><td>多方案并行抽卡推荐</td><td><span class="pill p1">P1</span></td><td>candidates 批量 + 自动核查推荐（基础已有，推荐 UI 待做）</td></tr>
+    </table>
+  </div>
+</section>
+
+<!-- ============ 7 底座保障 ============ -->
+<section id="s7">
+  <h2><span class="no">7</span>底座层：跨阶段保障功能（B1–B14）</h2>
+  <p class="lead">底座是「确定性」卖点的实现层：归档、账本、任务引擎、观测、恢复——全部 P0 硬约束，不随模型能力波动。</p>
+  <div class="card" style="padding:0">
+    <table>
+      <tr><th>编号</th><th>需求</th><th>优先级</th><th>说明</th></tr>
+      <tr><td>B1</td><td>产物自动归档</td><td><span class="pill p0">P0</span></td><td>完成即下载入库，规避百炼 24h URL / 48h 存储 TTL</td></tr>
+      <tr><td>B2</td><td>素材检索与引用</td><td><span class="pill p0">P0</span></td><td>注册表引用化（asset_id + 描述），自然语言跨会话检索</td></tr>
+      <tr><td>B3</td><td>素材分组稳定化</td><td><span class="pill p0">P0</span></td><td>manifest 名字 + anchors asset_id 优先分组，tags 兜底</td></tr>
+      <tr><td>B4</td><td>异步任务引擎</td><td><span class="pill p0">P0</span></td><td>排队/轮询/下载/归档全自动；幂等绝不重复计费；重启恢复</td></tr>
+      <tr><td>B5</td><td>模型路由与档位</td><td><span class="pill p0">P0</span></td><td>草稿/标准/精品档，注册表（models.yaml）配置化</td></tr>
+      <tr><td>B6</td><td>成本预估 + 预算闸门 + 账本</td><td><span class="pill p0">P0</span></td><td>生成前预估；累计超限挂起；逐笔可查</td></tr>
+      <tr><td>B7</td><td>观测性三入口</td><td><span class="pill p0">P0</span></td><td>分镜失败行错误角标（error_code/msg）；预算胶囊点击弹账本抽屉；对话执行轨迹即 Trace</td></tr>
+      <tr><td>B8</td><td>事件 Trace 与恢复</td><td><span class="pill p0">P0</span></td><td>全链路落库；刷新恢复消息/闸门/产物</td></tr>
+      <tr><td>B9</td><td>上下文压缩</td><td><span class="pill p0">P0</span></td><td>长会话摘要，素材引用化防膨胀</td></tr>
+      <tr><td>B10</td><td>direct 模式标识</td><td><span class="pill p0">P0</span></td><td>/stage 返回 mode；助手行与空态按模式区分</td></tr>
+      <tr><td>B11</td><td>余额/欠费预检</td><td><span class="pill p1">P1</span></td><td>账户异常给指引而非裸报错</td></tr>
+      <tr><td>B12</td><td>存储后端可配置</td><td><span class="pill p1">P1</span></td><td>本地（默认）/ OSS</td></tr>
+      <tr><td>B13</td><td>自定义 Skills 挂载</td><td><span class="pill p1">P1</span></td><td>用户 Markdown Skill 目录放入即注册</td></tr>
+      <tr><td>B14</td><td>对外 API / MCP</td><td><span class="pill p1">P1</span><span class="pill p2">P2</span></td><td>REST+SSE 已有；MCP 包装让通用 harness 驱动本产线</td></tr>
+    </table>
+  </div>
+</section>
+
+<!-- ============ 8 关键流程图 ============ -->
+<section id="s8">
+  <h2><span class="no">8</span>关键流程图（用户视角 × 系统行为）</h2>
+  <p class="lead">橙色 = 起点/关键节点；黄色 🔒 = 闸门（挂起等人或代码拦截）；绿色 = 交付终点。</p>
+
+  <h3>8.1 一句话出片（longform 主流程）</h3>
+  <div class="card">
+    <div class="vflow">
+      <div class="vn start"><b>用户输入需求</b><span>「把这款凉鞋拍成买不起的奢侈品广告，30 秒」→ 意图判定为 longform</span></div>
+      <div class="varr">↓</div>
+      <div class="vn"><b>S1 文字故事</b><span>brief_create 按章写故事 chapters=[{title,text}]（story 拼接全文）→ 故事版左目录 + 右单章小说式落位（另含 logline/风格/规格/声音计划）；可直接编辑、AI 改稿或给主题新增章节（story_update replace/append）</span></div>
+      <div class="varr">↓</div>
+      <div class="vn gate"><b>🔒 确认故事</b><span>Tab 角标 + 便捷确认按钮（REST confirm + 自动唤醒 Agent）</span></div>
+      <div class="varr">↓</div>
+      <div class="vn"><b>S2 剧本</b><span>script_create 据故事改编 → beats 排版 + manifest 资产清单</span></div>
+      <div class="varr">↓</div>
+      <div class="vn gate"><b>🔒 确认剧本</b><span>brief 未确认时代码拦截 script_create（missing_stage 自纠）</span></div>
+      <div class="varr">↓</div>
+      <div class="vn"><b>S3 资产准备</b><span>据剧本 manifest 产角色定妆 / 场景锚点图入库 → 素材视图落位（身份锁 + anchors）</span></div>
+      <div class="varr">↓</div>
+      <div class="vn"><b>S4 分镜 + 总预估</b><span>storyboard_create 据剧本节拍切镜（每 beat 1–2 镜，anchors 绑定设定图）→ 分镜逐行落位</span></div>
+      <div class="varr">↓</div>
+      <div class="vn gate"><b>🔒 确认分镜</b><span>附整片成本预估，用户心里有数再开工</span></div>
+      <div class="varr">↓</div>
+      <div class="vn"><b>S5 提示词优化</b><span>逐镜 prompt_optimize（身份锁逐字注入）→ 提示词视图双栏对照</span></div>
+      <div class="varr">↓</div>
+      <div class="vn gate"><b>🔒 S6 逐镜生成</b><span>generate_video 批量 candidates；<b>预算闸口常驻</b>：每次计费前查累计账本，超限挂起等确认；分镜状态实时变绿</span></div>
+      <div class="varr">↓</div>
+      <div class="vn"><b>S7 核查选片</b><span>review_video 单镜核查 → select_shot_asset 选片 → review_continuity 逐缝裁决（cut/chain/bridge）</span></div>
+      <div class="varr">↓</div>
+      <div class="vn gate"><b>🔒 S8 剪辑合成</b><span>edit_plan_create（seams 覆盖全部缝）→ compose_video；未过检镜头拦截，force 需用户确认</span></div>
+      <div class="varr">↓</div>
+      <div class="vn end"><b>S9 交付</b><span>成片终检 → 时间线上屏：成片 + 素材包 + 花费清单</span></div>
+    </div>
+    <div class="note">全程事件驱动自动唤醒：任务终态 → 注入系统事件 → Agent 自主续跑（核查→下一镜→合成），用户可以离开，只在闸门处停下等人。</div>
+  </div>
+
+  <h3>8.2 direct 模式（单镜短请求）</h3>
+  <div class="card">
+    <div class="flow">
+      <span class="step hot">「让这张商品图动起来，5 秒」</span><span class="arr">→</span>
+      <span class="step">意图判定 direct（≤15s 单镜）</span><span class="arr">→</span>
+      <span class="step gate">🔒 预算闸口（仍常驻）</span><span class="arr">→</span>
+      <span class="step">generate_video 直接生成</span><span class="arr">→</span>
+      <span class="step">自动归档</span><span class="arr">→</span>
+      <span class="step hot">媒体视图上屏 + 下载</span>
+    </div>
+    <p class="kv">阶段闸门全放行，但资金/归档/任务引擎保障不打折。UI 显式「直接生成」标识，产线视图给引导性空态。</p>
+  </div>
+
+  <h3>8.3 局部改稿流程（版本化）</h3>
+  <div class="card">
+    <div class="vflow">
+      <div class="vn start"><b>用户：「第 3 镜换夜景」</b><span>意图判定为改稿，定位目标镜</span></div>
+      <div class="varr">↓</div>
+      <div class="vn"><b>storyboard_update → v2</b><span>仅第 3 镜失效；其余镜头保留产物与优化状态（Storyboard 版本化）</span></div>
+      <div class="varr">↓</div>
+      <div class="vn gate"><b>🔒 确认新版本</b><span>新版本草稿需再确认</span></div>
+      <div class="varr">↓</div>
+      <div class="vn"><b>第 3 镜重新走 S5→S7</b><span>重新优化 + 生成 + 核查；换产物旧核查自动作废</span></div>
+      <div class="varr">↓</div>
+      <div class="vn end"><b>重新合成</b><span>只触发该镜新任务——账本与 Trace 可验证「其他不动」</span></div>
+    </div>
+  </div>
+
+  <h3>8.4 预算闸门流程（资金安全）</h3>
+  <div class="card">
+    <div class="vflow">
+      <div class="vn start"><b>计费工具调用前</b><span>estimate：已花费（账本）+ 在途预估 + 本次预估</span></div>
+      <div class="varr">↓</div>
+      <div class="vn gate"><b>🔒 总额 &gt; 项目预算？</b><span>代码判断，不可豁免，与模型意愿无关</span></div>
+      <div class="varr">↓ 超限</div>
+      <div class="vn"><b>挂起 + 闸门卡片</b><span>ConfirmationRequired → pending_json 落库 → 前端「预算超限」卡片（含差额明细）</span></div>
+      <div class="varr">↓</div>
+      <div class="branch">
+        <div class="bn yes"><b>✅ 确认执行</b>断点续跑本次生成；账本事务写入逐笔记录</div>
+        <div class="bn no"><b>✏️ 我要改</b>Agent 调整方案：降档位 / 减 candidates / 缩时长，重新预估</div>
+      </div>
+    </div>
+    <p class="kv" style="margin-top:8px">防重复扣费：幂等键 <code>(shot_id, prompt_hash, params_hash, attempt)</code> UNIQUE，提交前查重；provider_task_id 拿到即落库——模型重试/进程重启都不会重复计费。</p>
+  </div>
+
+  <h3>8.5 异步任务生命周期（状态机）</h3>
+  <div class="card">
+    <div class="flow">
+      <span class="step hot">QUEUED</span><span class="arr">→</span>
+      <span class="step">SUBMITTED（拿到 task_id 即落库）</span><span class="arr">→</span>
+      <span class="step">RUNNING（自适应轮询 5–15s）</span><span class="arr">→</span>
+      <span class="step">SUCCEEDED</span><span class="arr">→</span>
+      <span class="step hot">立即下载 + 校验可解码</span><span class="arr">→</span>
+      <span class="step" style="border-color:#bbf74;background:var(--green-soft);color:var(--green)">ARCHIVED（入库注册）</span>
+    </div>
+    <div class="flow">
+      <span class="step" style="border-color:#fecaca;background:var(--red-soft);color:var(--red)">FAILED</span><span class="arr">→</span>
+      <span class="step">错误分类：retryable（429/5xx 指数退避 ≤5 次）</span><span class="arr">/</span>
+      <span class="step">不可重试（CONTENT_BLOCKED 走合规 Skill 替代）</span><span class="arr">→</span>
+      <span class="step">分镜失败行角标透出 error_code/msg</span>
+    </div>
+    <ul class="tight">
+      <li><b>先落盘再确认</b>：结果 URL 24h / 临时存储 48h TTL 是平台事实——SUCCEEDED 立即下载归档，校验通过才置 ARCHIVED。</li>
+      <li><b>崩溃恢复</b>：Worker 启动扫描非终态任务续跑；SUBMITTED 已有 task_id 直接续轮询，不重新提交。</li>
+      <li><b>终态自动唤醒</b>：任务完成/失败注入系统事件，Agent 续跑核查或处置。</li>
+    </ul>
+  </div>
+
+  <h3>8.6 时间线轻量剪辑流程（白名单 REST 例外通道）</h3>
+  <div class="card">
+    <div class="vflow">
+      <div class="vn start"><b>全部镜头有选定产物</b><span>轨道进入可编辑模式（否则只读投影）</span></div>
+      <div class="varr">↓</div>
+      <div class="vn"><b>手动编辑</b><span>◀▶ 排序 / ✂ 入出点剪切 / 缝上选硬切·叠化(0.5s/1s) → 成片时长实时预估</span></div>
+      <div class="varr">↓</div>
+      <div class="vn"><b>一键合成</b><span>POST /edit-plan（order/trims/seams 校验：排列合法/区间在时长内/缝全覆盖）→ POST /compose</span></div>
+      <div class="varr">↓</div>
+      <div class="vn gate"><b>🔒 质检闸门仍生效</b><span>存在未过检镜头 → HTTP 409 + blocked_shots 明细</span></div>
+      <div class="varr">↓ 409 时</div>
+      <div class="branch">
+        <div class="bn yes"><b>✅ 用户确认强制</b>弹窗列出未过检镜号 → force:true 重试 → 合成执行</div>
+        <div class="bn no"><b>✏️ 取消</b>回去先处理未过检镜头（对话重生成）</div>
+      </div>
+      <div class="varr">↓</div>
+      <div class="vn end"><b>成片上屏</b><span>与 Agent 共用 compose_video 执行链路（ffmpeg concat + xfade）；SSE 推送 asset_created，时间线自动选中成片</span></div>
+    </div>
+    <p class="kv" style="margin-top:8px">边界：轻量剪辑 = 排序/剪切/转场/一键合成；调色/配乐/J-cut 等高级能力仍走对话（edit_plan 重产出）。无拖拽/zoom 专业多轨。</p>
+  </div>
+
+  <h3>8.7 断点恢复流程</h3>
+  <div class="card">
+    <div class="flow">
+      <span class="step hot">关页面 / 服务重启</span><span class="arr">→</span>
+      <span class="step">重新打开工作台</span><span class="arr">→</span>
+      <span class="step">GET messages 恢复对话</span><span class="arr">+</span>
+      <span class="step">GET pending 恢复闸门卡片</span><span class="arr">+</span>
+      <span class="step">七视图读 DB 恢复产物</span><span class="arr">→</span>
+      <span class="step">Worker 扫描非终态任务续跑</span><span class="arr">→</span>
+      <span class="step" style="border-color:#bbf7d0;background:var(--green-soft);color:var(--green)">不重复计费，进度完好</span>
+    </div>
+  </div>
+</section>
+
+<!-- ============ 9 数据对象 ============ -->
+<section id="s9">
+  <h2><span class="no">9</span>数据对象模型（与代码一致）</h2>
+  <div class="card">
+<pre class="tree"><span class="c">Project</span>（项目：预算 / 花费累计 / policy / 进度档案 progress_md）
+ ├── <span class="c">Brief</span>（S1 文字故事简报：story 散文正文 + 主题/规格，draft/confirmed）
+ ├── <span class="c">Script</span>（S2 剧本：beats + manifest 资产清单，draft/confirmed）
+ ├── <span class="c">Storyboard</span>（S4 分镜，项目级、版本化：spec = style/characters/anchors）
+ │     └── <span class="g">Shot</span>（prompt / prompt_draft / optimized / refs / params
+ │              / status / chosen_asset_id / last_review）
+ ├── <span class="c">EditPlan</span>（S8 剪辑计划：seams / trims / color / audio）
+ ├── <span class="c">AssetLibrary</span>
+ │     └── <span class="g">Asset</span>（upload/generated/composed；本地永久路径 + 缩略图 + tags）
+ ├── <span class="c">Task</span>（生成任务：幂等键、状态机、预估/实际成本、result_asset）
+ ├── <span class="c">Ledger</span>（逐笔账本）
+ └── <span class="c">Session</span>（会话，可多个）
+       ├── <span class="g">Message</span>（user/assistant/tool）
+       └── <span class="g">Event</span>（Trace 事实源）</pre>
+    <ul class="tight">
+      <li><b>Asset 一经入库即持久化</b>，不依赖百炼临时 URL。</li>
+      <li><b>Shot × Task 一对多</b>：一镜多次抽卡，每次 Task 产一个候选 Asset，select_shot_asset 选定其一；<b>换产物旧核查自动作废</b>。</li>
+      <li><b>Storyboard 版本化</b>：改稿出新版本，未改动镜头保留产物与优化状态。</li>
+      <li><b>工件是阶段的事实源</b>：硬闸门读工件状态拦截跳阶段（missing_stage 结构化错误供 LLM 自纠）。</li>
+    </ul>
+  </div>
+</section>
+
+<!-- ============ 10 非功能与验收 ============ -->
+<section id="s10">
+  <h2><span class="no">10</span>非功能需求与验收标准</h2>
+
+  <h3>10.1 非功能需求</h3>
+  <div class="card" style="padding:0">
+    <table>
+      <tr><th>维度</th><th>要求</th></tr>
+      <tr><td>投影一致性</td><td>前端零写状态：只读事实源；写操作一律走 Agent 闸门或白名单确定性接口（confirm / restore-draft / upload / edit-plan / compose）</td></tr>
+      <tr><td>可靠性</td><td>任务幂等；崩溃重启状态零丢失；产物先落盘再确认完成</td></tr>
+      <tr><td>性能</td><td>对话首 token &lt; 3s；轮询自适应 5–15s；单项目 ≥200 素材流畅；投影刷新 250ms 防抖合并</td></tr>
+      <tr><td>成本</td><td>主循环中档模型，复杂规划才用旗舰；上下文压缩防膨胀</td></tr>
+      <tr><td>安全</td><td>API Key 仅服务端环境变量，不下发前端、不进日志/Trace；上传类型/大小校验</td></tr>
+      <tr><td>合规</td><td>遵守生成式 AI 管理办法与百炼审核；watermark 按法规配置；人脸限制只做合规风格化替代</td></tr>
+      <tr><td>可扩展</td><td>Provider 抽象，百炼为主，预留其他平台</td></tr>
+      <tr><td>部署</td><td>Docker Compose 单机一键；最低 2C4G</td></tr>
+    </table>
+  </div>
+
+  <h3>10.2 验收标准（本期 7 条）</h3>
+  <div class="card" style="padding:0">
+    <table>
+      <tr><th>#</th><th>验收项</th><th>状态</th></tr>
+      <tr><td>1</td><td>一句 15–30 秒需求，无人工提示词干预产出可播放成片；七视图中间产物逐步落位；刷新后消息/闸门/产物完整恢复</td><td><span class="pill ok">✓ Mock E2E 通过</span></td></tr>
+      <tr><td>2</td><td>上传商品图图生视频，产物 48h 后仍可打开下载</td><td><span class="pill ok">✓ 归档路径验证</span></td></tr>
+      <tr><td>3</td><td>「第 N 镜重做」只触发该镜新任务，账本与 Trace 可验证</td><td><span class="pill ok">✓ 测试覆盖</span></td></tr>
+      <tr><td>4</td><td>5 元预算跑预估 8 元流程，超支前闸门卡片挂起；「我要改」退回后 Agent 调整方案</td><td><span class="pill ok">✓ 测试覆盖</span></td></tr>
+      <tr><td>5</td><td>网络中断/服务重启后任务恢复，不产生重复计费任务</td><td><span class="pill ok">✓ 幂等 + 恢复测试</span></td></tr>
+      <tr><td>6</td><td>失败任务在分镜行可查错误原因；预算胶囊可查逐笔账本</td><td><span class="pill ok">✓ R2 验收通过</span></td></tr>
+      <tr><td>7</td><td>direct 单镜请求不受阶段闸门约束，UI 明确标识模式</td><td><span class="pill ok">✓ R2/R3 验收通过</span></td></tr>
+    </table>
+  </div>
+  <div class="note">当前验证基线：47 项自动化测试全绿 + Mock 模式浏览器 E2E 全链路（前端 SSE / longform / direct）通过；真实百炼 API 冒烟（R4）待注入 Key 后执行。</div>
+</section>
+
+<!-- ============ 11 里程碑与风险 ============ -->
+<section id="s11">
+  <h2><span class="no">11</span>里程碑与风险对策</h2>
+
+  <h3>11.1 里程碑（按代码现实重排）</h3>
+  <div class="card">
+    <div class="ms">
+      <div class="m done"><b>M0 Harness 骨架 ✓</b><span>Loop + 工具 + 任务引擎 + 归档</span></div>
+      <div class="m done"><b>M1 产线后端 ✓</b><span>九阶段闸门 + 工件 + 核查 + 剪辑计划 + 合成</span></div>
+      <div class="m done"><b>R1 全套重规 ✓</b><span>PRD v0.2 + 技术规划修订</span></div>
+      <div class="m done"><b>R2 工作台对齐 ✓</b><span>观测三入口 + 分组稳定化 + direct 标识</span></div>
+      <div class="m done"><b>R3 融合验证 ✓</b><span>Mock E2E 全链路，验收 1–7 通过</span></div>
+      <div class="m now"><b>R4 真实冒烟 ◐</b><span>真实百炼 API（需 Key）：真实产物归档可播放</span></div>
+      <div class="m"><b>M2 开放与增强</b><span>拉片复刻 UI / 抽卡推荐 / MCP / 版本回看 / 音频能力</span></div>
+    </div>
+  </div>
+
+  <h3>11.2 风险与对策</h3>
+  <div class="card" style="padding:0">
+    <table>
+      <tr><th>风险</th><th>影响</th><th>对策</th></tr>
+      <tr><td>百炼 URL/存储 TTL</td><td>产物丢失</td><td>完成即下载归档（P0 硬约束）</td></tr>
+      <tr><td>模型限流/降速</td><td>交付延迟</td><td>队列 + 退避重试 + 档位可选，透明展示</td></tr>
+      <tr><td>内容审核拦截</td><td>任务失败</td><td>合规 Skill 替代策略；失败原因透出到分镜角标</td></tr>
+      <tr><td>抽卡成本超支</td><td>预算失控</td><td>预估 + 闸门 + 核查 + 重试上限</td></tr>
+      <tr><td>模型 ID/价格迭代</td><td>配置过时</td><td>注册表配置化（models.yaml）</td></tr>
+      <tr><td>长会话 Token 膨胀</td><td>变慢变贵断片</td><td>滚动压缩 + 素材引用化</td></tr>
+      <tr><td>通用 harness 下探垂直</td><td>竞争</td><td>护城河在生产层（资产/账本/闸门/恢复）而非 loop；MCP 化敌为前端</td></tr>
+    </table>
+  </div>
+</section>
+
+<!-- ============ 12 成功指标 ============ -->
+<section id="s12">
+  <h2><span class="no">12</span>成功指标</h2>
+  <div class="grid3">
+    <div class="prin"><b>⭐ 北极星</b><p><b>周成片数</b>：用户确认「可用」的成片数量。</p></div>
+    <div class="prin"><b>⏱️ 效率</b><p>需求到成片中位耗时；<b>单成片人工干预次数</b>（护栏指标，目标持续下降）。</p></div>
+    <div class="prin"><b>🎯 质量</b><p>首次核查通过率；平均分镜抽卡次数（目标 ≤1.5）。</p></div>
+    <div class="prin"><b>💰 成本</b><p>单成片平均成本；预算拦截后用户继续率。</p></div>
+    <div class="prin"><b>🛡️ 可靠性</b><p>任务恢复成功率 100%；产物丢失率 0。</p></div>
+    <div class="prin"><b>📐 指标哲学</b><p>干预次数下降 = 产线确定性在提升；抽卡次数下降 = 提示词工艺与核查在起作用。</p></div>
+  </div>
+</section>
+
+<footer>
+  片语（bv-agent）· PRD v0.2 产品需求文档 · 与 docs/PRD.md 逐条对齐（含时间线轻量剪辑修订）<br>
+  姊妹篇：技术报告.html（系统视角）· AI技术报告.html（Agent 工程视角）
+</footer>
+
+</div>
+</body>
+</html>

@@ -11,7 +11,7 @@ from typing import Optional
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from sqlalchemy import select
@@ -20,9 +20,11 @@ from . import config
 from .db import init_db, session_scope
 from .engine import archive
 from .engine.worker import engine
-from .harness import events, loop
+from .harness import events, loop, pipeline
+from .media import ffmpeg
 from .models import (
-    Asset, Event, Ledger, Message, Project, Session, Shot, Storyboard, Task, jdump, jload,
+    Asset, Brief, EditPlan, Event, Ledger, Message, Project, Script, Session, Shot, Storyboard,
+    Task, jdump, jload,
 )
 
 log = logging.getLogger("bv.api")
@@ -57,6 +59,21 @@ class MessageIn(BaseModel):
 
 class ConfirmIn(BaseModel):
     approved: bool
+
+
+class UiEditPlanIn(BaseModel):
+    storyboard_id: Optional[str] = None
+    order: list[int]
+    trims: list[dict] = []
+    seams: list[dict] = []
+
+
+class UiComposeIn(BaseModel):
+    force: bool = False
+
+
+class StoryEditIn(BaseModel):
+    chapters: list[dict]
 
 
 # ---------- 后台执行 ----------
@@ -139,8 +156,6 @@ async def post_message(sid: str, text: str = Form(""), files: Optional[list[Uplo
         s = db.get(Session, sid)
         if s is None:
             raise HTTPException(404, "会话不存在")
-        if s.status == "running":
-            raise HTTPException(409, "会话正在运行中")
         if s.status == "awaiting_confirmation":
             raise HTTPException(409, "会话有待确认事项，请先调用确认接口")
         parts = [text or ""]
@@ -157,6 +172,13 @@ async def post_message(sid: str, text: str = Form(""), files: Optional[list[Uplo
         user_text = "\n".join(p for p in parts if p)
         if not user_text.strip():
             raise HTTPException(400, "消息为空")
+        if s.status == "running":
+            # 运行中插话：立即落库+排队，Loop 步边界重建上下文优先响应；暂停意图确定性生效
+            db.add(Message(session_id=sid, role="user", content_json=jdump({"text": user_text})))
+            db.flush()
+            events.emit(db, sid, "user_message", {"text": user_text, "system_event": False})
+            loop.queue_interrupt(sid, user_text)
+            return {"accepted": True, "session_id": sid, "interrupt": True}
     _spawn(lambda db: loop.run_turn(db, sid, user_text))
     return {"accepted": True, "session_id": sid}
 
@@ -171,6 +193,17 @@ def confirm(sid: str, body: ConfirmIn):
             raise HTTPException(409, "没有待确认事项")
     _spawn(lambda db: loop.resume(db, sid, body.approved))
     return {"accepted": True, "approved": body.approved}
+
+
+@app.get("/api/sessions/{sid}/pending")
+def get_pending(sid: str):
+    """当前挂起的确认闸口（前端刷新后恢复闸门卡片）。"""
+    with session_scope() as db:
+        s = db.get(Session, sid)
+        if s is None:
+            raise HTTPException(404, "会话不存在")
+        return {"status": s.status,
+                "pending": jload(s.pending_json) if s.pending_json else None}
 
 
 @app.get("/api/sessions/{sid}/events")
@@ -311,11 +344,26 @@ def list_storyboards(pid: str):
         out = []
         for sb in sbs:
             shots = db.scalars(select(Shot).where(Shot.storyboard_id == sb.id).order_by(Shot.idx)).all()
+            spec = jload(sb.spec_json)
+            est_total = 0
+            shot_out = []
+            for s in shots:
+                params = jload(s.params_json)
+                try:
+                    est_total += config.estimate_video_cost_cents(
+                        params.get("model") or config.default_model("video"),
+                        params.get("duration", 5), params.get("resolution", "720P"))
+                except Exception:
+                    pass  # 模型下线等历史数据不阻断展示
+                shot_out.append({"shot_id": s.id, "idx": s.idx, "prompt": s.prompt,
+                                 "params": params, "status": s.status,
+                                 "chosen_asset_id": s.chosen_asset_id,
+                                 "refs": jload(s.refs_json, []), "optimized": s.optimized,
+                                 "prompt_draft": s.prompt_draft, "attempts": s.attempts,
+                                 "last_review": jload(s.last_review_json, {})})
             out.append({"storyboard_id": sb.id, "version": sb.version, "status": sb.status,
-                        "spec": jload(sb.spec_json),
-                        "shots": [{"shot_id": s.id, "idx": s.idx, "prompt": s.prompt,
-                                   "params": jload(s.params_json), "status": s.status,
-                                   "chosen_asset_id": s.chosen_asset_id} for s in shots]})
+                        "title": spec.get("title"), "est_total_cents": est_total,
+                        "spec": spec, "shots": shot_out})
         return out
 
 
@@ -330,6 +378,106 @@ def confirm_storyboard(sb_id: str):
         return {"ok": True, "storyboard_id": sb_id, "status": sb.status}
 
 
+# ---------- 产线工件（前端工作台投影：只读事实源，写操作仍走 Agent 闸门） ----------
+@app.get("/api/projects/{pid}/stage")
+def get_stage(pid: str):
+    with session_scope() as db:
+        p = db.get(Project, pid)
+        if p is None:
+            raise HTTPException(404, "项目不存在")
+        return pipeline.stage_of(db, p)
+
+
+@app.get("/api/projects/{pid}/brief")
+def get_brief(pid: str):
+    with session_scope() as db:
+        b = pipeline.latest_brief(db, pid)
+        return None if b is None else {"brief_id": b.id, "status": b.status,
+                                       "content": jload(b.content_json)}
+
+
+@app.get("/api/projects/{pid}/script")
+def get_script(pid: str):
+    with session_scope() as db:
+        s = pipeline.latest_script(db, pid)
+        return None if s is None else {"script_id": s.id, "status": s.status,
+                                       "brief_id": s.brief_id, "content": jload(s.content_json)}
+
+
+@app.get("/api/projects/{pid}/edit-plan")
+def get_edit_plan(pid: str):
+    with session_scope() as db:
+        sb = pipeline.latest_storyboard(db, pid)
+        if sb is None:
+            return None
+        p = db.scalars(select(EditPlan).where(EditPlan.storyboard_id == sb.id)
+                       .order_by(EditPlan.created_at.desc()).limit(1)).first()
+        return None if p is None else {"edit_plan_id": p.id, "storyboard_id": sb.id,
+                                       "content": jload(p.content_json)}
+
+
+@app.post("/api/briefs/{bid}/story")
+def edit_story(bid: str, body: StoryEditIn):
+    """UI 直接改故事（确定性白名单写）：按章保存，回草稿需重新确认（剧本据最新故事改编）。"""
+    if not body.chapters:
+        raise HTTPException(400, "chapters 不能为空")
+    chapters = []
+    for i, ch in enumerate(body.chapters):
+        title = str(ch.get("title") or "").strip()
+        text = str(ch.get("text") or "").strip()
+        if not title or not text:
+            raise HTTPException(400, f"第 {i + 1} 章缺少标题或正文")
+        chapters.append({"title": title, "text": text})
+    with session_scope() as db:
+        b = db.get(Brief, bid)
+        if b is None:
+            raise HTTPException(404, "故事不存在")
+        c = jload(b.content_json)
+        c["chapters"] = chapters
+        c["story"] = "\n\n".join(ch["text"] for ch in chapters)
+        b.content_json = jdump(c)
+        b.status = "draft"
+        return {"brief_id": b.id, "status": b.status, "chapters": len(chapters)}
+
+
+@app.post("/api/briefs/{bid}/confirm")
+def confirm_brief(bid: str):
+    """UI 便捷确认闸口（与 Agent 内 brief_confirm 等效）。"""
+    with session_scope() as db:
+        b = db.get(Brief, bid)
+        if b is None:
+            raise HTTPException(404, "简报不存在")
+        b.status = "confirmed"
+        return {"ok": True, "brief_id": bid, "status": b.status}
+
+
+@app.post("/api/scripts/{script_id}/confirm")
+def confirm_script(script_id: str):
+    """UI 便捷确认闸口（与 Agent 内 script_confirm 等效）。"""
+    with session_scope() as db:
+        s = db.get(Script, script_id)
+        if s is None:
+            raise HTTPException(404, "剧本不存在")
+        s.status = "confirmed"
+        return {"ok": True, "script_id": script_id, "status": s.status}
+
+
+@app.post("/api/shots/{shot_id}/restore-draft")
+def restore_shot_draft(shot_id: str):
+    """S5 恢复优化前草稿（确定性操作，与 prompt_optimize 的留存语义对称）。"""
+    with session_scope() as db:
+        shot = db.get(Shot, shot_id)
+        if shot is None:
+            raise HTTPException(404, "镜头不存在")
+        if shot.status == "done":
+            raise HTTPException(409, "镜头已有产物：改提示词请走对话改稿流程")
+        if not shot.prompt_draft:
+            raise HTTPException(409, "该镜头没有留存的优化前草稿")
+        shot.prompt, shot.prompt_draft = shot.prompt_draft, None
+        shot.optimized = False
+        return {"ok": True, "shot_id": shot_id, "prompt": shot.prompt, "optimized": False}
+
+
 @app.get("/api/projects/{pid}/ledger")
 def get_ledger(pid: str):
     with session_scope() as db:
@@ -342,7 +490,98 @@ def get_ledger(pid: str):
                              "actual_cents": l.actual_cents, "created_at": l.created_at} for l in rows]}
 
 
+# ---------- 时间线手动剪辑（确定性白名单写，与 Agent 的 edit_plan_create/compose_video 等效） ----------
+@app.post("/api/projects/{pid}/edit-plan")
+async def save_ui_edit_plan(pid: str, body: UiEditPlanIn):
+    """保存时间线剪辑计划：order 重排 / trims 剪切 / seams 转场（after_idx 按成片位置）。"""
+    with session_scope() as db:
+        if db.get(Project, pid) is None:
+            raise HTTPException(404, "项目不存在")
+        sb = db.get(Storyboard, body.storyboard_id) if body.storyboard_id \
+            else pipeline.latest_storyboard(db, pid)
+        if sb is None or sb.project_id != pid:
+            raise HTTPException(404, "分镜不存在")
+        shots = db.scalars(select(Shot).where(Shot.storyboard_id == sb.id).order_by(Shot.idx)).all()
+        idxs = [s.idx for s in shots]
+        if sorted(body.order) != sorted(idxs):
+            raise HTTPException(400, f"order 必须是全部镜头 idx 的排列 {idxs}")
+        by_idx, missing = {}, []
+        for s in shots:
+            a = db.get(Asset, s.chosen_asset_id) if s.chosen_asset_id else None
+            if a is None or a.kind != "video":
+                missing.append(s.idx)
+            by_idx[s.idx] = a
+        if missing:
+            raise HTTPException(400, f"以下镜头尚无可用视频产物，请先生成: {missing}")
+        n = len(shots)
+        if sorted(s.get("after_idx") for s in body.seams) != list(range(n - 1)):
+            raise HTTPException(400, f"seams 必须覆盖全部 {n - 1} 条缝（after_idx 0..{n - 2}，按成片位置）")
+        for sm in body.seams:
+            if sm.get("transition") not in ("cut", "xfade"):
+                raise HTTPException(400, f"transition 仅支持 cut/xfade: {sm}")
+            if sm["transition"] == "xfade" and not 0 < sm.get("fade_sec", 0) <= 1:
+                raise HTTPException(400, f"xfade 需 fade_sec ∈ (0, 1]: {sm}")
+        for t in body.trims:
+            a = by_idx.get(t.get("shot_idx"))
+            if a is None:
+                raise HTTPException(400, f"trim 镜头不存在: {t}")
+            dur = await ffmpeg.probe_duration(a.path)
+            if not 0 <= t.get("in_sec", 0) < t.get("out_sec", dur) <= dur + 0.05:
+                raise HTTPException(400, f"镜{t['shot_idx']} trim 区间非法（素材时长 {dur:.2f}s）")
+        plan = EditPlan(project_id=pid, storyboard_id=sb.id,
+                        content_json=jdump({"order": body.order, "seams": body.seams,
+                                            "trims": body.trims, "color": {"preset": "neutral"},
+                                            "audio": {}, "source": "ui"}))
+        db.add(plan)
+        db.flush()
+        return {"edit_plan_id": plan.id, "storyboard_id": sb.id}
+
+
+@app.post("/api/edit-plans/{plan_id}/compose")
+async def ui_compose(plan_id: str, body: UiComposeIn):
+    """时间线一键合成（本地 ffmpeg 零计费）；未过检镜头 409，用户确认后 force 重试。"""
+    from .tools.compose import compose_video
+    from .tools.registry import ToolContext
+    with session_scope() as db:
+        plan = db.get(EditPlan, plan_id)
+        if plan is None:
+            raise HTTPException(404, "剪辑计划不存在")
+        project = db.get(Project, plan.project_id)
+        ctx = ToolContext(db=db, project=project, session=None, confirm_override=body.force)
+        try:
+            r = await compose_video(ctx, {"storyboard_id": plan.storyboard_id,
+                                          "edit_plan_id": plan_id, "force": body.force,
+                                          "description": "时间线手动合成"})
+        except Exception as e:
+            log.exception("时间线合成失败")
+            raise HTTPException(500, f"合成失败: {e}")
+        if r.get("error"):
+            raise HTTPException(409, r)
+        sess = db.scalars(select(Session).where(Session.project_id == project.id)
+                          .order_by(Session.created_at.desc()).limit(1)).first()
+        events.emit(db, sess.id if sess else None, "asset_created",
+                    {"asset_id": r["asset_id"], "source": "composed"})
+        return r
+
+
 # ---------- 前端静态托管（零构建，放在所有 API 路由之后） ----------
 _WEB_DIR = config.ROOT / "web"
 if _WEB_DIR.exists():
+    @app.get("/", include_in_schema=False)
+    def index():
+        # css/js 注入 mtime 版本号：前端改动后浏览器自动拉新，无需手动强刷
+        html = (_WEB_DIR / "index.html").read_text(encoding="utf-8")
+        for name in ("style.css", "app.js"):
+            v = int((_WEB_DIR / name).stat().st_mtime)
+            html = html.replace(f'/{name}"', f'/{name}?v={v}"')
+        return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
+
+    @app.middleware("http")
+    async def _no_cache_frontend(request, call_next):
+        resp = await call_next(request)
+        p = request.url.path
+        if p == "/" or p.endswith((".html", ".js", ".css")):
+            resp.headers["Cache-Control"] = "no-cache"
+        return resp
+
     app.mount("/", StaticFiles(directory=str(_WEB_DIR), html=True), name="web")

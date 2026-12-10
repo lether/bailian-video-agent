@@ -111,7 +111,7 @@ class TaskEngine:
         for sid, items in batch.items():
             loop.schedule_auto_wake(sid, "[系统事件] 生成任务已终态：" + "；".join(items)
                                     + "。请继续推进：成功产物做 review_video 核查，失败按错误语义处理；"
-                                      "全部就绪则推进下一镜头或合成。")
+                                      "全部就绪则推进下一镜头或合成。用户最新指令优先于本系统事件。")
 
     # ---- 提交 ----
     async def _submit(self, db, t: Task):

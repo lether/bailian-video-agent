@@ -167,6 +167,10 @@ def _sup_state(flat: list[dict]) -> dict:
     st["plan"] = next((x for x in reversed(flat) if "edit_plan_id" in x), None)
     st["composed"] = next((x for x in reversed(flat) if x.get("asset_id") and x.get("shots")), None)
     st["card"] = any(a.get("tool") == "asset_tag" and a.get("ok") for a in flat)
+    # 审查官报告（闸口文稿/终检）与接缝裁决：生成/审查分离后的路由事实
+    st["reports"] = {a["target_kind"]: a for a in flat
+                     if a.get("tool") == "review_report" and a.get("target_kind")}
+    st["seam_reviewed"] = any("seams" in a and a.get("storyboard_id") for a in flat)
     tasks = {}
     for a in flat:
         if a.get("task_id") and "status" in a:
@@ -179,6 +183,9 @@ def _route_progress(st: dict):
     """按工件状态确定性路由下一派发；None=等确认/等任务/已交付。"""
     sb = st["sb"]
     if st["composed"]:
+        if "final" not in st["reports"]:
+            return _dispatch("reviewer", f"S9 终检：成片 asset_id={st['composed']['asset_id']} "
+                                         "review_video 看节奏/接缝/色调/声音后 review_report(target_kind=final)。")
         return None
     if sb is None:
         if st["anchor"]:
@@ -199,11 +206,17 @@ def _route_progress(st: dict):
                                          f"（storyboard_id={sb['storyboard_id']}），身份锁逐字。")
     ungen = [s for s in shots if s["shot_id"] not in st["archived"]]
     unrev = [s for s in shots if s["shot_id"] in st["archived"] and s["shot_id"] not in st["reviewed"]]
-    if ungen or unrev:
-        return _dispatch("gen-supervisor", f"S6/S7：生成镜头 {[s['idx'] for s in ungen]}，"
-                                           f"核查镜头 {[s['idx'] for s in unrev]}（storyboard_id={sb['storyboard_id']}）。")
+    if ungen:
+        return _dispatch("gen-supervisor", f"S6：生成镜头 {[s['idx'] for s in ungen]}"
+                                           f"（storyboard_id={sb['storyboard_id']}），归档即交接核查。")
+    if unrev:
+        return _dispatch("reviewer", f"S7 核查：review_video 镜头 {[s['idx'] for s in unrev]}"
+                                     f"（storyboard_id={sb['storyboard_id']}），多候选 select_shot_asset 选片。")
     if st["plan"] is None:
-        return _dispatch("editor", f"S8 剪辑：review_continuity 逐缝裁决后 edit_plan_create 并 compose_video 合成"
+        if not st["seam_reviewed"]:
+            return _dispatch("reviewer", f"S8 接缝裁决：review_continuity 逐缝 cut/chain/bridge"
+                                         f"（storyboard_id={sb['storyboard_id']}）。")
+        return _dispatch("editor", f"S8 剪辑：据接缝裁决 edit_plan_create 并 compose_video 合成"
                                    f"（storyboard_id={sb['storyboard_id']}）。")
     return _dispatch("editor", f"执行剪辑计划合成成片：edit_plan_id={st['plan']['edit_plan_id']}，"
                                f"storyboard_id={sb['storyboard_id']}。")
@@ -232,7 +245,7 @@ async def _supervisor_chat(messages: list[dict], results: list[dict], flat: list
             if s == "ARCHIVED" and not r.get("shot_id"):
                 return _dispatch("asset-manager", f"定妆照已归档 asset_id={r['result_asset_id']}：打角色卡标签（身份描述逐字落卡）。")
             if s == "ARCHIVED" and r.get("shot_id"):
-                return _dispatch("gen-supervisor", f"S7 核查镜头 shot_id={r['shot_id']}（产物 asset_id={r['result_asset_id']}），通过后继续剩余镜头。")
+                return _dispatch("reviewer", f"S7 核查镜头 shot_id={r['shot_id']}（产物 asset_id={r['result_asset_id']}），通过后交 Supervisor 继续剩余镜头。")
             if s in _FAIL:
                 return _text(f"【Mock】任务 {r['task_id'][:8]} 失败：{r.get('error_code')}")
             return _text(f"【Mock】任务 {r['task_id'][:8]} 进行中（{s}），完成后自动继续。")
@@ -243,17 +256,30 @@ async def _supervisor_chat(messages: list[dict], results: list[dict], flat: list
                 return _text("【Mock】故事已按你的意见更新，回到草稿。回复「确认」重新确认，剧本将据新故事改编。")
             if st["active"]:
                 return _text("【Mock】生成任务在途，完成后系统自动唤醒续跑。")
+            # 闸口审查：草稿呈用户确认前先派审查官（生成/审查分离）
+            if st["brief_draft"] and not st["brief_ok"] and "brief" not in st["reports"]:
+                return _dispatch("reviewer", f"S1 闸口审查：brief 草稿 brief_id={st['brief_draft']['brief_id']} "
+                                             "对照 review-craft 量规逐条审，review_report(target_kind=brief)。")
+            if st["script_draft"] and not st["script_ok"] and "script" not in st["reports"]:
+                return _dispatch("reviewer", f"S2 闸口审查：script 草稿 script_id={st['script_draft']['script_id']} "
+                                             "对照 review-craft 量规逐条审，review_report(target_kind=script)。")
+            if st["sb"] and not st["sb_ok"] and "storyboard" not in st["reports"]:
+                return _dispatch("reviewer", f"S4 闸口审查：storyboard 草稿 storyboard_id={st['sb']['storyboard_id']} "
+                                             "对照 review-craft 量规逐条审，review_report(target_kind=storyboard)。")
             if st["brief_draft"] and not st["brief_ok"]:
-                return _text("【Mock】创意简报已产出（S1 · 故事创作 Worker）：海边日落，12s 三章故事，电影感。"
+                return _text("【Mock】创意简报已产出（S1 · 故事创作 Worker，审查官闸口审查通过）：海边日落，12s 三章故事，电影感。"
                              "回复「确认」或点界面「确认简报」继续。")
             if st["script_draft"] and not st["script_ok"]:
-                return _text("【Mock】剧本已产出（S2 · 编剧 Worker）：3 节拍 × 4s。回复「确认」继续。")
+                return _text("【Mock】剧本已产出（S2 · 编剧 Worker，审查官闸口审查通过）：3 节拍 × 4s。回复「确认」继续。")
             if st["sb"] and not st["sb_ok"]:
-                return _text(f"【Mock】分镜已产出（S4 · 分镜师 Worker，{len(st['sb']['shots'])} 镜）。"
+                return _text(f"【Mock】分镜已产出（S4 · 分镜师 Worker，{len(st['sb']['shots'])} 镜，审查官闸口审查通过）。"
                              "回复「确认」开始逐镜优化与生成。")
             if st["composed"]:
+                if "final" not in st["reports"]:
+                    return _dispatch("reviewer", f"S9 终检：成片 asset_id={st['composed']['asset_id']} "
+                                                 "review_video 看节奏/接缝/色调/声音后 review_report(target_kind=final)。")
                 return _text(f"【Mock】成片已合成 🎬 asset_id={st['composed']['asset_id']}，"
-                             f"共 {st['composed']['shots']} 镜。可在时间线视图播放下载。")
+                             f"共 {st['composed']['shots']} 镜，审查官终检通过。可在时间线视图播放下载。")
             nxt = _route_progress(st)
             if nxt:
                 return nxt
@@ -419,6 +445,7 @@ def _worker_storyboarder(task, snap, results, last, tag):
 
 
 def _worker_gen(snap, results, last, messages, tag):
+    """生成督导 Worker 脑：只管生成，归档即交接（核查裁决归 reviewer）。"""
     sb = snap.get("storyboard")
     if not sb:
         return _text(f"{tag} 项目尚无分镜，请 Supervisor 先派 storyboarder。")
@@ -428,53 +455,86 @@ def _worker_gen(snap, results, last, messages, tag):
     if "status" in last and "task_id" in last:
         s = last["status"]
         if s == "ARCHIVED" and last.get("shot_id"):
-            return _call("review_video", {"asset_id": last["result_asset_id"], "shot_id": last["shot_id"]})
+            return _text(f"{tag} 镜头已归档（产物 asset_id={last.get('result_asset_id')}），"
+                         "交 Supervisor 派 reviewer 核查选片。")
         if s in _FAIL:
             return _text(f"{tag} 生成任务失败：{s}，交接 Supervisor 按错误语义处理。")
         return _text(f"{tag} 任务在途（{s}）task_id={last['task_id']}，交接 Supervisor 等唤醒续跑。")
     submitted = _called_shot_ids(messages, "generate_video")
     archived = {a["shot_id"] for a in results if a.get("status") == "ARCHIVED" and a.get("shot_id")}
-    reviewed_assets = {a["asset_id"] for a in results if "pass" in a and a.get("asset_id")}
-    reviewed = {a["shot_id"] for a in results
-                if a.get("status") == "ARCHIVED" and a.get("shot_id")
-                and a.get("result_asset_id") in reviewed_assets}
-    reviewed |= _called_shot_ids(messages, "review_video")
-    reviewed |= {s["shot_id"] for s in shots if s.get("review_pass") is True}
     archived |= {s["shot_id"] for s in shots if s["status"] == "done"}
-    # 1) 已归档未核查 → 核查
-    for s in shots:
-        if s["shot_id"] in archived and s["shot_id"] not in reviewed:
-            ar = next((a for a in reversed(results)
-                       if a.get("status") == "ARCHIVED" and a.get("shot_id") == s["shot_id"]), None)
-            aid = ar["result_asset_id"] if ar else s.get("chosen_asset_id")
-            if aid:
-                return _call("review_video", {"asset_id": aid, "shot_id": s["shot_id"]})
-    # 2) 未提交 → 生成（优化闭环硬闸门兜底）
+    # 未提交 → 生成（优化闭环硬闸门兜底）
     for s in shots:
         if s["shot_id"] not in submitted and s["shot_id"] not in archived:
             if not s.get("optimized"):
                 return _text(f"{tag} 镜{s['idx']} 未走优化闭环，请 Supervisor 先派 storyboarder。")
             return _call("generate_video", {"shot_id": s["shot_id"]})
-    return _text(f"{tag} S6/S7 完成：{len(shots)} 镜全部生成并核查通过，交接 Supervisor。")
+    return _text(f"{tag} S6 完成：{len(shots)} 镜全部提交/归档，交 Supervisor 派 reviewer 核查。")
+
+
+def _worker_reviewer(task, snap, results, last, tag):
+    """审查官 Worker 脑：闸口审查（review_report）/ S7 核查选片 / 接缝裁决 / S9 终检。"""
+    sb = snap.get("storyboard") or {}
+    # 闸口审查：按任务书目标类型定位草稿工件，对照量规出报告
+    if "闸口审查" in task:
+        for kind, key, id_key in (("brief", "brief", "brief_id"),
+                                  ("script", "script", "script_id"),
+                                  ("storyboard", "storyboard", "storyboard_id")):
+            if kind in task:
+                art = snap.get(key) or {}
+                if art.get(id_key):
+                    return _call("review_report", {
+                        "target_kind": kind, "target_id": art[id_key], "verdict": "pass",
+                        "hard_issues": [], "soft_notes": ["Mock 审查：结构与 canon 一致性达标"]})
+        return _text(f"{tag} 未找到待审草稿工件，交接 Supervisor。")
+    # S9 终检：成片 review_video 后出 final 报告
+    if "终检" in task:
+        if last.get("target_kind") == "final":
+            return _text(f"{tag} S9 终检通过，交接 Supervisor 交付。")
+        if "pass" in last and last.get("asset_id"):
+            return _call("review_report", {"target_kind": "final", "target_id": last["asset_id"],
+                                           "verdict": "pass", "hard_issues": [], "soft_notes": []})
+        composed = snap.get("composed_asset_id")
+        if composed:
+            return _call("review_video", {"asset_id": composed,
+                                           "requirement": "成片终检：节奏/接缝跳变/色调统一/声音电平"})
+        return _text(f"{tag} 尚无成片，交接 Supervisor。")
+    # 接缝裁决：review_continuity 后交接（剪辑归 editor）
+    if "seams" in last and "storyboard_id" in last:
+        return _text(f"{tag} 接缝裁决完成（{len(last['seams'])} 缝），交接 Supervisor 派 editor 剪辑。")
+    if "接缝裁决" in task:
+        if sb.get("storyboard_id"):
+            return _call("review_continuity", {"storyboard_id": sb["storyboard_id"]})
+        return _text(f"{tag} 尚无分镜，交接 Supervisor。")
+    # S7 核查：已归档未核查镜头逐镜 review_video
+    reviewed_assets = {a["asset_id"] for a in results
+                       if "pass" in a and a.get("asset_id") and "seams" not in a}
+    for s in sb.get("shots") or []:
+        aid = s.get("chosen_asset_id")
+        if (s.get("status") == "done" and aid
+                and aid not in reviewed_assets and s.get("review_pass") is not True):
+            return _call("review_video", {"asset_id": aid, "shot_id": s["shot_id"]})
+    return _text(f"{tag} S7 核查完成：已归档镜头全部通过，交接 Supervisor。")
 
 
 def _worker_editor(snap, results, last, tag):
     sb = snap.get("storyboard") or {}
     sb_id = sb.get("storyboard_id")
     if last.get("asset_id") and last.get("shots"):
-        return _text(f"{tag} 成片已合成 asset_id={last['asset_id']}（{last['shots']} 镜），交接 Supervisor 交付。")
+        return _text(f"{tag} 成片已合成 asset_id={last['asset_id']}（{last['shots']} 镜），交接 Supervisor 派 reviewer 终检。")
     if "edit_plan_id" in last:
         return _call("compose_video", {"storyboard_id": sb_id, "edit_plan_id": last["edit_plan_id"],
                                        "description": "Mock 成片"})
-    if "seams" in last and "storyboard_id" in last:
-        return _call("edit_plan_create", {
-            "storyboard_id": last["storyboard_id"],
-            "seams": [{"after_idx": i, "transition": "cut", "reason": "Mock 裁决"}
-                      for i in range(len(sb.get("shots") or []) - 1)],
-            "color": {"preset": "warm"}})
     if not sb_id:
         return _text(f"{tag} 项目尚无分镜，交接 Supervisor。")
-    return _call("review_continuity", {"storyboard_id": sb_id})
+    if not sb.get("seam_reviewed"):
+        return _text(f"{tag} 接缝未经 reviewer 裁决，交接 Supervisor 先派 reviewer。")
+    # 接缝裁决已在库（continuity_review）：逐字引用裁决产剪辑计划
+    return _call("edit_plan_create", {
+        "storyboard_id": sb_id,
+        "seams": [{"after_idx": i, "transition": "cut", "reason": "引用 reviewer 裁决"}
+                  for i in range(len(sb.get("shots") or []) - 1)],
+        "color": {"preset": "warm"}})
 
 
 async def _worker_chat(role: str, messages: list[dict]) -> dict:
@@ -495,6 +555,8 @@ async def _worker_chat(role: str, messages: list[dict]) -> dict:
         return _worker_storyboarder(task, snap, results, last, tag)
     if role == "gen-supervisor":
         return _worker_gen(snap, results, last, messages, tag)
+    if role == "reviewer":
+        return _worker_reviewer(task, snap, results, last, tag)
     if role == "editor":
         return _worker_editor(snap, results, last, tag)
     return _text(f"{tag} 未知角色，交接 Supervisor。")

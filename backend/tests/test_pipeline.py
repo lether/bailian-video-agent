@@ -359,6 +359,71 @@ async def test_mock_story_add_chapter():
     assert "灯塔守夜" in args["chapters"][0]["text"]
 
 
+async def test_mock_review_gate_flow():
+    """生成/审查分离契约：草稿交接→派 reviewer 闸口审查→review_report→随草稿呈用户确认。"""
+    from backend.providers import mock_llm
+
+    def tool_msg(payload):
+        return {"role": "tool", "content": json.dumps(payload, ensure_ascii=False)}
+
+    msgs = [{"role": "user", "content": "做一个长视频：海边日落"}]
+    r = await mock_llm._chat(msgs)
+    msgs += [{"role": "assistant", "content": "", "tool_calls": r["tool_calls"]},
+             tool_msg({"role": "story-writer", "summary": "简报草稿", "steps": 1,
+                       "artifacts": [{"tool": "brief_create", "brief_id": "b1", "status": "draft"}]})]
+    r2 = await mock_llm._chat(msgs)
+    assert r2["tool_calls"][0]["name"] == "dispatch_worker"
+    args = json.loads(r2["tool_calls"][0]["arguments"])
+    assert args["role"] == "reviewer" and "闸口审查" in args["task"]   # 确认前先审查
+    # 审查官 Worker 脑：对照量规产结构化报告
+    wr = await mock_llm._chat(_worker_msgs("reviewer", args["task"],
+                                           {"brief": {"brief_id": "b1", "status": "draft"}}))
+    assert wr["tool_calls"][0]["name"] == "review_report"
+    wargs = json.loads(wr["tool_calls"][0]["arguments"])
+    assert wargs["target_kind"] == "brief" and wargs["target_id"] == "b1" and wargs["verdict"] == "pass"
+    # 报告交接 → 随草稿呈用户确认
+    msgs += [{"role": "assistant", "content": "", "tool_calls": r2["tool_calls"]},
+             tool_msg({"role": "reviewer", "summary": "审查通过", "steps": 1,
+                       "artifacts": [{"tool": "review_report", "target_kind": "brief",
+                                      "target_id": "b1", "verdict": "pass",
+                                      "hard_issues": [], "soft_notes": []}]})]
+    r3 = await mock_llm._chat(msgs)
+    assert "确认" in r3["text"] and "审查" in r3["text"]
+
+
+def test_mock_route_generation_review_separation():
+    """S6-S9 路由收权：生成→gen-supervisor；核查/接缝/终检→reviewer；剪辑→editor。"""
+    from backend.providers import mock_llm
+
+    def role_task(r):
+        a = json.loads(r["tool_calls"][0]["arguments"])
+        return a["role"], a["task"]
+
+    st = {"composed": None, "sb": {"storyboard_id": "sb1", "shots": [{"shot_id": "s0", "idx": 0}]},
+          "sb_ok": True, "optimized": {"s0"}, "archived": set(), "reviewed": set(),
+          "plan": None, "reports": {}, "seam_reviewed": False,
+          "anchor": None, "card": True, "script_ok": True, "active": False}
+    role, _ = role_task(mock_llm._route_progress(st))
+    assert role == "gen-supervisor"                            # S6 生成
+    st["archived"] = {"s0"}
+    role, task = role_task(mock_llm._route_progress(st))
+    assert role == "reviewer" and "S7" in task                  # S7 核查收权
+    st["reviewed"] = {"s0"}
+    role, task = role_task(mock_llm._route_progress(st))
+    assert role == "reviewer" and "接缝裁决" in task             # 接缝裁决收权
+    st["seam_reviewed"] = True
+    role, _ = role_task(mock_llm._route_progress(st))
+    assert role == "editor"                                    # S8 剪辑
+    st["plan"] = {"edit_plan_id": "p1"}
+    role, _ = role_task(mock_llm._route_progress(st))
+    assert role == "editor"                                    # 合成
+    st["composed"] = {"asset_id": "a1", "shots": 1}
+    role, task = role_task(mock_llm._route_progress(st))
+    assert role == "reviewer" and "终检" in task                # S9 终检收权
+    st["reports"] = {"final": {"verdict": "pass"}}
+    assert mock_llm._route_progress(st) is None                # 交付
+
+
 async def test_ui_timeline_edit_and_compose(db, session, project, monkeypatch, fake_provider):
     """时间线手动剪辑 REST：重排/剪切/转场保存 → 合成；未过检 409 → force 放行。"""
     from pathlib import Path

@@ -20,12 +20,11 @@ LLM_BASE = os.getenv("BV_LLM_BASE", "https://dashscope.aliyuncs.com/compatible-m
 API_BASE = os.getenv("BV_API_BASE", "https://dashscope.aliyuncs.com/api/v1")
 
 MAX_STEPS = int(os.getenv("BV_MAX_STEPS", "25"))          # 单轮工具调用步数上限
-HISTORY_WINDOW = 40                                       # 上下文保留的最近消息条数
+HISTORY_WINDOW = 120                                      # 逐字保留的最近消息条数（滑出尾窗的旧消息必须经压缩进摘要，防静默遗忘）
 TOOL_RESULT_CHARS = 4000                                  # 工具结果进上下文的截断长度（全文落库可恢复）
 AUTO_WAKE = os.getenv("BV_AUTO_WAKE", "1").lower() not in ("0", "false", "no")  # 任务终态自动唤醒主循环
 MAX_AUTO_WAKES = int(os.getenv("BV_MAX_AUTO_WAKES", "12"))  # 连续自动唤醒上限（防失控，用户发言后重置）
-CONTEXT_TOKEN_LIMIT = int(os.getenv("BV_CONTEXT_TOKEN_LIMIT", "24000"))  # 上下文估算 token 压缩阈值
-SESSION_TOKEN_BUDGET = int(os.getenv("BV_SESSION_TOKEN_BUDGET", "200000"))  # 会话累计 token 告警线
+SESSION_TOKEN_BUDGET = int(os.getenv("BV_SESSION_TOKEN_BUDGET", "1000000"))  # 会话累计 token 告警线
 SUBAGENT_MAX_STEPS = int(os.getenv("BV_SUBAGENT_MAX_STEPS", "8"))  # 子代理步数上限
 CONFIRM_THRESHOLD_CENTS = int(os.getenv("BV_CONFIRM_THRESHOLD_CENTS", "500"))  # 单笔确认闸口
 MAX_AUTO_RETRY = 2                                        # 单分镜自动重试上限
@@ -43,6 +42,12 @@ def registry() -> dict:
         with open(MODELS_YAML, encoding="utf-8") as f:
             _registry = yaml.safe_load(f)
     return _registry
+
+
+# 压缩阈值随主推理模型注册窗口推导（40% 安全系数：_est_tokens 按字符/2 估混合文本，
+# 纯中文约 1 字/token 会低估至 2 倍，需留余量）；换大窗口模型只改 models.yaml，环境变量可覆盖
+CONTEXT_TOKEN_LIMIT = int(os.getenv("BV_CONTEXT_TOKEN_LIMIT") or int(
+    registry()["models"].get(registry()["defaults"]["reasoning"], {}).get("context_window", 131072) * 0.4))
 
 
 def get_model(model_id: str) -> dict:

@@ -1,4 +1,5 @@
-"""上下文管理：稳定前缀 + 尾部状态注入 + 滞回窗口 + 可恢复截断。目标主循环稳定 < 30K tokens。
+"""上下文管理：稳定前缀 + 尾部状态注入 + 滞回窗口 + 可恢复截断。
+压缩阈值随主推理模型注册窗口推导（config.CONTEXT_TOKEN_LIMIT，长上下文模型少压缩多保真）。
 
 KV-cache 友好（对标 Manus）：System 前缀只含不变内容；易变的注册表/进度档案
 以尾部注入消息靠近最新输入（recitation）；历史窗口起点按整段跳变，两次跳变间前缀 append-only。
@@ -27,9 +28,11 @@ SYSTEM_PROMPT = """你是 Bailian Video Manage Agent 的 Supervisor（总导演�
    S3 资产准备 → dispatch_worker(asset-manager)：按 manifest 产角色定妆照/场景锚点图，asset_tag 角色卡；
    S4 分镜 → dispatch_worker(storyboarder)：storyboard_create 据 beats 切镜（段落类型定景别运镜，氛围推断色调光线），anchors 绑定设定图，style/characters 逐字复用 canon 身份锁；小说素材核对主线覆盖；局部改稿派 storyboarder 走 storyboard_update；
    S5 提示词优化 → dispatch_worker(storyboarder)：逐镜 prompt_optimize（万相官方公式，身份锁逐字）；
-   S6 逐镜生成 + S7 核查选片 → dispatch_worker(gen-supervisor)：generate_video（接缝 chain_from_shot_id，关键镜 candidates=2-3）→ review_video → select_shot_asset；在途任务结束时系统自动唤醒你再派它续跑；
-   S8 剪辑 + S9 交付 → dispatch_worker(editor)：review_continuity 逐缝裁决 → edit_plan_create → compose_video → 成片终检。
-3. 草稿确认闸口归你：Worker 产出草稿后，你向用户展示要点（故事章节/节拍/分镜与总预估），获同意后由你调 brief_confirm / script_confirm / storyboard_confirm；改稿后回草稿需重新确认。确认即落 canon 决策日志。
+   S6 逐镜生成 → dispatch_worker(gen-supervisor)：generate_video（接缝 chain_from_shot_id，关键镜 candidates=2-3），归档即交接；在途任务结束时系统自动唤醒你再派它续跑；
+   S7 核查选片 → dispatch_worker(reviewer)：review_video 核查 + select_shot_asset 选片 + review_continuity 逐缝裁决（生成/审查分离）；不合格派 gen-supervisor 按 suggestion 改写重生成后再派 reviewer 复验；
+   S8 剪辑 → dispatch_worker(editor)：据 reviewer 接缝裁决 edit_plan_create → compose_video；
+   S9 交付 → dispatch_worker(reviewer) 成片终检（review_report final），通过后你向用户交付+花费结算。
+3. 草稿确认闸口归你：Worker 产出草稿后，先 dispatch_worker(reviewer) 闸口审查（对照 review-craft 量规产 review_report）；verdict=revise 且有硬伤 → 打回原 Worker 修订一轮后复审，仍有硬伤则如实呈报用户定夺；向用户展示草稿要点（故事章节/节拍/分镜与总预估）时附审查结论，获同意后由你调 brief_confirm / script_confirm / storyboard_confirm；改稿后回草稿需重新确认。确认即落 canon 决策日志。
 4. 生成是异步任务：Worker 交接含 task_id 时告知用户预估花费，不要假装已完成；用 task_status 查询进度。
 5. 引用素材一律用 asset_id 完整值；需要找素材用 asset_list 检索，不要凭空编造 ID。
 6. 会话尾部的[系统状态注入]消息是系统自动注入的项目实时状态（产线阶段/预算/任务/分镜/素材/故事圣经/进度），不是用户发言；与早前历史冲突时以注入为准。
@@ -38,14 +41,14 @@ SYSTEM_PROMPT = """你是 Bailian Video Manage Agent 的 Supervisor（总导演�
 - 故事圣经（canon 逐字块）是故事与角色唯一事实源：派发任务书必须携带用户最新要求原文与工件完整 ID，禁止转述改写故事/角色设定；验收以 artifacts（DB 工件事实）为准，summary 仅供播报。
 - 长视频禁止跳阶段：闸门报错带 missing_stage，派对应 Worker 补阶段工件后再重试，不要绕过或原参数硬试。
 - 计费工具在 Worker 内执行，系统自动做预算与大额确认闸口；被挂起时等待用户确认（确认后 Worker 从断点重入），不要重复派发同一生成请求（幂等键会拦截）。
-- 领域知识按需 load_skill 加载（故事创作 / 剧本创作 / 长视频产线 / 万相提示词规范 / 分镜工艺 / 百炼防坑 / 长视频一致性），不要凭记忆猜模型参数。
+- 领域知识按需 load_skill 加载（故事创作 / 剧本创作 / 审查工艺 / 长视频产线 / 万相提示词规范 / 分镜工艺 / 百炼防坑 / 长视频一致性），不要凭记忆猜模型参数。
 - 模型选择读 estimate_cost 返回的注册表信息：草稿用快速档，交付用标准/精品档；用户指定优先（写进任务书）。
 - 内容审核拦截（CONTENT_BLOCKED）不得原参数重试，参考 Skill 的合规替代方案。
 - 每步只执行一个工具调用（单步单调用约束）；计费派发串行，不要并行发起多个计费 Worker。
 - 用户插话优先：运行中出现的新用户消息是最新指令，立即优先响应（暂停/修改/终止），不要惯性继续原计划；用户要求暂停生成时不得再派发含生成的任务（系统会硬拦截），等用户明确恢复。
-- compose_video 有核查闸门：每个镜头必须先 review_video 通过；不合格先重生成再复验，重生成必须采纳核查 suggestion；select_shot_asset 换产物后必须重新核查。
+- compose_video 有核查闸门：每个镜头必须先经 reviewer 的 review_video 通过；不合格先重生成再复验，重生成必须采纳核查 suggestion；select_shot_asset 换产物后必须重新核查。
 - 并行核查/独立拉片等只读子任务用 dispatch_worker 传 tasks=[{role,task},...] 并行扇出（≤3，计费工具被物理拦截），或用 spawn_subagent（隔离上下文、只读工具）；主会话只接收结论与 artifacts。
-- 生成任务到达终态时系统会自动唤醒你继续推进（派 gen-supervisor 核查→下一镜→派 editor 合成），不要让用户手动催促；被闸口挂起时仍需等待用户确认。
+- 生成任务到达终态时系统会自动唤醒你继续推进（派 reviewer 核查→下一镜→派 editor 合成→reviewer 终检），不要让用户手动催促；被闸口挂起时仍需等待用户确认。
 - 回复用中文，简洁、面向创作者；关键节点（分镜确认/花费/失败）必须明确告知。"""
 
 STATE_PREFIX = "[系统状态注入]（系统自动生成的项目实时状态，非用户发言）"
@@ -152,7 +155,7 @@ def build(db, session, project) -> list[dict]:
     system = SYSTEM_PROMPT + "\n\n# 可用 Skills（用 load_skill 加载全文）\n" + skills.summary()
     msgs = [{"role": "system", "content": system}]
     if session.ctx_summary:
-        msgs.append({"role": "system", "content": "# 早前会话摘要\n" + session.ctx_summary})
+        msgs.append({"role": "system", "content": "# 早前会话摘要（结构化压缩，全文在消息库可恢复）\n" + session.ctx_summary})
     history = _history_messages(db, session.id)
     msgs += _sanitize_window(history[_window_start(len(history)):])
     # 易变状态放尾部（recitation）：注册表 + 故事圣经 + 进度档案，不破坏前缀缓存
@@ -182,25 +185,47 @@ def _est_tokens(msgs: list[dict]) -> int:
     return total
 
 
-async def maybe_compress(db, session):
-    """滚动压缩：消息条数或估算 token 超阈值时，把窗口外旧消息摘要写回 ctx_summary。"""
+# 结构化压缩提示词（对标 Claude auto-compact）：分区摘要防长任务遗忘会话级事实
+COMPACT_PROMPT = """把以下创作会话历史压缩为结构化摘要，严格按五节输出，总长1200字内：
+## 用户目标与要求原文（关键句逐字引用，禁止转述改写）
+## 已确认决策与工件 ID（完整 ID，不截断）
+## 创作偏好与禁忌（风格偏好 / 被否决的方案及原因 / 用户反馈要点）
+## 失败与教训（报错与修复，已踩过的坑）
+## 未决事项与下一步
+注意：故事正文/角色设定以 canon 逐字块为准，摘要不复述剧情，只保留会话级事实；
+若附旧摘要则合并更新，仍有效的条目不得丢弃。"""
+
+
+async def maybe_compress(db, session, force: bool = False):
+    """结构化滚动压缩（对标 Claude auto-compact）：消息条数或估算 token 超阈值时，
+    把窗口外旧消息压成五节摘要写回 ctx_summary；最近 HISTORY_WINDOW 条逐字保留，
+    全文在消息库可恢复。force=True 供回合中途步边界触发。"""
     from ..providers import llm
 
     rows = db.scalars(
         select(Message).where(Message.session_id == session.id).order_by(Message.id)
     ).all()
     history = _history_messages(db, session.id)
-    if len(rows) <= config.HISTORY_WINDOW * 2 and _est_tokens(history) <= config.CONTEXT_TOKEN_LIMIT:
+    if not force and len(rows) <= config.HISTORY_WINDOW * 2 and _est_tokens(history) <= config.CONTEXT_TOKEN_LIMIT:
         return
     old = rows[:-config.HISTORY_WINDOW]
-    transcript = "\n".join(
-        f"{m.role}: {jload(m.content_json).get('text') or jload(m.content_json).get('result', '')[:200]}"
-        for m in old
-    )[:12000]
+    if not old:
+        return  # 近期窗口内无旧消息可压：空操作，不重建不计费
+    parts = []
+    for m in old:
+        c = jload(m.content_json)
+        if m.role == "user":
+            parts.append(f"user: {c.get('text', '')}")            # 用户原话全文保真，不截断
+        elif m.role == "assistant":
+            parts.append(f"assistant: {(c.get('text') or '')[:600]}")
+        else:
+            parts.append(f"tool({c.get('name', '')}): {c.get('result', '')[:200]}")
+    transcript = "\n".join(parts)[:32000]
     resp = await llm.chat(
-        [{"role": "system", "content": "把以下创作会话历史压缩为要点摘要：用户目标、已确认的决策、已产出素材/分镜、未决事项。300字内。"},
-         {"role": "user", "content": (session.ctx_summary + "\n" if session.ctx_summary else "") + transcript}],
-        model=config.default_model("fast"), stream=False,
+        [{"role": "system", "content": COMPACT_PROMPT},
+         {"role": "user", "content": ("# 旧摘要（合并更新）\n" + session.ctx_summary + "\n\n"
+                                     if session.ctx_summary else "") + "# 会话历史\n" + transcript}],
+        model=config.default_model("reasoning"), stream=False,   # 压缩低频但关键，用推理档保质量
     )
     session.ctx_summary = resp["text"][:2000]
     db.flush()

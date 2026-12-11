@@ -215,7 +215,7 @@ const ARTIFACT_TOOLS = new Set([
 /* Worker 轨迹：dispatch_worker 内层子 Loop 的嵌套投影（worker_start/step/done） */
 const WORKER_NAMES = {
   "story-writer": "故事创作", screenwriter: "编剧", "asset-manager": "资产管理", storyboarder: "分镜师",
-  "gen-supervisor": "生成督导", editor: "剪辑师",
+  "gen-supervisor": "生成督导", reviewer: "审查官", editor: "剪辑师",
 };
 const workerName = (role) => `${WORKER_NAMES[role] || role} Worker`;
 function workerBlock(d) {

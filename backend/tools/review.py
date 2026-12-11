@@ -10,8 +10,9 @@ from pathlib import Path
 from sqlalchemy import select
 
 from .. import config
+from ..harness import canon
 from ..media import ffmpeg
-from ..models import Asset, Shot, Storyboard, jdump, jload
+from ..models import Asset, Brief, Script, Shot, Storyboard, jdump, jload
 from ..providers import llm
 from . import registry
 
@@ -128,6 +129,28 @@ async def review_continuity(ctx, args):
                     "bridge=加桥接镜头或 compose_video 传 crossfade_sec 叠化。"}
 
 
+async def review_report(ctx, args):
+    """审查官结构化报告：闸口文稿/成片终检裁决落决策日志（只裁决，不改创作工件）。"""
+    kind, tid = args["target_kind"], args["target_id"]
+    model = {"brief": Brief, "script": Script, "storyboard": Storyboard,
+             "video": Asset, "final": Asset}[kind]
+    obj = ctx.db.get(model, tid)
+    if obj is None or obj.project_id != ctx.project.id:
+        return {"error": f"审查对象不存在: {kind} {tid}"}
+    hard = args.get("hard_issues") or []
+    soft = args.get("soft_notes") or []
+    verdict = args["verdict"]
+    if verdict == "revise" and not hard:
+        return {"error": "verdict=revise 必须给出 hard_issues 硬伤清单；润色建议放 soft_notes，不升级为硬伤"}
+    canon.record_decision(ctx.db, ctx.project,
+                          f"质量审查（{kind} {tid[:8]}）：{verdict}，硬伤{len(hard)}条"
+                          + (f"，首条：{hard[0][:80]}" if hard else ""))
+    ctx.db.flush()
+    return {"target_kind": kind, "target_id": tid, "verdict": verdict,
+            "hard_issues": hard, "soft_notes": soft,
+            "note": "报告交 Supervisor：revise→打回原 Worker 修订一轮后复审；pass→随草稿呈用户确认。"}
+
+
 async def fetch_video_frames(ctx, args):
     """拉片：抽帧 + 视觉模型解析结构/节奏，供复刻脚本设计。"""
     a = ctx.db.get(Asset, args["asset_id"])
@@ -166,6 +189,21 @@ registry.register(
     "review_continuity", "接缝核查：相邻镜头尾帧×首帧逐缝裁决连续性，输出 cut/chain/bridge 修复建议（合成前必做）。",
     {"type": "object", "properties": {"storyboard_id": {"type": "string"}}, "required": ["storyboard_id"]},
     review_continuity,
+)
+registry.register(
+    "review_report", "审查官结构化审查报告（只裁决不改稿）：闸口文稿（brief/script/storyboard）对照量规审查，"
+    "或成片终检（final）结论。硬伤（偏移/身份链断裂/结构缺陷）进 hard_issues 且 verdict=revise；"
+    "润色建议进 soft_notes 不阻塞确认。报告落 canon 决策日志，由 Supervisor 打回或呈用户。",
+    {"type": "object", "properties": {
+        "target_kind": {"type": "string", "enum": ["brief", "script", "storyboard", "video", "final"]},
+        "target_id": {"type": "string", "description": "被审查工件完整 ID"},
+        "verdict": {"type": "string", "enum": ["pass", "revise"]},
+        "hard_issues": {"type": "array", "items": {"type": "string"},
+                        "description": "硬伤清单：逐条指向具体位置+修订建议"},
+        "soft_notes": {"type": "array", "items": {"type": "string"},
+                       "description": "软建议（≤3条，不阻塞）"},
+    }, "required": ["target_kind", "target_id", "verdict"]},
+    review_report,
 )
 registry.register(
     "fetch_video_frames", "拉片解析上传视频：抽帧+视觉模型输出结构/节奏/复刻建议。",

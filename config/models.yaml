@@ -3,7 +3,7 @@
 defaults:
   reasoning: qwen3.7-plus        # 主推理（Agent Loop）
   reasoning_strong: qwen4-max    # 复杂规划
-  fast: qwen3.8-flash            # 意图分类 / 摘要压缩
+  fast: qwen3.8-flash            # 意图分类 / 轻量任务（压缩已改推理档）
   vision: qwen3.7-plus           # 视觉核查 / 拉片
   video: wan3.0-video            # 视频生成-标准
   video_fast: wan3.0-video-prime # 视频生成-快速档
@@ -13,15 +13,19 @@ defaults:
 
 models:
   # ---------- LLM（OpenAI 兼容接口） ----------
+  # context_window 驱动上下文压缩阈值（config.CONTEXT_TOKEN_LIMIT），上线前以百炼控制台实际窗口核对
   qwen3.7-plus:
     type: llm
     vision: true
+    context_window: 262144
   qwen4-max:
     type: llm
     vision: true
+    context_window: 262144
   qwen3.8-flash:
     type: llm
     vision: false
+    context_window: 1048576
 
   # ---------- 视频生成（DashScope 异步任务） ----------
   wan3.0-video:

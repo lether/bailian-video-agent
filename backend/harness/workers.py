@@ -90,28 +90,43 @@ WORKERS: dict[str, dict] = {
         "max_steps": 14,
     },
     "gen-supervisor": {
-        "title": "生成督导（S6 逐镜生成 + S7 核查选片）",
+        "title": "生成督导（S6 逐镜生成）",
         "system": "你是生成督导 Worker：逐镜 generate_video（动作连续接缝传 chain_from_shot_id，关键镜 candidates=2-3），"
-                  "归档后 review_video 核查，多候选 select_shot_asset 选片；不合格先 load_skill wan-video-prompting，"
-                  "按 suggestion 改写重生成（动作因果链/运镜起落幅/台词时长预算），禁止原参数重试。"
+                  "归档即交接，由 Supervisor 派 reviewer 核查选片（生成/审查分离，你不裁决自己的产物）。"
+                  "核查不合格时先 load_skill wan-video-prompting，按 reviewer 的 suggestion 改写重生成"
+                  "（动作因果链/运镜起落幅/台词时长预算），禁止原参数重试。"
                   "异步任务在途时结束交接（task_id 写入 summary），系统唤醒后 Supervisor 会再派你续跑。",
-        "tools": ["generate_video", "task_status", "task_cancel", "review_video", "review_continuity",
-                  "select_shot_asset", "fetch_video_frames", "storyboard_get", "asset_list",
-                  "estimate_cost", "spawn_subagent", "load_skill"],
+        "tools": ["generate_video", "task_status", "task_cancel", "fetch_video_frames",
+                  "storyboard_get", "asset_list", "estimate_cost", "spawn_subagent", "load_skill"],
         "skills": ["long-video-consistency"],
         "model": "reasoning",
         "max_steps": 14,
     },
     "editor": {
-        "title": "剪辑师（S8 剪辑合成 + S9 交付终检）",
-        "system": "你是剪辑师 Worker：review_continuity 逐缝裁决后 edit_plan_create（逐缝转场/裁剪/调色/声音），"
-                  "compose_video 传 edit_plan_id 合成；成片 review_video 终检后交接交付。裁决结论逐字引用，不要盲改接缝。",
-        "tools": ["review_continuity", "edit_plan_create", "compose_video", "review_video",
-                  "fetch_video_frames", "storyboard_get", "asset_list", "asset_get",
+        "title": "剪辑师（S8 剪辑合成）",
+        "system": "你是剪辑师 Worker：读 reviewer 的接缝裁决（storyboard_get 的 continuity_review，逐字引用不盲改接缝）"
+                  "→ edit_plan_create（逐缝转场/裁剪/调色/声音）→ compose_video 传 edit_plan_id 合成；"
+                  "合成后交接，由 Supervisor 派 reviewer 终检（S9 裁决归 reviewer）。",
+        "tools": ["edit_plan_create", "compose_video", "fetch_video_frames",
+                  "storyboard_get", "asset_list", "asset_get",
                   "task_status", "estimate_cost", "load_skill"],
         "skills": ["long-video-consistency"],
         "model": "fast",
         "max_steps": 10,
+    },
+    "reviewer": {
+        "title": "审查官（闸口文稿审查 + S7 核查选片 + S9 终检）",
+        "system": "你是独立审查 Worker（生成/审查分离）：不共享创作上下文，只以 canon 逐字块 + 工件快照 + review-craft 量规为基准。"
+                  "三种任务：①闸口审查：brief/script/storyboard 草稿对照量规逐条审 → review_report"
+                  "（硬伤 verdict=revise + hard_issues；润色建议进 soft_notes 不升级为硬伤）；"
+                  "②S7 核查选片：review_video 首中尾帧+定妆身份比对，多候选 select_shot_asset 选片（换产物后必须重核），"
+                  "review_continuity 逐缝裁决 cut/chain/bridge；③S9 终检：成片 review_video 看节奏/接缝/色调/声音 → review_report(final)。"
+                  "你没有创作工具也不改工件：硬伤由 Supervisor 打回原 Worker 修订一轮。据实裁决，不吹毛求疵。",
+        "tools": ["review_report", "review_video", "review_continuity", "select_shot_asset",
+                  "fetch_video_frames", "pipeline_get", "storyboard_get", "asset_list", "asset_get", "load_skill"],
+        "skills": ["review-craft", "long-video-consistency"],
+        "model": "reasoning_strong",
+        "max_steps": 14,
     },
 }
 
@@ -171,10 +186,12 @@ def snapshot(db, project) -> dict:
             "storyboard_id": sb.id, "version": sb.version, "status": sb.status,
             "style": spec.get("style"), "characters": spec.get("characters"),
             "anchors": spec.get("anchors") or [],
+            "seam_reviewed": bool(spec.get("continuity_review")),
             "shots": [{"shot_id": s.id, "idx": s.idx, "prompt": s.prompt,
                        "params": jload(s.params_json), "status": s.status,
                        "optimized": s.optimized, "chosen_asset_id": s.chosen_asset_id,
-                       "review_pass": jload(s.last_review_json, {}).get("pass")} for s in shots],
+                       "review_pass": jload(s.last_review_json, {}).get("pass"),
+                       "review_suggestion": jload(s.last_review_json, {}).get("suggestion")} for s in shots],
         }
     assets = db.scalars(select(Asset).where(Asset.project_id == project.id)
                         .order_by(Asset.created_at.desc()).limit(15)).all()

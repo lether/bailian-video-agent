@@ -71,6 +71,91 @@ async def test_tool_result_restorable(db, project, session):
     assert jload(row.content_json)["result"] == long        # 全文落库可恢复
 
 
+# ---- 结构化上下文压缩（对标 Claude auto-compact） ----
+
+def test_context_limit_model_aware():
+    """压缩阈值随主推理模型注册窗口推导（40% 安全系数），不再写死 24K；
+    换大窗口模型只改 models.yaml，环境变量可覆盖。"""
+    import os
+    reg = config.registry()
+    window = reg["models"][reg["defaults"]["reasoning"]]["context_window"]
+    if not os.getenv("BV_CONTEXT_TOKEN_LIMIT"):
+        assert config.CONTEXT_TOKEN_LIMIT == int(window * 0.4)
+    assert config.CONTEXT_TOKEN_LIMIT > 24000               # 长上下文模型少压缩多保真
+    assert config.CONTEXT_TOKEN_LIMIT <= window             # 留足输出与估算误差余量
+
+
+async def test_structured_compaction(db, project, session, monkeypatch):
+    """长任务压缩：五节结构化摘要、用户原话逐字进压缩材料、推理档、近期窗口逐字保留。"""
+    seen = {}
+
+    async def fake_chat(messages, **kw):
+        seen["messages"] = messages
+        seen["model"] = kw.get("model")
+        return {"text": "## 用户目标与要求原文\n海边日落长视频，风格要水墨", "tool_calls": [], "usage": {}}
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    n = config.HISTORY_WINDOW * 2 + 5
+    for i in range(n):
+        role = "user" if i % 2 == 0 else "assistant"
+        text = "风格要水墨，不要赛博朋克" if i == 0 else f"消息{i}"
+        db.add(Message(session_id=session.id, role=role, content_json=jdump({"text": text})))
+    db.flush()
+    await context.maybe_compress(db, session)
+    sys_prompt = seen["messages"][0]["content"]
+    for section in ("用户目标与要求原文", "创作偏好与禁忌", "失败与教训", "未决事项与下一步"):
+        assert section in sys_prompt                        # 五节结构化模板
+    assert "不复述剧情" in sys_prompt                       # canon 分工：摘要只留会话级事实
+    assert "风格要水墨，不要赛博朋克" in seen["messages"][1]["content"]  # 用户原话逐字保真
+    assert seen["model"] == config.default_model("reasoning")  # 压缩用推理档而非 fast
+    assert session.ctx_summary
+    msgs = context.build(db, session, project)
+    assert msgs[1]["role"] == "system" and "早前会话摘要" in msgs[1]["content"]
+    assert session.ctx_summary in msgs[1]["content"]        # 摘要注入前缀第二层
+    assert any(m.get("role") == "user" and f"消息{n - 1}" in str(m.get("content"))
+               for m in msgs)                               # 近期窗口逐字保留
+
+
+async def test_compaction_noop_when_nothing_old(db, session, monkeypatch):
+    """force 触发但无窗口外旧消息：空操作不调模型不写摘要（中途压缩防空转）。"""
+    calls = []
+
+    async def fake_chat(messages, **kw):
+        calls.append(1)
+        return {"text": "x", "tool_calls": [], "usage": {}}
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    db.add(Message(session_id=session.id, role="user", content_json=jdump({"text": "只有一条"})))
+    db.flush()
+    await context.maybe_compress(db, session, force=True)
+    assert not calls and not session.ctx_summary
+
+
+async def test_midturn_compaction_rebuilds(db, project, session, monkeypatch):
+    """长工具回合中途超阈值：步边界自动压缩并重建上下文，摘要进入 LLM 视野并发事件。"""
+    monkeypatch.setattr(config, "CONTEXT_TOKEN_LIMIT", 1)   # 强制超阈值
+    monkeypatch.setattr(config, "HISTORY_WINDOW", 2)        # 小窗口使少量消息即有旧段可压
+    main_calls = []
+
+    async def fake_chat(messages, **kw):
+        if kw.get("tools") is None:                         # 压缩调用（无工具面）
+            return {"text": "## 用户目标与要求原文\n海边日落长视频", "tool_calls": [], "usage": {}}
+        main_calls.append(messages)
+        if len(main_calls) == 1:
+            return {"text": "", "tool_calls": [{"id": "c1", "name": "asset_list", "arguments": "{}"}], "usage": {}}
+        return {"text": "完成", "tool_calls": [], "usage": {}}
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    await loop.run_turn(db, session.id, "做一个长视频：海边日落")
+    assert len(main_calls) == 2
+    assert session.ctx_summary                              # 中途压缩发生
+    assert any(m["role"] == "system" and "早前会话摘要" in m["content"]
+               for m in main_calls[1])                      # 重建后摘要进入视野
+    evs = db.scalars(select(Event).where(Event.session_id == session.id,
+                                         Event.type == "context_compacted")).all()
+    assert evs                                              # 压缩事件可观测
+
+
 # ---- 任务终态自动唤醒（对标 Background Agents） ----
 
 async def test_auto_wake_guard_and_cap(db, session, monkeypatch):

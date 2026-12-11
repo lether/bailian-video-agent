@@ -40,8 +40,8 @@ async def dispatch_worker(ctx, args):
 
 registry.register(
     "dispatch_worker", "派发创作任务给专业 Worker（隔离上下文+角色工具子集+故事圣经注入）。"
-    "长视频产线的创作一律经此派发：screenwriter=S1简报/S2剧本/改故事；asset-manager=S3定妆照/角色卡；"
-    "storyboarder=S4分镜/S5提示词优化/改稿；gen-supervisor=S6生成/S7核查选片；editor=S8剪辑合成/S9终检。"
+    "长视频产线的创作一律经此派发：story-writer=S1故事/小说改编；screenwriter=S2剧本；asset-manager=S3定妆照/角色卡；"
+    "storyboarder=S4分镜/S5提示词优化/改稿；gen-supervisor=S6生成；reviewer=闸口文稿审查/S7核查选片/S9终检；editor=S8剪辑合成。"
     "返回 artifacts（DB 工件事实）+ summary（交接摘要）；草稿确认/用户交互由 Supervisor 负责。"
     "独立只读子任务（并行核查/拉片/现状分析）可传 tasks=[{role,task},...] 并行扇出（≤3，计费工具被物理拦截）；"
     "计费生成一律单任务串行派发。",

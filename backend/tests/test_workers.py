@@ -201,13 +201,13 @@ async def test_parallel_readonly_fanout(db, project, session, monkeypatch):
     r = await registry.dispatch(db, session, {
         "id": "p1", "name": "dispatch_worker",
         "arguments": json.dumps({"tasks": [
-            {"role": "gen-supervisor", "task": "核查镜1产物"},
-            {"role": "editor", "task": "检查接缝连续性"},
+            {"role": "reviewer", "task": "核查镜1产物"},
+            {"role": "editor", "task": "检查剪辑计划"},
         ]}),
     })
     assert r["parallel"] is True
-    assert {x["role"] for x in r["results"]} == {"gen-supervisor", "editor"}
-    assert set(seen_tools) == {"gen-supervisor", "editor"}
+    assert {x["role"] for x in r["results"]} == {"reviewer", "editor"}
+    assert set(seen_tools) == {"reviewer", "editor"}
     for tools in seen_tools.values():
         assert not (set(tools) & workers.BILLING_TOOLS)
 
@@ -346,3 +346,38 @@ def test_story_script_worker_separation():
     assert workers._CRITIQUE_RULES["screenwriter"][2] is workers.SCRIPT_CRITIQUE_PROMPT
     assert "story-craft" in workers.STORY_CRITIQUE_PROMPT
     assert "screenwriting-craft" in workers.SCRIPT_CRITIQUE_PROMPT
+
+
+def test_reviewer_separation():
+    """生成/审查分离：裁决工具只在 reviewer；生成督导/剪辑师不裁决自己的产物；审查官无创作工具。"""
+    rv = workers.WORKERS["reviewer"]
+    assert {"review_report", "review_video", "review_continuity", "select_shot_asset"} <= set(rv["tools"])
+    assert not {"brief_create", "story_update", "script_create", "script_update",
+                "storyboard_create", "storyboard_update", "generate_video",
+                "edit_plan_create", "compose_video"} & set(rv["tools"])
+    assert "review-craft" in rv["skills"]
+    for role in ("gen-supervisor", "editor"):
+        assert not {"review_video", "review_continuity", "select_shot_asset"} & set(workers.WORKERS[role]["tools"])
+
+
+async def test_review_report_tool(db, project, session):
+    """review_report：裁决落 canon 决策日志；revise 必须带硬伤清单；不存在对象拦截。"""
+    from backend.models import Brief
+    b = Brief(project_id=project.id, content_json=jdump({"theme": "海边"}))
+    db.add(b)
+    db.flush()
+
+    def _call(cid, args):
+        return {"id": cid, "name": "review_report", "arguments": json.dumps(args, ensure_ascii=False)}
+
+    r = await registry.dispatch(db, session, _call("rr1", {
+        "target_kind": "brief", "target_id": b.id, "verdict": "pass",
+        "hard_issues": [], "soft_notes": ["润色建议"]}))
+    assert r["verdict"] == "pass" and r["target_kind"] == "brief"
+    assert "质量审查" in project.canon_json                     # 裁决留痕
+    r = await registry.dispatch(db, session, _call("rr2", {
+        "target_kind": "brief", "target_id": b.id, "verdict": "revise"}))
+    assert "error" in r                                        # revise 必须给硬伤清单
+    r = await registry.dispatch(db, session, _call("rr3", {
+        "target_kind": "brief", "target_id": "nope", "verdict": "pass"}))
+    assert "error" in r                                        # 对象不存在拦截

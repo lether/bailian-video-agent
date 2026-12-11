@@ -165,6 +165,15 @@ async def _continue(db, session, project, messages: list[dict]):
         events.push(session.id, "agent_token", {"text": t})
 
     for _step in range(config.MAX_STEPS):
+        if context._est_tokens(messages) > config.CONTEXT_TOKEN_LIMIT:
+            # 回合中途压缩（对标 auto-compact）：长工具回合步边界超阈值即压旧消息并重建上下文，
+            # 消息已全部落库故重建无损；摘要未变（无旧消息可压）则不重建，防空转
+            before = session.ctx_summary
+            await context.maybe_compress(db, session, force=True)
+            if session.ctx_summary != before:
+                messages = context.build(db, session, project)
+                events.emit(db, session.id, "context_compacted",
+                            {"summary_chars": len(session.ctx_summary)})
         if _interrupts.pop(session.id, None):
             # 用户插话：重建上下文（含最新落库消息），优先响应最新指令
             messages = context.build(db, session, project)

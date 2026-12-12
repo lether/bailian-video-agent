@@ -47,6 +47,7 @@ _MIGRATIONS = [
     ("shots", "optimized", "BOOLEAN DEFAULT 0"),
     ("shots", "prompt_draft", "TEXT"),
     ("projects", "canon_json", "TEXT DEFAULT '{}'"),
+    ("shots", "audio_refs_json", "TEXT DEFAULT '[]'"),
 ]
 
 

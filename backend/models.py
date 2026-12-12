@@ -102,6 +102,7 @@ class Shot(Base):
     idx: Mapped[int] = mapped_column(Integer)
     prompt: Mapped[str] = mapped_column(Text)
     refs_json: Mapped[str] = mapped_column(Text, default="[]")    # [asset_id]
+    audio_refs_json: Mapped[str] = mapped_column(Text, default="[]")  # [asset_id] 音频参考（配音/BGM/音效）
     params_json: Mapped[str] = mapped_column(Text, default="{}")  # {"duration","resolution","mode","model"}
     chosen_asset_id: Mapped[Optional[str]] = mapped_column(String(36), nullable=True)
     status: Mapped[str] = mapped_column(String(20), default="pending")  # pending/generating/done/failed

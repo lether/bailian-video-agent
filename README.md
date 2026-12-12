@@ -48,7 +48,7 @@
 │  幂等键 · 退避重试 · 崩溃恢复 · 归档记账                          │
 ├────────────────────────────────────────────────────────────────┤
 │  Provider 层：百炼 LLM(OpenAI兼容) / DashScope 异步视频 / 图像    │
-│  临时上传(oss://) · Mock 占位实现（无 Key 自动启用）              │
+│  临时上传(oss://) · 统一异步任务协议                          │
 └────────────────────────────────────────────────────────────────┘
          FastAPI REST + SSE  ←→  Web 前端（零构建）/ CLI
 ```
@@ -91,27 +91,21 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 
-# 启动服务（未配 API Key 自动进入 Mock 模式）
+# 配置 API Key（必填）后启动服务
+cp .env.example .env   # 编辑填入 DASHSCOPE_API_KEY=sk-xxx（百炼控制台获取）
 python -m uvicorn backend.app:app --port 8000
 ```
 
 打开 **http://127.0.0.1:8000** 即可使用 Web 创作台。
 
-### Mock 模式体验流程
+### 体验流程
 
 1. 输入创作需求，如：`生成一个6秒的产品宣传短片`
 2. Agent 产出分镜脚本 → 回复 **「确认」**
 3. 每次发 **「继续」** 推进生成进度（任务引擎后台异步执行）
 4. 全部镜头完成并核查后自动合成成片，在右侧「素材」面板播放 / 下载
 
-### 接入真实百炼 API
-
-```bash
-cp .env.example .env
-# 编辑 .env，填入 DASHSCOPE_API_KEY=sk-xxx（百炼控制台获取）
-```
-
-重启服务即切换真实链路：qwen 推理 + 万相视频生成，业务代码零改动。
+未配置 Key 时 LLM 调用会报 `NO_API_KEY` 错误（不再静默降级占位文案）。
 
 > ⚠️ 视频生成按秒计费，建议先设置项目预算；结果 URL 24h 失效，本系统已自动归档落盘。
 
@@ -159,7 +153,7 @@ python -m pytest -v
 ## 🗺️ 路线图
 
 - [x] M0 骨架：Provider / 任务引擎 / Harness 核心
-- [x] M1 MVP：全流程创作 + Web 创作台 + Mock 模式
+- [x] M1 MVP：全流程创作 + Web 创作台
 - [ ] M2 开放：多项目协作、Skill 市场、更多模型接入、会话分叉（Thread Fork，方案探索/多风格并行）
 
 ## 📄 文档

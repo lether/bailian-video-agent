@@ -17,7 +17,6 @@
         </svg>
       </span>
       <select id="project-select" class="pname-select" title="切换项目"></select>
-      <span id="mock-badge" class="mockbadge hidden">MOCK</span>
       <div class="tabgroup" id="tabgroup">
         <button class="tab on" data-view="story">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" /><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" /></svg>
@@ -45,7 +44,7 @@
         </button>
         <button class="tab" data-view="timeline">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="13" r="8" /><path d="M12 9v4l2.5 2.5M9 2h6" /></svg>
-          时间线<span class="badge hidden" id="badge-timeline"></span>
+          剪辑<span class="badge hidden" id="badge-timeline"></span>
         </button>
       </div>
       <span class="spacer"></span>
@@ -66,7 +65,16 @@
         <!-- 提示词（S5） -->
         <div class="view" id="v-prompt">
           <div class="pw-top">S5 提示词优化 · 身份锁逐字注入 · 优化前草稿保留可恢复 · 未优化镜头禁止进入生成</div>
-          <div class="pw-scroll" id="prompt-list"></div>
+          <div class="story-wrap">
+            <aside class="story-toc slim hidden" id="prompt-toc"></aside>
+            <div class="board-main">
+              <div class="pw-head">
+                <span>片段</span><span>时间</span><span>提示词描述</span><span>引用素材</span>
+                <span class="h-aref">引用音频</span><span class="h-pv">预览</span>
+              </div>
+              <div class="pw-scroll" id="prompt-list"></div>
+            </div>
+          </div>
         </div>
 
         <!-- 故事版（S1 文字故事） -->
@@ -81,8 +89,11 @@
         <!-- 剧本（S2 据故事改编） -->
         <div class="view" id="v-script">
           <div class="script-toolbar" id="script-toolbar"></div>
-          <div class="script-scroll">
-            <div class="screenplay" id="screenplay"></div>
+          <div class="story-wrap">
+            <aside class="story-toc hidden" id="script-toc"></aside>
+            <div class="script-scroll" id="script-scroll">
+              <div class="screenplay" id="screenplay"></div>
+            </div>
           </div>
         </div>
 
@@ -101,11 +112,15 @@
 
         <!-- 分镜（S4/S6/S7） -->
         <div class="view" id="v-board">
-          <div class="sb-head">
-            <span>片段</span><span>时间</span><span>视觉描述</span><span>引用</span>
-            <span class="h-aud">景别 / 运镜 / 接缝</span><span class="h-pv">预览</span>
+          <div class="story-wrap">
+            <aside class="story-toc slim hidden" id="board-toc"></aside>
+            <div class="board-main">
+              <div class="sb-head">
+                <span>片段</span><span>时间</span><span>视觉描述</span><span>引用</span>
+              </div>
+              <div class="sb-scroll" id="board-body"></div>
+            </div>
           </div>
-          <div class="sb-scroll" id="board-body"></div>
         </div>
 
         <!-- 媒体（产物库） -->
@@ -123,11 +138,17 @@
           <div class="media-scroll" id="media-body"></div>
         </div>
 
-        <!-- 时间线（S8/S9） -->
+        <!-- 剪辑（S8/S9） -->
         <div class="view" id="v-timeline">
           <div class="tl-wrap">
             <div class="tl-left">
-              <div class="seg"><span class="on">片段</span><span id="tl-plan-tab">剪辑计划</span></div>
+              <div class="seg"><span class="on">片段</span></div>
+              <div class="tl-binhead">素材</div>
+              <div class="tl-kindrow">
+                <button class="tl-kind on" data-kind="video" title="视频"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="6" width="13" height="12" rx="2" /><path d="M15 10l7-4v12l-7-4" /></svg></button>
+                <button class="tl-kind" data-kind="image" title="图片"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="16" rx="2" /><circle cx="9" cy="10" r="1.6" /><path d="M21 16l-5-5-9 9" /></svg></button>
+                <button class="tl-kind" data-kind="audio" title="音频"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18V6l10-2v12" /><circle cx="6.5" cy="18" r="2.5" /><circle cx="16.5" cy="16" r="2.5" /></svg></button>
+              </div>
               <div id="tl-left-body"></div>
             </div>
             <div class="tl-right">
@@ -145,10 +166,25 @@
               <div class="tl-editbar hidden" id="tl-editbar">
                 <span class="tc" id="tl-total"></span>
                 <span class="spacer"></span>
-                <span class="tc hint">◀▶ 排序 · ✂ 剪切入出点 · 缝上选转场</span>
-                <button class="gbtn pri" id="tl-compose">🎬 合成成片</button>
+                <span class="tc hint">◀▶ 排序 · ✂ 剪切 · 缝上选转场 · T1 字幕 · A1 配乐</span>
+                <button class="gbtn pri" id="tl-compose">🎬 合成成品</button>
               </div>
-              <div class="tl-track" id="tl-track"></div>
+              <div class="tl-tracks" id="tl-tracks">
+                <div class="tl-rulerrow"><div class="tl-gutter"></div><div class="tl-ruler" id="tl-ruler"></div></div>
+                <div class="tl-row">
+                  <div class="tl-gutter"><b>T1</b><span class="tl-tico">文字</span><button class="tl-gadd hidden" id="tl-subadd">＋添加文字</button></div>
+                  <div class="tl-lane tl-textlane" id="tl-subtrack"></div>
+                </div>
+                <div class="tl-row">
+                  <div class="tl-gutter"><b>V1</b><span class="tl-tico">视频</span></div>
+                  <div class="tl-lane tl-track" id="tl-track"></div>
+                </div>
+                <div class="tl-row">
+                  <div class="tl-gutter"><b>A1</b><span class="tl-tico">音频</span></div>
+                  <div class="tl-lane tl-audiolane" id="tl-audiotrack"></div>
+                </div>
+                <div class="tl-playhead hidden" id="tl-playhead"></div>
+              </div>
             </div>
           </div>
         </div>

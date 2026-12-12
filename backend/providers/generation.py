@@ -13,9 +13,6 @@ async def submit(kind: str, model_id: str, params: dict) -> dict:
       video: {"input": {...}, "parameters": {...}}
       image: {"prompt": str, "ref_urls": [...], "parameters": {...}}
     """
-    if config.MOCK:
-        from . import mock_generation
-        return await mock_generation.submit(kind, model_id, params)
     if kind == "video":
         task_id = await video.create_task(model_id, params["input"], params.get("parameters", {}))
         return {"provider_task_id": task_id, "urls": None}
@@ -32,9 +29,6 @@ async def submit(kind: str, model_id: str, params: dict) -> dict:
 
 
 async def poll(kind: str, provider_task_id: str) -> dict:
-    if config.MOCK:
-        from . import mock_generation
-        return await mock_generation.poll(kind, provider_task_id)
     if kind == "video":
         return await video.query_task(provider_task_id)
     return await image.query_task(provider_task_id)

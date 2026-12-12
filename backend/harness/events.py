@@ -21,6 +21,9 @@ def emit(db, session_id: str | None, type_: str, payload: dict):
     ev = Event(session_id=session_id or "", type=type_, payload_json=jdump(payload))
     db.add(ev)
     db.flush()
+    # 事件即事实：立即提交（连带本步已 flush 的消息/状态）。否则整回合共用一个未提交写事务，
+    # 分钟级 LLM await 期间写锁常驻——外部读不到进度，其他写入全部 database is locked
+    db.commit()
     push(session_id, type_, payload)
 
 

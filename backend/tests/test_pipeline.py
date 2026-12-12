@@ -282,150 +282,54 @@ async def test_ui_story_edit(db, session, project):
     assert client.post("/api/briefs/nope/story", json={"chapters": chapters}).status_code == 404
 
 
-def _worker_msgs(role, task, snap):
-    """构造 run_worker 同格式的一次性上下文（角色标记+任务书+工件快照）。"""
-    return [{"role": "system", "content": f"[Worker:{role}] 测试角色"},
-            {"role": "user", "content": f"# 任务书（Supervisor 派发）\n{task}\n\n"
-             f"# 工件快照（DB 实时事实，JSON）\n```json\n{json.dumps(snap, ensure_ascii=False)}\n```"}]
+async def test_subtitles_plan_and_compose(db, session, project, monkeypatch, fake_provider):
+    """字幕全链路：计划质量门（区间/文本）→ compose 二次 pass 烧录并入库。"""
+    from pathlib import Path
+    bid = await _brief(db, session)
+    await _script(db, session, bid)
+    sb = await _sb(db, session)
+    await _reviewed_shots(db, sb)
+    seams = [{"after_idx": 0, "transition": "xfade", "fade_sec": 0.4},
+             {"after_idx": 1, "transition": "cut"}]
+    r = await registry.dispatch(db, session, _call("edit_plan_create", {
+        "storyboard_id": sb["storyboard_id"], "seams": seams,
+        "subtitles": [{"start_sec": 0, "end_sec": 99, "text": "越界"}]}))
+    assert "区间非法" in r["error"]                          # 总时长 12-0.4=11.6
+    r = await registry.dispatch(db, session, _call("edit_plan_create", {
+        "storyboard_id": sb["storyboard_id"], "seams": seams,
+        "subtitles": [{"start_sec": 0, "end_sec": 3, "text": "你好，世界"}]}))
+    assert r["subtitles"] == 1
+    plan_id = r["edit_plan_id"]
+    captured = {}
 
+    async def fake_concat_plan(clips, seams, out, **kw):
+        captured.update(seams=seams, kw=kw)
+        Path(out).parent.mkdir(parents=True, exist_ok=True)
+        Path(out).write_bytes(b"composed")
+        return str(out)
 
-async def test_mock_story_modify_flow():
-    """Supervisor-Worker 双层契约：改故事意图 → 派故事创作（携用户原文）→ Worker 脑 story_update；
-    改稿交接 → 提示重新确认 → Supervisor brief_confirm。"""
-    from backend.providers import mock_llm
+    async def fake_burn(src, subs, out, **kw):
+        captured.update(subs=subs)
+        Path(out).write_bytes(b"subbed")
+        return str(out)
 
-    def tool_msg(payload):
-        return {"role": "tool", "content": json.dumps(payload, ensure_ascii=False)}
+    async def fake_probe(path):
+        return {"duration_sec": 11.6, "height": 720}
 
-    msgs = [{"role": "user", "content": "做一个长视频：海边日落"}]
-    r = await mock_llm._chat(msgs)
-    assert r["tool_calls"][0]["name"] == "dispatch_worker"
-    args = json.loads(r["tool_calls"][0]["arguments"])
-    assert args["role"] == "story-writer" and "海边日落" in args["task"]  # 任务书携用户原文
-    # Worker 脑：故事创作产简报草稿
-    wr = await mock_llm._chat(_worker_msgs("story-writer", args["task"], {}))
-    assert wr["tool_calls"][0]["name"] == "brief_create"
-    # 简报草稿交接 → 用户要求改故事（前端 AI 按钮 prefill 格式）→ 仍派编剧携原文
-    msgs += [{"role": "assistant", "content": "", "tool_calls": r["tool_calls"]},
-             tool_msg({"role": "story-writer", "summary": "简报草稿", "steps": 1,
-                       "artifacts": [{"tool": "brief_create", "brief_id": "b1", "status": "draft"}]}),
-             {"role": "user", "content": "请修改故事第1章「金色泡沫」（brief_id=b1）：更抒情一点"}]
-    r2 = await mock_llm._chat(msgs)
-    assert r2["tool_calls"][0]["name"] == "dispatch_worker"
-    args2 = json.loads(r2["tool_calls"][0]["arguments"])
-    assert args2["role"] == "story-writer" and "更抒情一点" in args2["task"]
-    # Worker 脑：改稿落 story_update（快照携 brief 事实）
-    wr2 = await mock_llm._chat(_worker_msgs("story-writer", args2["task"],
-                                            {"brief": {"brief_id": "b1", "status": "draft"}}))
-    assert wr2["tool_calls"][0]["name"] == "story_update"
-    wargs = json.loads(wr2["tool_calls"][0]["arguments"])
-    assert wargs["brief_id"] == "b1" and len(wargs["chapters"]) == 3
-    # 改稿交接 → 提示重新确认；用户确认 → Supervisor brief_confirm
-    msgs += [{"role": "assistant", "content": "", "tool_calls": r2["tool_calls"]},
-             tool_msg({"role": "story-writer", "summary": "已改稿", "steps": 1,
-                       "artifacts": [{"tool": "story_update", "brief_id": "b1", "status": "draft",
-                                      "chapters": 3, "updated": True}]})]
-    r3 = await mock_llm._chat(msgs)
-    assert "重新确认" in r3["text"]
-    msgs += [{"role": "assistant", "content": r3["text"]},
-             {"role": "user", "content": "确认"}]
-    r4 = await mock_llm._chat(msgs)
-    assert r4["tool_calls"][0]["name"] == "brief_confirm"
-
-
-async def test_mock_story_add_chapter():
-    """新增一章：Supervisor 派故事创作携用户原文 → Worker 脑 story_update(append) 只传新章。"""
-    from backend.providers import mock_llm
-
-    msgs = [{"role": "user", "content": "做一个长视频：海边日落"}]
-    r = await mock_llm._chat(msgs)
-    assert r["tool_calls"][0]["name"] == "dispatch_worker"
-    msgs += [{"role": "assistant", "content": "", "tool_calls": r["tool_calls"]},
-             {"role": "tool", "content": json.dumps(
-                 {"role": "story-writer", "summary": "简报草稿", "steps": 1,
-                  "artifacts": [{"tool": "brief_create", "brief_id": "b1", "status": "draft"}]})},
-             {"role": "user", "content": "请为故事新增一章（brief_id=b1），其余章节保持不变，新章主题：灯塔守夜"}]
-    r2 = await mock_llm._chat(msgs)
-    assert r2["tool_calls"][0]["name"] == "dispatch_worker"
-    args2 = json.loads(r2["tool_calls"][0]["arguments"])
-    assert args2["role"] == "story-writer" and "灯塔守夜" in args2["task"]
-    wr2 = await mock_llm._chat(_worker_msgs("story-writer", args2["task"],
-                                            {"brief": {"brief_id": "b1", "status": "confirmed"}}))
-    assert wr2["tool_calls"][0]["name"] == "story_update"
-    args = json.loads(wr2["tool_calls"][0]["arguments"])
-    assert args["brief_id"] == "b1" and args["mode"] == "append"
-    assert len(args["chapters"]) == 1                          # 只传新章，不复述现有章
-    assert "灯塔守夜" in args["chapters"][0]["title"]      # 新章标题/正文围绕主题补全
-    assert "灯塔守夜" in args["chapters"][0]["text"]
-
-
-async def test_mock_review_gate_flow():
-    """生成/审查分离契约：草稿交接→派 reviewer 闸口审查→review_report→随草稿呈用户确认。"""
-    from backend.providers import mock_llm
-
-    def tool_msg(payload):
-        return {"role": "tool", "content": json.dumps(payload, ensure_ascii=False)}
-
-    msgs = [{"role": "user", "content": "做一个长视频：海边日落"}]
-    r = await mock_llm._chat(msgs)
-    msgs += [{"role": "assistant", "content": "", "tool_calls": r["tool_calls"]},
-             tool_msg({"role": "story-writer", "summary": "简报草稿", "steps": 1,
-                       "artifacts": [{"tool": "brief_create", "brief_id": "b1", "status": "draft"}]})]
-    r2 = await mock_llm._chat(msgs)
-    assert r2["tool_calls"][0]["name"] == "dispatch_worker"
-    args = json.loads(r2["tool_calls"][0]["arguments"])
-    assert args["role"] == "reviewer" and "闸口审查" in args["task"]   # 确认前先审查
-    # 审查官 Worker 脑：对照量规产结构化报告
-    wr = await mock_llm._chat(_worker_msgs("reviewer", args["task"],
-                                           {"brief": {"brief_id": "b1", "status": "draft"}}))
-    assert wr["tool_calls"][0]["name"] == "review_report"
-    wargs = json.loads(wr["tool_calls"][0]["arguments"])
-    assert wargs["target_kind"] == "brief" and wargs["target_id"] == "b1" and wargs["verdict"] == "pass"
-    # 报告交接 → 随草稿呈用户确认
-    msgs += [{"role": "assistant", "content": "", "tool_calls": r2["tool_calls"]},
-             tool_msg({"role": "reviewer", "summary": "审查通过", "steps": 1,
-                       "artifacts": [{"tool": "review_report", "target_kind": "brief",
-                                      "target_id": "b1", "verdict": "pass",
-                                      "hard_issues": [], "soft_notes": []}]})]
-    r3 = await mock_llm._chat(msgs)
-    assert "确认" in r3["text"] and "审查" in r3["text"]
-
-
-def test_mock_route_generation_review_separation():
-    """S6-S9 路由收权：生成→gen-supervisor；核查/接缝/终检→reviewer；剪辑→editor。"""
-    from backend.providers import mock_llm
-
-    def role_task(r):
-        a = json.loads(r["tool_calls"][0]["arguments"])
-        return a["role"], a["task"]
-
-    st = {"composed": None, "sb": {"storyboard_id": "sb1", "shots": [{"shot_id": "s0", "idx": 0}]},
-          "sb_ok": True, "optimized": {"s0"}, "archived": set(), "reviewed": set(),
-          "plan": None, "reports": {}, "seam_reviewed": False,
-          "anchor": None, "card": True, "script_ok": True, "active": False}
-    role, _ = role_task(mock_llm._route_progress(st))
-    assert role == "gen-supervisor"                            # S6 生成
-    st["archived"] = {"s0"}
-    role, task = role_task(mock_llm._route_progress(st))
-    assert role == "reviewer" and "S7" in task                  # S7 核查收权
-    st["reviewed"] = {"s0"}
-    role, task = role_task(mock_llm._route_progress(st))
-    assert role == "reviewer" and "接缝裁决" in task             # 接缝裁决收权
-    st["seam_reviewed"] = True
-    role, _ = role_task(mock_llm._route_progress(st))
-    assert role == "editor"                                    # S8 剪辑
-    st["plan"] = {"edit_plan_id": "p1"}
-    role, _ = role_task(mock_llm._route_progress(st))
-    assert role == "editor"                                    # 合成
-    st["composed"] = {"asset_id": "a1", "shots": 1}
-    role, task = role_task(mock_llm._route_progress(st))
-    assert role == "reviewer" and "终检" in task                # S9 终检收权
-    st["reports"] = {"final": {"verdict": "pass"}}
-    assert mock_llm._route_progress(st) is None                # 交付
+    monkeypatch.setattr(ffmpeg, "concat_plan", fake_concat_plan)
+    monkeypatch.setattr(ffmpeg, "burn_subtitles", fake_burn)
+    monkeypatch.setattr(ffmpeg, "probe_info", fake_probe)
+    r = await registry.dispatch(db, session, _call("compose_video", {
+        "storyboard_id": sb["storyboard_id"], "edit_plan_id": plan_id}))
+    assert "asset_id" in r, r
+    assert captured["subs"][0]["text"] == "你好，世界"   # 字幕透传烧录
+    assert captured["seams"][0]["fade_sec"] == 0.4
+    assert "字幕 1 条" in r["note"]
+    assert Path(r["path"]).read_bytes() == b"subbed"     # 烧录产物替换原产物
 
 
 async def test_ui_timeline_edit_and_compose(db, session, project, monkeypatch, fake_provider):
-    """时间线手动剪辑 REST：重排/剪切/转场保存 → 合成；未过检 409 → force 放行。"""
+    """剪辑 REST：重排/剪切/转场/字幕/BGM 保存 → 合成；未过检 409 → force 放行。"""
     from pathlib import Path
     from fastapi.testclient import TestClient
     from backend.app import app
@@ -442,9 +346,14 @@ async def test_ui_timeline_edit_and_compose(db, session, project, monkeypatch, f
     captured = {}
 
     async def fake_concat_plan(clips, seams, out, **kw):
-        captured.update(clips=clips, seams=seams)
+        captured.update(clips=clips, seams=seams, kw=kw)
         Path(out).parent.mkdir(parents=True, exist_ok=True)
         Path(out).write_bytes(b"composed")
+        return str(out)
+
+    async def fake_burn(src, subs, out, **kw):
+        captured.update(subs=subs)
+        Path(out).write_bytes(b"subbed")
         return str(out)
 
     async def fake_probe(path):
@@ -452,18 +361,26 @@ async def test_ui_timeline_edit_and_compose(db, session, project, monkeypatch, f
 
     monkeypatch.setattr(ffmpeg, "probe_duration", fake_dur)
     monkeypatch.setattr(ffmpeg, "concat_plan", fake_concat_plan)
+    monkeypatch.setattr(ffmpeg, "burn_subtitles", fake_burn)
     monkeypatch.setattr(ffmpeg, "probe_info", fake_probe)
     client = TestClient(app)
     pid = project.id
+    bgm = Asset(project_id=pid, kind="audio", source="uploaded", path="/tmp/fake_bgm.mp3")
+    db.add(bgm)
+    db.commit()
     body = {"storyboard_id": sb["storyboard_id"], "order": [2, 1, 0],
             "trims": [{"shot_idx": 2, "in_sec": 0.5, "out_sec": 3.0}],
             "seams": [{"after_idx": 0, "transition": "xfade", "fade_sec": 0.5},
-                      {"after_idx": 1, "transition": "cut"}]}
+                      {"after_idx": 1, "transition": "cut"}],
+            "subtitles": [{"start_sec": 0, "end_sec": 3, "text": "你好，世界"}],
+            "bgm_asset_id": bgm.id}
     # 校验：order 非排列 / trim 越界 → 400
     assert client.post(f"/api/projects/{pid}/edit-plan",
                        json={**body, "order": [0, 0, 1]}).status_code == 400
     assert client.post(f"/api/projects/{pid}/edit-plan",
                        json={**body, "trims": [{"shot_idx": 2, "in_sec": 0, "out_sec": 99}]}).status_code == 400
+    assert client.post(f"/api/projects/{pid}/edit-plan",
+                       json={**body, "subtitles": [{"start_sec": 0, "end_sec": 99, "text": "x"}]}).status_code == 400
     # 正常保存 + 合成
     r = client.post(f"/api/projects/{pid}/edit-plan", json=body)
     assert r.status_code == 200, r.text
@@ -471,11 +388,14 @@ async def test_ui_timeline_edit_and_compose(db, session, project, monkeypatch, f
     r = client.post(f"/api/edit-plans/{plan_id}/compose", json={})
     assert r.status_code == 200, r.text
     assert r.json()["shots"] == 3
-    # 重排生效：首片段是镜2（带 trim），seams 按成片位置透传
+    # 重排生效：首片段是镜2（带 trim）；转场/字幕/BGM 透传
     assert captured["clips"][0]["in_sec"] == 0.5
     assert captured["clips"][0]["out_sec"] == 3.0
     assert captured["clips"][1]["in_sec"] == 0
     assert captured["seams"][0]["fade_sec"] == 0.5
+    assert captured["subs"][0]["text"] == "你好，世界"
+    assert captured["kw"]["bgm_path"] == "/tmp/fake_bgm.mp3"
+    assert captured["kw"]["resolution"] == "720P"
     # 未过检 → 409；用户确认 force → 放行
     db.expire_all()
     shot0 = db.get(Shot, sb["shots"][0]["shot_id"])
@@ -489,6 +409,31 @@ async def test_ui_timeline_edit_and_compose(db, session, project, monkeypatch, f
 
 
 # ---- ffmpeg concat_plan 集成（真实二进制，离线零计费） ----
+
+async def test_ui_select_shot_endpoint(db, session, project):
+    """拖拽选片 REST：换产物旧核查作废；非本项目视频 400。"""
+    from fastapi.testclient import TestClient
+    from backend.app import app
+
+    sb = await _sb(db, session, n=1)
+    await _reviewed_shots(db, sb)
+    db.commit()
+    pid = project.id
+    alt = Asset(project_id=pid, kind="video", source="uploaded", path="/tmp/alt.mp4")
+    img = Asset(project_id=pid, kind="image", source="uploaded", path="/tmp/alt.png")
+    db.add_all([alt, img])
+    db.commit()
+    client = TestClient(app)
+    sid = sb["shots"][0]["shot_id"]
+    assert client.post(f"/api/shots/{sid}/select", json={"asset_id": img.id}).status_code == 400
+    r = client.post(f"/api/shots/{sid}/select", json={"asset_id": alt.id})
+    assert r.status_code == 200, r.text
+    assert r.json()["chosen_asset_id"] == alt.id
+    db.expire_all()
+    shot = db.get(Shot, sid)
+    assert shot.chosen_asset_id == alt.id
+    assert jload(shot.last_review_json) == {}          # 旧核查作废
+    assert client.post("/api/shots/nope/select", json={"asset_id": alt.id}).status_code == 404
 
 async def test_concat_plan_integration(tmp_path):
     clips = []
@@ -508,6 +453,24 @@ async def test_concat_plan_integration(tmp_path):
     # 1.5 + 2 + 2 - 0.5 = 5.0s（音频 acrossfade 多叠 0.3 由 apad/-shortest 对齐视频）
     assert abs(info["duration_sec"] - 5.0) < 0.2, info
     assert info["has_audio"]
+
+
+async def test_burn_subtitles_integration(tmp_path):
+    """字幕烧录真实二进制：中文 textfile + enable 区间；无中文字体环境 skip。"""
+    font = ffmpeg.find_cjk_font()
+    if not font:
+        pytest.skip("环境无中文字体")
+    src = tmp_path / "src.mp4"
+    await ffmpeg.run("-f", "lavfi", "-i", "testsrc=duration=3:size=320x240:rate=30",
+                     "-f", "lavfi", "-i", "sine=frequency=440:duration=3",
+                     "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac",
+                     "-shortest", str(src))
+    out = tmp_path / "subbed.mp4"
+    await ffmpeg.burn_subtitles(src, [{"start_sec": 0.5, "end_sec": 2.5, "text": "你好，世界\n第二行"}], out)
+    info = await ffmpeg.probe_info(out)
+    assert abs(info["duration_sec"] - 3.0) < 0.2, info
+    assert info["has_audio"]                              # 音频 copy 不丢
+    assert not list(tmp_path.glob("sub_*.txt"))           # 临时 textfile 已清理
 
 
 # ---- 分镜 prompt 画面描述质量门（指令式/参数式写法拦截） ----
@@ -547,6 +510,27 @@ async def test_script_update_expansion(db, session, project):
     r = await registry.dispatch(db, session, _call("script_update", {
         "script_id": sid, "beats": []}))
     assert "error" in r                                        # 空节拍拦截
+
+
+async def test_script_manifest_normalization(db, session, project):
+    """资产清单归一化（用户实测前端只显示场的修复）：中文键名别名映射；
+    对象条目外观/描述完整保留（身份锁源头不丢）；改稿不传 manifest 逐字保留。"""
+    bid = await _brief(db, session)
+    r = await registry.dispatch(db, session, _call("script_create", {
+        "brief_id": bid,
+        "beats": [{"idx": 0, "scene": "内 日 客厅", "duration_sec": 4}],
+        "manifest": {"角色": [{"name": "林晚", "appearance": "黑色齐刘海短发，红色皮夹克"}],
+                     "场景": ["海边"], "道具": [{"name": "旧手套", "description": "掌心磨破"}]}}))
+    sid = r["script_id"]
+    c = jload(db.get(Script, sid).content_json)
+    assert c["manifest"]["characters"][0]["appearance"] == "黑色齐刘海短发，红色皮夹克"
+    assert c["manifest"]["scenes"] == ["海边"]
+    assert c["manifest"]["props"][0]["description"] == "掌心磨破"
+    # 改稿不传 manifest → 归一化后的清单逐字保留
+    await registry.dispatch(db, session, _call("script_update", {
+        "script_id": sid, "beats": [{"idx": 0, "scene": "内 夜 天台", "duration_sec": 5}]}))
+    c2 = jload(db.get(Script, sid).content_json)
+    assert c2["manifest"] == c["manifest"]
 
 
 async def test_synopsis_direct_script_gate(db, session, project):

@@ -162,10 +162,14 @@ async def test_auto_wake_guard_and_cap(db, session, monkeypatch):
     monkeypatch.setattr(config, "AUTO_WAKE", True)
     spawned = []
 
+    class FakeTask:
+        def add_done_callback(self, cb):
+            cb(self)  # 模拟完成回调，避免 _bg_tasks 残留
+
     def fake_create(coro):
         spawned.append(coro)
         coro.close()
-        return None
+        return FakeTask()
 
     monkeypatch.setattr(loop.asyncio, "create_task", fake_create)
     loop._auto_wakes.pop(session.id, None)
@@ -262,6 +266,10 @@ async def test_pause_intent_and_gate(db, session):
     assert "暂停" in r["error"]                              # 暂停期间硬拦截新生成
     guardrails.apply_user_intent(session.id, "继续")
     assert not guardrails.is_paused(session.id)              # 恢复词解除
+    # 回归（真实 API 实测暴露）：继续指令携“不要生成”约束措辞 → 不误判暂停，Worker 不死锁
+    guardrails.apply_user_intent(session.id, "先别生图")
+    guardrails.apply_user_intent(session.id, "请继续改编剧本，仍然不要生成任何图片和视频")
+    assert not guardrails.is_paused(session.id)
     # 用不存在的镜头验证闸已放行（不实际提交任务，避免污染共享测试库）
     r2 = await registry.dispatch(db, session, {
         "id": "p2", "name": "generate_video", "arguments": json.dumps({"shot_id": "nope"})})
@@ -318,20 +326,6 @@ async def test_running_message_interrupt_api(db, session, project, monkeypatch):
     assert loop._interrupts.get(session.id)
     guardrails.clear_paused(session.id)
     loop._interrupts.pop(session.id, None)
-
-
-async def test_mock_pause_intent_no_tool_call():
-    """Mock 暂停意图：返回确认文本而非惯性续跑生成工具。"""
-    from backend.providers import mock_llm
-
-    msgs = [{"role": "user", "content": "做一个长视频：海边日落"},
-            {"role": "assistant", "content": "",
-             "tool_calls": [{"id": "b1", "name": "brief_create", "arguments": "{}"}]},
-            {"role": "tool", "tool_call_id": "b1",
-             "content": json.dumps({"brief_id": "b1", "status": "draft"})},
-            {"role": "user", "content": "先别生图，等一下"}]
-    r = await mock_llm._chat(msgs)
-    assert not r["tool_calls"] and "暂停" in r["text"]
 
 
 async def test_run_turn_running_falls_back_to_interrupt(db, session, monkeypatch):

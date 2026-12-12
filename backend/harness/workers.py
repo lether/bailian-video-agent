@@ -39,7 +39,8 @@ WORKERS: dict[str, dict] = {
     "story-writer": {
         "title": "故事创作（S1 主题规划）",
         "system": "你是故事创作 Worker，两种任务：①故事创作：brief_create 产分章文字故事（每章一个叙事段落，"
-                  "钩子开场/四拍推进/章末钩子）；用户不想写故事时按任务书用概要模式（synopsis=true，chapters 为幕概要）；"
+                  "钩子开场/四拍推进/章末钩子；章节字数按叙事自然展开不做硬性限制，动作链/感官细节/旁观者反应完整，禁止写成梗概）；"
+                  "用户不想写故事时按任务书用概要模式（synopsis=true，chapters 为幕概要）；"
                   "用户提供小说素材时改编落库（novel=true，挖点保主线，分章承接小说章节）；"
                   "②故事扩写/改稿：story_update（append 只传新章；replace 时未涉及章节逐字保留）。"
                   "产出草稿即结束任务（用户确认由 Supervisor 负责）。",
@@ -105,7 +106,7 @@ WORKERS: dict[str, dict] = {
     "editor": {
         "title": "剪辑师（S8 剪辑合成）",
         "system": "你是剪辑师 Worker：读 reviewer 的接缝裁决（storyboard_get 的 continuity_review，逐字引用不盲改接缝）"
-                  "→ edit_plan_create（逐缝转场/裁剪/调色/声音）→ compose_video 传 edit_plan_id 合成；"
+                  "→ edit_plan_create（逐缝转场/裁剪/字幕/调色/声音）→ compose_video 传 edit_plan_id 合成；"
                   "合成后交接，由 Supervisor 派 reviewer 终检（S9 裁决归 reviewer）。",
         "tools": ["edit_plan_create", "compose_video", "fetch_video_frames",
                   "storyboard_get", "asset_list", "asset_get",
@@ -144,6 +145,7 @@ BILLING_TOOLS = {"generate_image", "generate_video", "compose_video"}
 # 创作自检修订轮：草稿落库后强制一轮对照本角色 Skill 清单的自检（代码级保证，不靠模型自觉）
 STORY_CRITIQUE_PROMPT = (
     "[自检修订轮] 故事草稿已落库。现在对照 story-craft 的自检清单逐条检查刚产出的草稿："
+    "每章叙事是否自然完整（字数不设硬性限制，但四拍/动作链/感官细节齐全，不是被压缩的梗概；太短按扩写优先级补情绪密度）/"
     "开场钩子/章节四拍（目标→阻碍→转折→钩子）/情绪回报密度（无连续抽象抒情死区）/"
     "可视化动作而非情绪宣布/与 canon 逐字块一致/扩写改稿时未涉及章节是否逐字保留。"
     "有硬伤：用 story_update 修订一次（无需改动的章节逐字保留）；"
@@ -164,7 +166,7 @@ _CRITIQUE_RULES = {
 
 
 def snapshot(db, project) -> dict:
-    """工件快照：DB 实时事实的确定性投影（Worker 任务书附件，mock 脑也据此驱动）。"""
+    """工件快照：DB 实时事实的确定性投影（Worker 任务书附件）。"""
     brief = pipeline.latest_brief(db, project.id)
     script = pipeline.latest_script(db, project.id)
     sb = pipeline.latest_storyboard(db, project.id)
@@ -188,7 +190,9 @@ def snapshot(db, project) -> dict:
             "anchors": spec.get("anchors") or [],
             "seam_reviewed": bool(spec.get("continuity_review")),
             "shots": [{"shot_id": s.id, "idx": s.idx, "prompt": s.prompt,
-                       "params": jload(s.params_json), "status": s.status,
+                       "params": jload(s.params_json), "refs": jload(s.refs_json, []),
+                       "audio_refs": jload(s.audio_refs_json, []),
+                       "status": s.status,
                        "optimized": s.optimized, "chosen_asset_id": s.chosen_asset_id,
                        "review_pass": jload(s.last_review_json, {}).get("pass"),
                        "review_suggestion": jload(s.last_review_json, {}).get("suggestion")} for s in shots],
@@ -314,6 +318,7 @@ async def run_worker(db, session, project, role: str, task: str, state: dict | N
             "role": role, "step": steps, "tool": call["name"],
             "ok": not (isinstance(result, dict) and result.get("error")),
         })
+        db.commit()  # 步边界提交：工具产物/token 用量落库即事实，下一步长 LLM await 不持写锁
     summary = "Worker 步数耗尽：已完成部分工作（见 artifacts），请 Supervisor 拆小任务后重新派发。"
     events.emit(db, session.id, "worker_done", {"role": role, "steps": steps, "steps_exhausted": True})
     return {"role": role, "summary": summary, "steps": steps,

@@ -27,10 +27,6 @@ async def chat(
     temperature: float = 0.7,
 ) -> dict:
     """返回 {"text": str, "tool_calls": [{"id","name","arguments": str}]}。"""
-    if config.MOCK:
-        from . import mock_llm
-        return await mock_llm.chat(messages, tools=tools, model=model,
-                                   stream=stream, on_token=on_token, temperature=temperature)
     body: dict = {
         "model": model or config.default_model("reasoning"),
         "messages": messages,

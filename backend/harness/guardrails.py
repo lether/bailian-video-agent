@@ -21,11 +21,12 @@ _paused: dict[str, bool] = {}
 
 
 def apply_user_intent(session_id: str, text: str):
-    """按用户最新发言更新暂停态：暂停词优先于恢复词。"""
-    if PAUSE_RE.search(text):
-        _paused[session_id] = True
-    elif RESUME_RE.search(text):
+    """按用户最新发言更新暂停态：显式恢复指令优先。
+    “继续推进…不要生成图片视频”类约束措辞是任务范围限定，不得误判为暂停（实测曾致 Worker 拒执行死锁）。"""
+    if RESUME_RE.search(text):
         _paused.pop(session_id, None)
+    elif PAUSE_RE.search(text):
+        _paused[session_id] = True
 
 
 def set_paused(session_id: str):

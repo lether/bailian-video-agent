@@ -66,6 +66,8 @@ class UiEditPlanIn(BaseModel):
     order: list[int]
     trims: list[dict] = []
     seams: list[dict] = []
+    subtitles: list[dict] = []
+    bgm_asset_id: Optional[str] = None
 
 
 class UiComposeIn(BaseModel):
@@ -77,6 +79,9 @@ class StoryEditIn(BaseModel):
 
 
 # ---------- 后台执行 ----------
+_bg_tasks: set = set()  # 强引用：asyncio 只弱引用任务，不持有会被 GC 静默回收
+
+
 def _spawn(coro_factory):
     async def runner():
         try:
@@ -85,13 +90,15 @@ def _spawn(coro_factory):
         except Exception:
             log.exception("后台会话执行失败")
 
-    asyncio.create_task(runner())
+    task = asyncio.create_task(runner())
+    _bg_tasks.add(task)
+    task.add_done_callback(_bg_tasks.discard)
 
 
 # ---------- 配置与项目 ----------
 @app.get("/api/config")
 def get_config():
-    return {"mock": config.MOCK}
+    return {"api_key_configured": bool(config.DASHSCOPE_API_KEY)}
 
 
 @app.get("/api/projects")
@@ -359,6 +366,7 @@ def list_storyboards(pid: str):
                                  "params": params, "status": s.status,
                                  "chosen_asset_id": s.chosen_asset_id,
                                  "refs": jload(s.refs_json, []), "optimized": s.optimized,
+                                 "audio_refs": jload(s.audio_refs_json, []),
                                  "prompt_draft": s.prompt_draft, "attempts": s.attempts,
                                  "last_review": jload(s.last_review_json, {})})
             out.append({"storyboard_id": sb.id, "version": sb.version, "status": sb.status,
@@ -478,6 +486,27 @@ def restore_shot_draft(shot_id: str):
         return {"ok": True, "shot_id": shot_id, "prompt": shot.prompt, "optimized": False}
 
 
+class UiSelectIn(BaseModel):
+    asset_id: str
+
+
+@app.post("/api/shots/{shot_id}/select")
+def ui_select_shot(shot_id: str, body: UiSelectIn):
+    """UI 拖拽选片：与 select_shot_asset 等效，旧核查作废需重核后才能合成。"""
+    with session_scope() as db:
+        shot = db.get(Shot, shot_id)
+        if shot is None:
+            raise HTTPException(404, "镜头不存在")
+        sb = db.get(Storyboard, shot.storyboard_id)
+        a = db.get(Asset, body.asset_id)
+        if a is None or a.project_id != sb.project_id or a.kind != "video":
+            raise HTTPException(400, "候选素材不存在或不是本项目视频")
+        shot.chosen_asset_id = a.id
+        shot.status = "done"
+        shot.last_review_json = "{}"
+        return {"ok": True, "shot_id": shot_id, "chosen_asset_id": a.id}
+
+
 @app.get("/api/projects/{pid}/ledger")
 def get_ledger(pid: str):
     with session_scope() as db:
@@ -490,10 +519,10 @@ def get_ledger(pid: str):
                              "actual_cents": l.actual_cents, "created_at": l.created_at} for l in rows]}
 
 
-# ---------- 时间线手动剪辑（确定性白名单写，与 Agent 的 edit_plan_create/compose_video 等效） ----------
+# ---------- 剪辑手动工作台（确定性白名单写，与 Agent 的 edit_plan_create/compose_video 等效） ----------
 @app.post("/api/projects/{pid}/edit-plan")
 async def save_ui_edit_plan(pid: str, body: UiEditPlanIn):
-    """保存时间线剪辑计划：order 重排 / trims 剪切 / seams 转场（after_idx 按成片位置）。"""
+    """保存剪辑计划：排序/剪切/逐缝转场/字幕/BGM，合成粗成品（白名单确定性写）。"""
     with session_scope() as db:
         if db.get(Project, pid) is None:
             raise HTTPException(404, "项目不存在")
@@ -521,17 +550,39 @@ async def save_ui_edit_plan(pid: str, body: UiEditPlanIn):
                 raise HTTPException(400, f"transition 仅支持 cut/xfade: {sm}")
             if sm["transition"] == "xfade" and not 0 < sm.get("fade_sec", 0) <= 1:
                 raise HTTPException(400, f"xfade 需 fade_sec ∈ (0, 1]: {sm}")
+        durs = {}
         for t in body.trims:
             a = by_idx.get(t.get("shot_idx"))
             if a is None:
                 raise HTTPException(400, f"trim 镜头不存在: {t}")
             dur = await ffmpeg.probe_duration(a.path)
+            durs[t["shot_idx"]] = dur
             if not 0 <= t.get("in_sec", 0) < t.get("out_sec", dur) <= dur + 0.05:
                 raise HTTPException(400, f"镜{t['shot_idx']} trim 区间非法（素材时长 {dur:.2f}s）")
+        if body.subtitles:
+            from .tools.pipeline import validate_subtitles
+            tb = {t["shot_idx"]: t for t in body.trims}
+            total = 0.0
+            for s in shots:
+                a = by_idx[s.idx]
+                dur = durs.get(s.idx) or await ffmpeg.probe_duration(a.path)
+                t = tb.get(s.idx) or {}
+                total += (t.get("out_sec") or dur) - (t.get("in_sec") or 0)
+            total -= sum(sm.get("fade_sec", 0) for sm in body.seams if sm["transition"] == "xfade")
+            err = validate_subtitles(body.subtitles, total)
+            if err:
+                raise HTTPException(400, err)
+        audio = {}
+        if body.bgm_asset_id:
+            au = db.get(Asset, body.bgm_asset_id)
+            if au is None or au.project_id != pid or au.kind != "audio":
+                raise HTTPException(400, "配乐素材不存在或不是本项目音频")
+            audio["bgm_asset_id"] = body.bgm_asset_id
         plan = EditPlan(project_id=pid, storyboard_id=sb.id,
                         content_json=jdump({"order": body.order, "seams": body.seams,
-                                            "trims": body.trims, "color": {"preset": "neutral"},
-                                            "audio": {}, "source": "ui"}))
+                                            "trims": body.trims, "subtitles": body.subtitles,
+                                            "color": {"preset": "neutral"},
+                                            "audio": audio, "source": "ui"}))
         db.add(plan)
         db.flush()
         return {"edit_plan_id": plan.id, "storyboard_id": sb.id}
@@ -539,7 +590,7 @@ async def save_ui_edit_plan(pid: str, body: UiEditPlanIn):
 
 @app.post("/api/edit-plans/{plan_id}/compose")
 async def ui_compose(plan_id: str, body: UiComposeIn):
-    """时间线一键合成（本地 ffmpeg 零计费）；未过检镜头 409，用户确认后 force 重试。"""
+    """剪辑一键合成（本地 ffmpeg 零计费）；未过检镜头 409，用户确认后 force 重试。"""
     from .tools.compose import compose_video
     from .tools.registry import ToolContext
     with session_scope() as db:
@@ -551,9 +602,9 @@ async def ui_compose(plan_id: str, body: UiComposeIn):
         try:
             r = await compose_video(ctx, {"storyboard_id": plan.storyboard_id,
                                           "edit_plan_id": plan_id, "force": body.force,
-                                          "description": "时间线手动合成"})
+                                          "description": "剪辑手动合成"})
         except Exception as e:
-            log.exception("时间线合成失败")
+            log.exception("剪辑合成失败")
             raise HTTPException(500, f"合成失败: {e}")
         if r.get("error"):
             raise HTTPException(409, r)

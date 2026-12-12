@@ -19,6 +19,7 @@ _auto_wakes: dict[str, int] = {}
 
 # 运行中插话队列（进程内）：消息已落库，步边界消费时重建上下文优先响应
 _interrupts: dict[str, list[str]] = {}
+_bg_tasks: set = set()  # 强引用：asyncio 只弱引用任务，不持有会被 GC 静默回收（自动唤醒凭空消失）
 
 
 def queue_interrupt(session_id: str, text: str):
@@ -67,6 +68,7 @@ async def run_turn(db, session_id: str, user_text: str, system_event: bool = Fal
             content["system_event"] = True
         _save_message(db, session_id, "user", content)
         events.emit(db, session_id, "user_message", {"text": user_text, "system_event": system_event})
+    db.commit()  # 进入长 LLM await（压缩/推理）前释放写事务：pre_saved 路径无 emit，需显式提交
     await context.maybe_compress(db, session)
     messages = context.build(db, session, project)
     await _continue(db, session, project, messages)
@@ -101,7 +103,9 @@ def schedule_auto_wake(session_id: str, text: str):
         except Exception:
             log.exception("自动唤醒执行失败")
 
-    asyncio.create_task(runner())
+    task = asyncio.create_task(runner())
+    _bg_tasks.add(task)
+    task.add_done_callback(_bg_tasks.discard)
 
 
 async def resume(db, session_id: str, approved: bool):

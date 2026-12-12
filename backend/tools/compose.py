@@ -63,7 +63,7 @@ async def compose_video(ctx, args):
     out = config.ASSETS_DIR / ctx.project.id / f"composed_{uuid.uuid4().hex}.mp4"
     plan_note = ""
     if plan is not None:
-        # 剪辑计划执行：可选 order 重排 / 逐缝转场 / 每镜 trim / 统一调色 / J-cut + BGM
+        # 剪辑计划执行：order 重排 / 逐缝转场 / 每镜 trim / 统一调色 / J-cut + BGM / 字幕烧录
         pc = jload(plan.content_json)
         order = pc.get("order")
         if order:
@@ -85,10 +85,17 @@ async def compose_video(ctx, args):
             resolution=args.get("resolution", "720P"),
             color_eq=COLOR_PRESETS.get(preset, ""),
             bgm_path=bgm, jcut_sec=float(audio.get("jcut_sec", 0)))
+        subs = pc.get("subtitles") or []
+        if subs:
+            # 字幕在成片时间线上烧录（跨缝区间也成立），二次 pass 替换产物
+            tmp = out.with_name(out.stem + "_subs.mp4")
+            await ffmpeg.burn_subtitles(out, subs, tmp)
+            tmp.replace(out)
         plan_note = (f"已执行剪辑计划："
                      + (f"重排 {len(order)} 镜、" if order else "")
                      + f"逐缝转场 {len(pc.get('seams', []))} 缝、"
                      f"裁剪 {len(trims)} 镜、调色 {preset}"
+                     + (f"、字幕 {len(subs)} 条" if subs else "")
                      + ("、J-cut 声音先铺" if audio.get("jcut_sec") else "")
                      + ("、BGM 混音" if bgm else "") + "。")
     else:
@@ -115,7 +122,7 @@ async def compose_video(ctx, args):
 
 registry.register(
     "compose_video", "按分镜顺序把各镜头已选产物拼接为成片，输出 MP4 并入库。"
-    "长视频传 edit_plan_id 执行剪辑计划（逐缝转场/裁剪/调色/J-cut/BGM）；直接模式可配乐/全局叠化。",
+    "长视频传 edit_plan_id 执行剪辑计划（逐缝转场/裁剪/调色/字幕烧录/J-cut/BGM）；直接模式可配乐/全局叠化。",
     {"type": "object", "properties": {
         "storyboard_id": {"type": "string"},
         "edit_plan_id": {"type": "string", "description": "剪辑计划 ID（长视频必传，执行逐缝转场/裁剪/调色/声音计划）"},

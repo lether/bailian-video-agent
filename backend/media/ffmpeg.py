@@ -253,3 +253,54 @@ async def concat_plan(clips: list[dict], seams: list[dict], out: str | Path,
     for p in normed:
         p.unlink(missing_ok=True)
     return str(out)
+
+
+# 中文字体候选（macOS 开发机 / Linux 容器常见路径）：字幕烧录必须显式 fontfile
+_FONT_CANDIDATES = [
+    "/System/Library/Fonts/PingFang.ttc",
+    "/System/Library/Fonts/STHeiti Medium.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+]
+
+
+def find_cjk_font() -> str | None:
+    for p in _FONT_CANDIDATES:
+        if Path(p).exists():
+            return p
+    return None
+
+
+async def burn_subtitles(src: str | Path, subs: list[dict], out: str | Path,
+                         fontfile: str | None = None) -> str:
+    """在成片时间线上烧录字幕：白字黑边底部居中，enable 控制每条区间。
+
+    subs: [{start_sec, end_sec, text}]；text 走 textfile 避免 filtergraph 转义地狱。
+    """
+    font = fontfile or find_cjk_font()
+    if not font:
+        raise RuntimeError("字幕烧录需要中文字体（PingFang/Noto Sans CJK/文泉驿），当前环境未找到")
+    if not subs:
+        raise RuntimeError("字幕列表为空")
+    info = await probe_info(src)
+    size = max(20, int((info.get("height") or 720) / 22))
+    out = Path(out)
+    texts: list[Path] = []
+    filters = []
+    try:
+        for s in subs:
+            tf = out.parent / f"sub_{len(texts)}_{out.stem}.txt"
+            tf.write_text(str(s["text"]), encoding="utf-8")
+            texts.append(tf)
+            filters.append(
+                f"drawtext=fontfile='{font}':textfile='{tf}':fontsize={size}:fontcolor=white:"
+                f"borderw=2:bordercolor=black@0.6:x=(w-text_w)/2:y=h-th-{size}:"
+                f"enable='between(t,{float(s['start_sec']):.3f},{float(s['end_sec']):.3f})'")
+        await run("-i", str(src), "-vf", ",".join(filters),
+                  "-c:v", "libx264", "-preset", "fast", "-crf", "20", "-pix_fmt", "yuv420p",
+                  "-c:a", "copy", str(out))
+    finally:
+        for tf in texts:
+            tf.unlink(missing_ok=True)
+    return str(out)

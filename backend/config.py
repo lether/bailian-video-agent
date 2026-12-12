@@ -13,9 +13,23 @@ DB_PATH = DATA_DIR / "bv.sqlite3"
 SKILLS_DIR = ROOT / "skills"
 MODELS_YAML = ROOT / "config" / "models.yaml"
 
+
+def _load_dotenv():
+    """轻量 .env 加载（零依赖）：已存在的环境变量优先，不覆盖。"""
+    f = ROOT / ".env"
+    if not f.exists():
+        return
+    for line in f.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, _, v = line.partition("=")
+        os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+
+
+_load_dotenv()
+
 DASHSCOPE_API_KEY = os.getenv("DASHSCOPE_API_KEY", "")
-# Mock 占位模式：显式开启，或未配置 API Key 时自动启用（全流程可离线跑通）
-MOCK = os.getenv("BV_MOCK", "").lower() in ("1", "true", "yes") or not DASHSCOPE_API_KEY
 LLM_BASE = os.getenv("BV_LLM_BASE", "https://dashscope.aliyuncs.com/compatible-mode/v1")
 API_BASE = os.getenv("BV_API_BASE", "https://dashscope.aliyuncs.com/api/v1")
 

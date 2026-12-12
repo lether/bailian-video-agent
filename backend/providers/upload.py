@@ -51,8 +51,6 @@ async def resolve_asset_url(asset, model_id: str) -> str:
     """素材 → 模型可用 URL。本地文件上传临时存储；已有公网 URL 直接复用。"""
     from ..models import jdump, jload
 
-    if config.MOCK:
-        return Path(asset.path).as_uri()
     meta = jload(asset.meta_json)
     cached = meta.get("oss_url")
     if cached and time.time() - meta.get("oss_uploaded_at", 0) < _TTL_SEC:

@@ -18,7 +18,7 @@ from ..models import Asset, Shot, jdump, jload
 from . import pipeline
 
 MAX_BLOCK_CHARS = 8000     # 逐字块总长上限（防上下文膨胀）
-CHAPTER_CHARS = 400        # 每章正文注入上限（超长章节保留开头叙事锚点）
+CHAPTER_CHARS = 600        # 每章正文注入上限（匹配 300–600 字章节口径，超长保留开头叙事锚点）
 MAX_DECISIONS = 30         # 决策日志保留条数
 SHOWN_DECISIONS = 8        # 逐字块展示的最近决策条数
 
@@ -108,7 +108,7 @@ def build_block(db, project) -> str:
     if brief is None:
         return base if len(base) <= MAX_BLOCK_CHARS else base[:MAX_BLOCK_CHARS]
     # 简报段逐级压缩章节正文，直到整块进预算（保护段始终完整）
-    for cap in (CHAPTER_CHARS, 200, 100, 40, 0):
+    for cap in (CHAPTER_CHARS, 300, 150, 60, 0):
         brief_text = "\n".join(_brief_lines(brief, cap))
         block = head + "\n" + brief_text + ("\n" + prot_text if prot_text else "")
         if len(block) <= MAX_BLOCK_CHARS:

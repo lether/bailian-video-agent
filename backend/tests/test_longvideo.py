@@ -2,14 +2,23 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 from sqlalchemy import select
 
 from backend import config
 from backend.media import ffmpeg
 from backend.models import Asset, Shot, Storyboard, Task, jdump, jload
-from backend.providers import llm
+from backend.providers import llm, upload
 from backend.tools import registry
+
+
+async def _fake_resolve(monkeypatch):
+    """离线替身：素材 URL 解析不走 OSS 上传，直接返回本地 file:// URI。"""
+    async def fake_resolve(asset, model_id):
+        return Path(asset.path).as_uri()
+
+    monkeypatch.setattr(upload, "resolve_asset_url", fake_resolve)
 
 
 async def _make_video(path, dur=1):
@@ -38,16 +47,28 @@ def _session_of(db, project):
 
 
 async def test_continuity_block_and_anchor_binding(db, project, session, monkeypatch):
-    monkeypatch.setattr(config, "MOCK", True)
+    await _fake_resolve(monkeypatch)
     anchor = Asset(project_id=project.id, kind="image", source="upload", path="/tmp/anchor.png")
     db.add(anchor)
     db.flush()
+    voice = Asset(project_id=project.id, kind="audio", source="upload", path="/tmp/voice.mp3")
+    db.add(voice)
+    db.flush()
     r = await registry.dispatch(db, session, _call("storyboard_create", {
         "style": "赛博朋克霓虹，冷色调", "characters": "女主：黑色齐刘海短发，红色皮夹克",
-        "anchors": [anchor.id], "shots": [{"prompt": "女主走过街道"}],
+        "anchors": [anchor.id], "shots": [{"prompt": "女主走过街道", "audio_refs": [voice.id]}],
     }))
     sb_id, shot_id = r["storyboard_id"], r["shots"][0]["shot_id"]
+    assert r["shots"][0]["refs"] == [anchor.id]   # 锚点创建时即绑定每镜 refs（前端引用列事实源）
+    assert r["shots"][0]["audio_refs"] == [voice.id]  # 音频参考独立字段（引用音频列事实源）
+    bad = await registry.dispatch(db, session, _call("storyboard_create", {
+        "shots": [{"prompt": "x", "audio_refs": [anchor.id]}]}))
+    assert "音频参考" in bad["error"]  # 音频质量门：图片不得混入音频参考
     await registry.dispatch(db, session, _call("storyboard_confirm", {"storyboard_id": sb_id}, "c2"))
+    ru = await registry.dispatch(db, session, _call("storyboard_update", {
+        "storyboard_id": sb_id, "shots": [{"idx": 0, "prompt": "女主回头望向霓虹招牌"}]}))
+    assert ru["shots"][0]["refs"] == [anchor.id]   # 改稿新版本不丢锚点绑定
+    assert ru["shots"][0]["audio_refs"] == [voice.id]  # 改稿不丢音频参考
     r2 = await registry.dispatch(db, session, _call("generate_video", {"shot_id": shot_id}, "c3"))
     assert "task_id" in r2, r2
     params = jload(db.get(Task, r2["task_id"]).params_json)
@@ -75,7 +96,7 @@ async def test_chain_requires_upstream(db, project, session):
 
 
 async def test_chain_first_last_frame(db, project, session, monkeypatch, tmp_path):
-    monkeypatch.setattr(config, "MOCK", True)
+    await _fake_resolve(monkeypatch)
     vid = await _make_video(tmp_path / "up.mp4")
     up = Asset(project_id=project.id, kind="video", source="generated", path=vid)
     db.add(up)

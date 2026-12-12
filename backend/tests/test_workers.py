@@ -348,6 +348,24 @@ def test_story_script_worker_separation():
     assert "screenwriting-craft" in workers.SCRIPT_CRITIQUE_PROMPT
 
 
+def test_story_length_contract():
+    """故事长度口径（用户裁定）：字数不做硬性限制，按叙事自然展开；
+    但工具描述/Worker 提示词/自检轮/Skill 多层保留"四拍完整不写梗概"质量约束。"""
+    from backend.tools import registry
+    from backend.harness import skills
+    registry._ensure_loaded()
+    layers = [registry._TOOLS["brief_create"]["description"],
+              registry._TOOLS["story_update"]["parameters"]["properties"]["chapters"]["description"],
+              workers.WORKERS["story-writer"]["system"],
+              workers.STORY_CRITIQUE_PROMPT,
+              skills.load("story-craft")]
+    for text in layers:
+        assert "300–600" not in text and "100–300" not in text   # 无硬性字数区间
+        assert "梗概" in text                                     # 质量约束：不写压缩梗概
+    assert "自然" in workers.STORY_CRITIQUE_PROMPT               # 自检轮查叙事完整性而非字数
+    assert canon.CHAPTER_CHARS >= 600                       # canon 注入预算宽裕，不压缩自然长章节
+
+
 def test_reviewer_separation():
     """生成/审查分离：裁决工具只在 reviewer；生成督导/剪辑师不裁决自己的产物；审查官无创作工具。"""
     rv = workers.WORKERS["reviewer"]

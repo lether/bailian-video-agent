@@ -27,6 +27,7 @@ def _instruction_error(shots) -> dict | None:
 def _shot_summary(s: Shot) -> dict:
     return {"shot_id": s.id, "idx": s.idx, "prompt": s.prompt,
             "params": jload(s.params_json), "refs": jload(s.refs_json, []),
+            "audio_refs": jload(s.audio_refs_json, []),
             "status": s.status, "chosen_asset_id": s.chosen_asset_id,
             "optimized": s.optimized}
 
@@ -36,7 +37,8 @@ async def storyboard_create(ctx, args):
     if err:
         return err
     # 设定锚点质量门：定妆图/场景图必须是本项目图片素材（防上游资产错误级联到所有镜头）
-    for aid in args.get("anchors", []):
+    anchors = args.get("anchors", [])
+    for aid in anchors:
         a = ctx.db.get(Asset, aid)
         if a is None or a.project_id != ctx.project.id or a.kind != "image":
             return {"error": f"设定参考图不存在或不是本项目图片素材: {aid}"}
@@ -64,8 +66,17 @@ async def storyboard_create(ctx, args):
         for k in ("beat_idx", "shot_size", "camera", "seam_to_next"):
             if k in shot:
                 params[k] = shot[k]
+        # 音频参考质量门：必须是本项目音频素材（配音/BGM/音效）
+        arefs = shot.get("audio_refs") or []
+        for aid in arefs:
+            a = ctx.db.get(Asset, aid)
+            if a is None or a.project_id != ctx.project.id or a.kind != "audio":
+                return {"error": f"音频参考不存在或不是本项目音频素材: {aid}"}
         s = Shot(storyboard_id=sb.id, idx=i, prompt=shot["prompt"],
-                 refs_json=jdump(shot.get("refs", [])), params_json=jdump(params))
+                 # 锚点确定性绑定每镜 refs（显式 refs 优先）：生成时有参考图自动升级 r2v，前端引用列可见
+                 refs_json=jdump(list(dict.fromkeys(list(shot.get("refs") or []) + anchors))),
+                 audio_refs_json=jdump(arefs),
+                 params_json=jdump(params))
         ctx.db.add(s)
         est_total += config.estimate_video_cost_cents(params["model"], params["duration"], params["resolution"])
     ctx.db.flush()
@@ -82,6 +93,7 @@ async def storyboard_update(ctx, args):
     if old is None or old.project_id != ctx.project.id:
         return {"error": f"分镜不存在: {args['storyboard_id']}"}
     old_shots = ctx.db.scalars(select(Shot).where(Shot.storyboard_id == old.id).order_by(Shot.idx)).all()
+    anchors = jload(old.spec_json).get("anchors") or []
     updates = {u["idx"]: u for u in args["shots"]}
     err = _instruction_error([u for u in args["shots"] if u.get("prompt")])
     if err:
@@ -97,13 +109,18 @@ async def storyboard_update(ctx, args):
             if k in u:
                 params[k] = u[k]
         changed = bool(u)
+        for aid in u.get("audio_refs") or []:
+            a = ctx.db.get(Asset, aid)
+            if a is None or a.project_id != ctx.project.id or a.kind != "audio":
+                return {"error": f"音频参考不存在或不是本项目音频素材: {aid}"}
         for k in ("beat_idx", "shot_size", "camera", "seam_to_next"):
             if k in u:
                 params[k] = u[k]
         ns = Shot(
             storyboard_id=sb.id, idx=s.idx,
             prompt=u.get("prompt", s.prompt),
-            refs_json=jdump(u.get("refs", jload(s.refs_json, []))),
+            refs_json=jdump(list(dict.fromkeys(list(u.get("refs", jload(s.refs_json, []))) + anchors))),
+            audio_refs_json=jdump(u.get("audio_refs", jload(s.audio_refs_json, []))),
             params_json=jdump(params),
             # 未改动的镜头保留已选产物，改稿只重生成受影响镜头
             chosen_asset_id=None if changed else s.chosen_asset_id,
@@ -193,7 +210,9 @@ registry.register(
         "title": {"type": "string"},
         "style": {"type": "string", "description": "全局风格/光线/色调，全片只声明一次"},
         "characters": {"type": "string", "description": "角色外观设定逐字块（发型/服装/体型），每镜原文复用"},
-        "anchors": {"type": "array", "items": {"type": "string"}, "description": "角色定妆照/场景锚点图 asset_id"},
+        "anchors": {"type": "array", "items": {"type": "string"},
+                    "description": "角色定妆照/场景锚点图 asset_id（从本项目图片素材填，见快照 assets）；"
+                                   "系统自动绑定每镜 refs，生成时自动升级 r2v 参考模式"},
         "total_duration": {"type": "integer"},
         "shots": {"type": "array", "items": {"type": "object", "properties": {
             "prompt": {"type": "string", "description": "本镜画面描述：主体+场景+动作+镜头语言的自然语言"
@@ -204,6 +223,8 @@ registry.register(
             "mode": {"type": "string", "enum": ["t2v", "i2v", "r2v"]},
             "model": {"type": "string"},
             "refs": {"type": "array", "items": {"type": "string"}, "description": "参考素材 asset_id"},
+            "audio_refs": {"type": "array", "items": {"type": "string"},
+                           "description": "音频参考 asset_id（配音/BGM/音效，须本项目音频素材）"},
             "beat_idx": {"type": "integer", "description": "关联剧本节拍 idx"},
             "shot_size": {"type": "string", "description": "景别：远/全/中/近/特"},
             "camera": {"type": "string", "description": "运镜：固定/推/拉/摇/移/跟"},
@@ -223,6 +244,7 @@ registry.register(
             "duration": {"type": "integer"}, "resolution": {"type": "string"},
             "mode": {"type": "string"}, "model": {"type": "string"},
             "refs": {"type": "array", "items": {"type": "string"}},
+            "audio_refs": {"type": "array", "items": {"type": "string"}},
         }, "required": ["idx"]}},
     }, "required": ["storyboard_id", "shots"]},
     storyboard_update,

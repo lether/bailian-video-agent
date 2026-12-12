@@ -78,6 +78,27 @@ async def story_update(ctx, args):
             "note": "故事已更新并回草稿：向用户展示修改后各章，获同意后重新 brief_confirm（剧本需据新故事改编）。"}
 
 
+_MANIFEST_ALIASES = {"角色": "characters", "场景": "scenes", "道具": "props",
+                     "character": "characters", "scene": "scenes", "prop": "props"}
+
+
+def _normalize_manifest(mf) -> dict:
+    """资产清单归一化：中文/单数键名别名 → characters/scenes/props；
+    条目保留完整对象（外观/光照描述是身份锁源头，不得丢弃）；未知键名原样保留供前端兜底渲染。"""
+    if isinstance(mf, list):
+        return {"items": mf} if mf else {}
+    if not isinstance(mf, dict):
+        return {}
+    out = {}
+    for k, v in mf.items():
+        key = _MANIFEST_ALIASES.get(k, k)
+        if isinstance(v, list):
+            out[key] = v
+        elif v:
+            out[key] = [v]
+    return out
+
+
 async def script_create(ctx, args):
     brief = ctx.db.get(Brief, args["brief_id"])
     if brief is None or brief.project_id != ctx.project.id:
@@ -85,7 +106,7 @@ async def script_create(ctx, args):
     beats = args["beats"]
     total = sum(b.get("duration_sec", 0) for b in beats)
     s = Script(project_id=ctx.project.id, brief_id=brief.id,
-               content_json=jdump({"beats": beats, "manifest": args.get("manifest", {}),
+               content_json=jdump({"beats": beats, "manifest": _normalize_manifest(args.get("manifest")),
                                    "total_duration_sec": total}))
     ctx.db.add(s)
     ctx.db.flush()
@@ -108,7 +129,7 @@ async def script_update(ctx, args):
         appended = len(beats)
         beats = (c.get("beats") or []) + beats
     total = sum(b.get("duration_sec", 0) for b in beats)
-    manifest = args.get("manifest") if args.get("manifest") is not None else c.get("manifest") or {}
+    manifest = _normalize_manifest(args.get("manifest")) if args.get("manifest") is not None else c.get("manifest") or {}
     s.content_json = jdump({"beats": beats, "manifest": manifest, "total_duration_sec": total})
     s.status = "draft"
     canon.record_decision(ctx.db, ctx.project,
@@ -133,6 +154,29 @@ async def script_confirm(ctx, args):
     return {"ok": True, "script_id": s.id, "status": s.status}
 
 
+def plan_total(shots, trims: list, seams: list) -> float:
+    """成片总时长估算：逐镜 trim 后时长（无 trim 用 params.duration）减去 xfade 重叠。"""
+    tb = {t.get("shot_idx"): t for t in trims}
+    total = 0.0
+    for s in shots:
+        t = tb.get(s.idx) or {}
+        dur = t.get("out_sec") or jload(s.params_json, {}).get("duration", 0)
+        total += dur - (t.get("in_sec") or 0)
+    total -= sum(s.get("fade_sec", 0) for s in seams if s.get("transition") == "xfade")
+    return max(0.0, total)
+
+
+def validate_subtitles(subs: list, total: float):
+    """字幕质量门：文本非空≤200 字、区间落在成片时间线内。返回错误串或 None。"""
+    for i, s in enumerate(subs):
+        text = str(s.get("text") or "").strip()
+        if not text or len(text) > 200:
+            return f"字幕 {i + 1} 文本需非空且 ≤200 字"
+        if not 0 <= s.get("start_sec", -1) < s.get("end_sec", 0) <= total + 0.1:
+            return f"字幕 {i + 1} 区间非法（成片总时长 {total:.2f}s）: {s}"
+    return None
+
+
 async def edit_plan_create(ctx, args):
     sb = ctx.db.get(Storyboard, args["storyboard_id"])
     if sb is None or sb.project_id != ctx.project.id:
@@ -141,7 +185,7 @@ async def edit_plan_create(ctx, args):
     n = len(shots)
     if n < 2:
         return {"error": "镜头数不足 2，无需剪辑计划"}
-    seams = args["seams"]
+    seams = args.get("seams") or []
     expect = set(range(n - 1))
     got = [s.get("after_idx") for s in seams]
     if sorted(got) != sorted(expect):
@@ -151,6 +195,14 @@ async def edit_plan_create(ctx, args):
             return {"error": f"缝 {s.get('after_idx')} transition 非法: {s.get('transition')}"}
         if s["transition"] == "xfade" and not 0 < s.get("fade_sec", 0) <= 1:
             return {"error": f"缝 {s.get('after_idx')} xfade 需 fade_sec ∈ (0, 1]"}
+    preset = (args.get("color") or {}).get("preset", "neutral")
+    if preset not in COLOR_PRESETS:
+        return {"error": f"color.preset 非法: {preset}，可选 {list(COLOR_PRESETS)}"}
+    audio = args.get("audio") or {}
+    if audio.get("bgm_asset_id"):
+        au = ctx.db.get(Asset, audio["bgm_asset_id"])
+        if au is None or au.project_id != ctx.project.id or au.kind != "audio":
+            return {"error": "配乐素材不存在或不是本项目音频"}
     by_idx = {s.idx: s for s in shots}
     for t in args.get("trims", []):
         sh = by_idx.get(t.get("shot_idx"))
@@ -160,22 +212,20 @@ async def edit_plan_create(ctx, args):
         dur = await ffmpeg.probe_duration(a.path)
         if not 0 <= t.get("in_sec", 0) < t.get("out_sec", dur) <= dur + 0.05:
             return {"error": f"镜{sh.idx} trim 区间非法（素材时长 {dur:.2f}s）: {t}"}
-    preset = (args.get("color") or {}).get("preset", "neutral")
-    if preset not in COLOR_PRESETS:
-        return {"error": f"color.preset 非法: {preset}，可选 {list(COLOR_PRESETS)}"}
-    audio = args.get("audio") or {}
-    if audio.get("bgm_asset_id"):
-        au = ctx.db.get(Asset, audio["bgm_asset_id"])
-        if au is None or au.project_id != ctx.project.id or au.kind != "audio":
-            return {"error": "配乐素材不存在或不是本项目音频"}
+    subs = args.get("subtitles") or []
+    if subs:
+        err = validate_subtitles(subs, plan_total(shots, args.get("trims", []), seams))
+        if err:
+            return {"error": err}
     plan = EditPlan(project_id=ctx.project.id, storyboard_id=sb.id,
                     content_json=jdump({"seams": seams, "trims": args.get("trims", []),
+                                        "subtitles": subs,
                                         "color": {"preset": preset}, "audio": audio}))
     ctx.db.add(plan)
     ctx.db.flush()
     return {"edit_plan_id": plan.id, "seams": len(seams), "trims": len(args.get("trims", [])),
-            "color_preset": preset,
-            "note": "剪辑计划已入库：compose_video 传 edit_plan_id 执行逐缝转场/裁剪/调色/声音计划。"}
+            "subtitles": len(subs), "color_preset": preset,
+            "note": "剪辑计划已入库：compose_video 传 edit_plan_id 执行逐缝转场/裁剪/字幕/调色/声音计划。"}
 
 
 async def pipeline_get(ctx, args):
@@ -199,11 +249,13 @@ async def pipeline_get(ctx, args):
 
 registry.register(
     "brief_create", "S1 主题规划：产出创意故事简报（theme/chapters/story/logline/narrative_arc/style/audience/tone/"
-    "total_duration/aspect/audio_plan）。故事按章生成：chapters=[{title,text}]（每章一个叙事段落），"
+    "total_duration/aspect/audio_plan）。故事按章生成：chapters=[{title,text}]（每章一个叙事段落，"
+    "字数按叙事自然展开不做硬性限制，四拍完整：目标→阻碍→转折→钩子，禁止写成一句目标一句结果的梗概），"
     "story 为各章正文拼接全文；剧本据此改编。用户不想写故事时走 synopsis 直达：content.synopsis=true，"
     "chapters 为幕概要（每幕 1-2 句），随后 script_create 直接产剧本，概要与剧本一并确认。长视频产线起点，草稿需用户确认。",
     {"type": "object", "properties": {
-        "content": {"type": "object", "description": "简报内容：theme, chapters(分章故事 [{title,text}]，至少 1 章), "
+        "content": {"type": "object", "description": "简报内容：theme, chapters(分章故事 [{title,text}]，至少 1 章，"
+                    "字数按叙事自然展开，四拍完整不写梗概；synopsis 幕概要/novel 摘录除外), "
                     "story(各章正文拼接全文), logline, narrative_arc, style, audience, tone, total_duration, aspect, audio_plan"},
     }, "required": ["content"]},
     brief_create,
@@ -223,7 +275,7 @@ registry.register(
         "mode": {"type": "string", "enum": ["replace", "append"],
                  "description": "replace=整体替换（默认）；append=只传新章追加到末尾"},
         "chapters": {"type": "array", "items": {"type": "object"},
-                     "description": "replace 时为全部章节；append 时仅为新增章，至少 1 章"},
+                     "description": "replace 时为全部章节；append 时仅为新增章，至少 1 章；字数按叙事自然展开，四拍完整不写梗概"},
         "total_duration": {"type": "number", "description": "可选：同步简报总时长（秒）"},
     }, "required": ["brief_id", "chapters"]},
     story_update,
@@ -235,7 +287,9 @@ registry.register(
     {"type": "object", "properties": {
         "brief_id": {"type": "string"},
         "beats": {"type": "array", "items": {"type": "object"}},
-        "manifest": {"type": "object", "description": "S3 资产清单：characters/scenes/props"},
+        "manifest": {"type": "object", "description": "S3 资产清单（随剧本一并产出，定妆照/场景/道具准备依据）：键名用英文 "
+                    "characters/scenes/props，条目为字符串或 {name, appearance/description} 对象；"
+                    "角色外观逐字描述写入后成身份锁源头"},
     }, "required": ["brief_id", "beats"]},
     script_create,
 )
@@ -260,12 +314,15 @@ registry.register(
 )
 registry.register(
     "edit_plan_create", "S8 剪辑计划：逐缝转场 seams（after_idx/transition=cut|xfade|match/fade_sec/reason，"
-    "引用 review_continuity 裁决）、每镜裁剪 trims（shot_idx/in_sec/out_sec）、统一调色 color.preset、"
+    "引用 review_continuity 裁决）、每镜裁剪 trims（shot_idx/in_sec/out_sec）、"
+    "字幕 subtitles（start_sec/end_sec/text，成片时间线）、统一调色 color.preset、"
     "声音 audio（bgm_asset_id/jcut_sec）。compose_video 的执行依据。",
     {"type": "object", "properties": {
         "storyboard_id": {"type": "string"},
         "seams": {"type": "array", "items": {"type": "object"}},
         "trims": {"type": "array", "items": {"type": "object"}},
+        "subtitles": {"type": "array", "items": {"type": "object"},
+                     "description": "字幕条：start_sec/end_sec（成片时间线）/text（≤200 字）"},
         "color": {"type": "object", "properties": {
             "preset": {"type": "string", "enum": ["neutral", "warm", "cool", "film"]}}},
         "audio": {"type": "object", "properties": {

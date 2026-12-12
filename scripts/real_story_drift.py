@@ -47,7 +47,7 @@ def _patch_registry():
 
 
 async def main():
-    assert not config.MOCK, "MOCK 仍开启，检查 Key 注入"
+    assert config.DASHSCOPE_API_KEY, "未注入 DASHSCOPE_API_KEY"
     _patch_registry()
     init_db()
     with session_scope() as db:

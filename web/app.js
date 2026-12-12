@@ -4,10 +4,10 @@
 
 const $ = (s) => document.querySelector(s);
 const state = {
-  mock: false, pid: null, sid: null, es: null, busy: false, attachments: [],
+  pid: null, sid: null, es: null, busy: false, attachments: [],
   assets: [], sb: null, brief: null, script: null, editPlan: null, stage: null, policy: {}, tasks: [],
-  mediaKind: "", assetQuery: "", tlSelected: null, tlManual: false, tlPlanTab: false,
-  tlEdit: null, tlBusy: false, storyDirty: false, storyBid: null, storyAdd: null,
+  mediaKind: "", assetQuery: "", tlSelected: null, tlManual: false, tlBinKind: "video",
+  tlEdit: null, tlBusy: false, tlSubs: null, tlBgm: "", tlDragId: null, storyDirty: false, storyBid: null, storyAdd: null,
   storySel: 0, storyWork: null,
   streamEl: null, lastTrace: null, gateEl: null, refreshTimer: null, workerEls: {},
 };
@@ -52,12 +52,47 @@ const shotRange = (shots, i) => {
   const d = shots[i].params.duration || 0;
   return `${t}–${t + d}s`;
 };
+// 分镜表时间码：起/止 mm:ss（片段列另显秒数）
+const fmtTC = (sec) => `${String(Math.floor(sec / 60)).padStart(2, "0")}:${String(Math.round(sec) % 60).padStart(2, "0")}`;
+const shotTimes = (shots, i) => {
+  let t = 0;
+  for (let k = 0; k < i; k++) t += shots[k].params.duration || 0;
+  const d = shots[i].params.duration || 0;
+  return { start: fmtTC(t), end: fmtTC(t + d), dur: d };
+};
 
 /* ---------- 视图切换 ---------- */
 function go(view) {
   document.querySelectorAll(".view").forEach((v) => v.classList.remove("on"));
   $("#v-" + view).classList.add("on");
   document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("on", t.dataset.view === view));
+  // 隐藏期间目录滚动高亮无法计算，切回可见后补算一次
+  const sc = { script: "#script-scroll", board: "#board-body", prompt: "#prompt-list" }[view];
+  if (sc && $(sc)) requestAnimationFrame(() => $(sc).dispatchEvent(new Event("scroll")));
+}
+
+/* ---------- 通用左侧目录（剧本/分镜/提示词：点击定位 + 滚动同步高亮） ---------- */
+function mountToc(toc, scrollEl, head, items, targets) {
+  if (!toc) return;
+  if (!items.length || targets.some((t) => !t)) { toc.classList.add("hidden"); return; }
+  toc.classList.remove("hidden");
+  toc.innerHTML = `<div class="toc-h">${head}</div>` + items.map((x, k) =>
+    `<button class="toc-item" data-i="${k}"><span class="toc-n">${esc(x.n)}</span><span class="toc-t">${esc(x.t)}</span>` +
+    (x.st ? `<span class="toc-st ${x.st.cls}">${esc(x.st.label)}</span>` : "") + `</button>`).join("");
+  const btns = [...toc.querySelectorAll(".toc-item")];
+  const topOf = (el) => el.getBoundingClientRect().top - scrollEl.getBoundingClientRect().top + scrollEl.scrollTop;
+  const setActive = (k) => btns.forEach((b, j) => b.classList.toggle("on", j === k));
+  btns.forEach((b, k) => {
+    b.onclick = () => { scrollEl.scrollTo({ top: Math.max(0, topOf(targets[k]) - 12), behavior: "smooth" }); setActive(k); };
+  });
+  scrollEl.onscroll = () => {
+    if (!scrollEl.clientHeight) return; // 视图隐藏时不算，go() 切回后会补触发
+    const y = scrollEl.scrollTop + 60;
+    let cur = 0;
+    targets.forEach((el, k) => { if (topOf(el) <= y) cur = k; });
+    setActive(cur);
+  };
+  scrollEl.onscroll();
 }
 
 /* ---------- 对话渲染 ---------- */
@@ -556,6 +591,7 @@ function renderScript() {
   const s = state.script;
   if (!s) {
     tb.innerHTML = `<span class="spacer"></span><span>S2 剧本 · 据故事改编 · 确认后进入分镜</span>`;
+    $("#script-toc").classList.add("hidden");
     sp.innerHTML = `<div class="view-empty"><span class="circ">✍</span><span class="t">暂无剧本</span>
       <span>单镜短请求（≤15s）走直接生成，无需剧本；<br>多镜成片：先在故事版确认文字故事，Agent 会据此改编剧本，确认后进入分镜。</span></div>`;
     return;
@@ -569,7 +605,7 @@ function renderScript() {
   const html = beats.map((beat, i) => {
     const d = beat.duration_sec || 0;
     const range = `${t}–${t + d}s`; t += d;
-    const parts = [`<div class="slug">${beat.scene ? `场景 ${i + 1} · ${esc(beat.scene)}` : `场景 ${i + 1}`} – ${range}</div>`];
+    const parts = [`<div class="slug" id="slug-${i}">${beat.scene ? `场景 ${i + 1} · ${esc(beat.scene)}` : `场景 ${i + 1}`} – ${range}</div>`];
     if (beat.action) parts.push(`<div class="action">${esc(beat.action)}</div>`);
     if (beat.dialogue_or_narration) {
       parts.push(`<div class="char">${esc(beat.speaker || "台词 / 旁白")}</div>`);
@@ -581,11 +617,29 @@ function renderScript() {
     return parts.join("");
   }).join("");
   const mf = c.manifest || {};
+  const mfItem = (x) => {
+    if (typeof x === "string") return esc(x);
+    const name = x.name || x.title || "";
+    const detail = Object.entries(x).filter(([k, v]) => !["name", "title"].includes(k) && v)
+      .map(([k, v]) => `${k}: ${typeof v === "string" ? v : JSON.stringify(v)}`).join("；");
+    return esc(name ? (detail ? `${name}（${detail}）` : name) : JSON.stringify(x));
+  };
   const mfLine = (label, arr) => (arr && arr.length)
-    ? `<div><b>${label}</b>：${arr.map((x) => `<span class="ref">${esc(typeof x === "string" ? x : (x.name || JSON.stringify(x)))}</span>`).join(" ")}</div>` : "";
-  sp.innerHTML = html + `<div class="manifest">${mfLine("角色", mf.characters)}${mfLine("场景", mf.scenes)}${mfLine("道具", mf.props)}</div>`;
+    ? `<div><b>${label}</b>：${arr.map((x) => `<span class="ref">${mfItem(x)}</span>`).join(" ")}</div>` : "";
+  const mfKnown = { characters: "角色", scenes: "场景", props: "道具" };
+  let mfHtml = Object.entries(mfKnown).map(([k, lb]) => mfLine(lb, mf[k])).join("");
+  for (const [k, v] of Object.entries(mf)) {                 // 兜底：未知键名也不静默隐藏
+    if (!(k in mfKnown) && Array.isArray(v) && v.length) mfHtml += mfLine(esc(k), v);
+  }
+  sp.innerHTML = html + (mfHtml
+    ? `<div class="manifest" id="script-manifest"><div class="mf-title">资产清单 · S3 定妆 / 场景 / 道具准备依据</div>${mfHtml}</div>` : "");
   const btn = $("#btn-confirm-script");
   if (btn) btn.onclick = () => confirmArtifact("script", s.script_id);
+  // 左侧目录：逐场定位，资产清单殿后
+  const tocItems = beats.map((beat, i) => ({ n: String(i + 1).padStart(2, "0"), t: beat.scene || `场景 ${i + 1}` }));
+  const tocTargets = beats.map((_, i) => $(`#slug-${i}`));
+  if (mfHtml) { tocItems.push({ n: "附", t: "资产清单" }); tocTargets.push($("#script-manifest")); }
+  mountToc($("#script-toc"), $("#script-scroll"), `目录 · ${beats.length} 场`, tocItems, tocTargets);
 }
 
 /* UI 便捷确认 → 落库后自动唤醒 Agent 继续产线 */
@@ -605,16 +659,31 @@ function renderPrompts() {
   const box = $("#prompt-list");
   const sb = state.sb;
   if (!sb || !sb.shots.length) {
+    $("#prompt-toc").classList.add("hidden");
     box.innerHTML = `<div class="view-empty"><span class="circ">✦</span><span class="t">暂无镜头提示词</span>
       <span>多镜成片：确认剧本后 Agent 切镜，逐镜在这里做优化闭环（草稿可恢复，未优化被 S6 闸门拦截）；<br>单镜直接生成不走优化闭环，提示词在对话中确认即可。</span></div>`;
     return;
   }
   box.innerHTML = sb.shots.map((s, i) => {
-    const stat = s.status === "done" ? `<span class="pstat ok">已生成</span>`
-      : s.optimized ? `<span class="pstat ok">已优化</span>` : `<span class="pstat draft">待优化</span>`;
-    const draft = s.optimized ? (s.prompt_draft || "（草稿未留存）") : s.prompt;
-    const optimized = s.optimized ? esc(s.prompt)
-      : `<span style="color:var(--dim)">尚未优化 —— 点击「优化本镜」生成注入身份锁与动作拆解的版本；未优化镜头将被 S6 闸门拦截。</span>`;
+    const t = shotTimes(sb.shots, i);
+    const [cls, label] = s.status === "done" ? ["ok", "已生成"]
+      : s.optimized ? ["ok", "已优化"] : ["wait", "待优化"];
+    const effective = s.optimized ? s.prompt : (s.prompt_draft || s.prompt);
+    const fold = s.optimized && s.prompt_draft
+      ? `<details class="dfold"><summary>优化前草稿</summary><div>${esc(s.prompt_draft)}</div></details>` : "";
+    const refs = (s.refs || []).map((id) =>
+      `<button class="refchip" data-aid="${id}" title="${esc(assetName(id))}">` +
+      `<img loading="lazy" src="/api/assets/${id}/file?thumb=true" alt="">` +
+      `<span>${esc(assetName(id).slice(0, 10))}</span></button>`).join("");
+    const arefs = (s.audio_refs || []).map((id) =>
+      `<button class="achip" data-aid="${id}" title="${esc(assetName(id))}">♪<span>${esc(assetName(id).slice(0, 10))}</span></button>`).join("");
+    const pv = s.chosen_asset_id
+      ? `<img loading="lazy" src="/api/assets/${s.chosen_asset_id}/file?thumb=true" />`
+      : (s.status === "generating" ? "⏳" : "🎬");
+    const failedTask = s.status !== "done"
+      ? state.tasks.find((t2) => t2.shot_id === s.shot_id && t2.error_code) : null;
+    const errBadge = failedTask
+      ? `<button class="errbadge" data-tid="${failedTask.task_id}" title="查看失败详情">⚠ ${esc(failedTask.error_code)}</button>` : "";
     let foot = "";
     if (s.status !== "done") {
       foot = s.optimized
@@ -622,15 +691,22 @@ function renderPrompts() {
            <button class="gbtn" data-act="restore" data-sid="${s.shot_id}">恢复草稿</button>`
         : `<button class="gbtn pri" data-act="opt" data-sid="${s.shot_id}" data-idx="${s.idx}">✦ 优化本镜</button>`;
     }
-    return `<div class="pcard">
-      <div class="pcard-h"><span class="idx">镜 ${String(s.idx + 1).padStart(2, "0")}</span>
-        <span class="tm">${shotRange(sb.shots, i)}</span><span class="spacer"></span>${stat}</div>
-      <div class="pcard-b">
-        <div class="pcol draft"><span class="lb">优化前草稿</span>${esc(draft)}</div>
-        <div class="pcol"><span class="lb">优化后（注入身份锁 + 参考图）</span>${optimized}</div>
-      </div>
-      ${foot ? `<div class="pcard-f">${foot}</div>` : ""}</div>`;
+    const hint = !s.optimized && s.status !== "done" ? `<span class="hint">未优化将被 S6 闸门拦截</span>` : "";
+    return `<div class="sb-row pw-row" id="pw-row-${i}">
+      <span class="idx"><span class="num">${String(s.idx + 1).padStart(2, "0")}</span><span class="dur">${t.dur || "?"} 秒</span></span>
+      <span class="tm"><span>${t.start}</span><span class="sep">▼</span><span>${t.end}</span></span>
+      <span class="desc"><span class="txt" title="${esc(effective)}">${esc(effective)}</span>${fold}
+        <span class="meta">${foot}${hint}</span></span>
+      <span class="refs">${refs || '<span class="noref">—</span>'}</span>
+      <span class="refs arefs">${arefs || '<span class="noref">—</span>'}</span>
+      <span class="pv" data-aid="${s.chosen_asset_id || ""}">${pv}<span class="st ${cls}">${label}</span>${errBadge}</span></div>`;
   }).join("");
+  box.querySelectorAll("[data-aid]").forEach((el) => {
+    el.onclick = () => { if (el.dataset.aid) openPreview(el.dataset.aid); };
+  });
+  box.querySelectorAll(".errbadge").forEach((el) => {
+    el.onclick = (e) => { e.stopPropagation(); openTaskError(el.dataset.tid); };
+  });
   box.querySelectorAll("[data-act]").forEach((btn) => {
     const { act, sid, idx } = btn.dataset;
     btn.onclick = async () => {
@@ -645,6 +721,13 @@ function renderPrompts() {
       }
     };
   });
+  // 左侧目录：逐镜定位 + 优化状态角标
+  mountToc($("#prompt-toc"), box, `目录 · ${sb.shots.length} 镜`, sb.shots.map((s) => ({
+    n: String(s.idx + 1).padStart(2, "0"),
+    t: (s.optimized ? s.prompt : (s.prompt_draft || s.prompt)) || `镜 ${s.idx + 1}`,
+    st: s.status === "done" ? { cls: "ok", label: "已生成" }
+      : s.optimized ? { cls: "ok", label: "已优化" } : { cls: "wait", label: "待优化" },
+  })), [...box.querySelectorAll(".pw-row")]);
 }
 
 /* ---------- 素材视图（S3 设定资产） ---------- */
@@ -713,6 +796,7 @@ function renderBoard() {
   const box = $("#board-body");
   const sb = state.sb;
   if (!sb || !sb.shots.length) {
+    $("#board-toc").classList.add("hidden");
     box.innerHTML = `<div class="sb-empty"><span class="circ">＋</span><span class="t">暂无片段</span>
       <span class="s">确认剧本后由 Agent 按节拍切镜写入这里，<br>每镜的生成 / 核查状态实时可见。</span></div>`;
     return;
@@ -724,23 +808,26 @@ function renderBoard() {
     ${sb.status === "draft" ? `<button class="gbtn pri" id="btn-confirm-sb">✓ 确认分镜</button>` : ""}</div>`;
   const rows = sb.shots.map((s, i) => {
     const [cls, label] = shotStatus(s);
-    const refs = (s.refs || []).map((id) => `<span class="ref" data-aid="${id}" title="${esc(assetName(id))}">@${esc(assetName(id).slice(0, 12))}</span>`).join("");
+    const t = shotTimes(sb.shots, i);
+    // 引用 = 本镜生成所依据的素材图：缩略图芯片，点击开预览
+    const refs = (s.refs || []).map((id) =>
+      `<button class="refchip" data-aid="${id}" title="${esc(assetName(id))}">` +
+      `<img loading="lazy" src="/api/assets/${id}/file?thumb=true" alt="">` +
+      `<span>${esc(assetName(id).slice(0, 10))}</span></button>`).join("");
     const p = s.params || {};
-    const aud = [p.shot_size, p.camera].filter(Boolean).join(" · ") + (p.seam_to_next ? `<br>缝：${esc(p.seam_to_next)}` : "");
-    const pv = s.chosen_asset_id
-      ? `<img loading="lazy" src="/api/assets/${s.chosen_asset_id}/file?thumb=true" />`
-      : (s.status === "generating" ? "⏳" : "🎬");
+    // 景别/运镜/接缝内化进描述单元格 meta 行；状态/失败徽标同处，不另设列
+    const meta = [p.shot_size, p.camera].filter(Boolean).join(" · ") + (p.seam_to_next ? ` · 缝：${p.seam_to_next}` : "");
     // 失败可追溯：最近一次带错误码的任务（tasks 已按时间倒序）
     const failedTask = s.status !== "done"
-      ? state.tasks.find((t) => t.shot_id === s.shot_id && t.error_code) : null;
+      ? state.tasks.find((t2) => t2.shot_id === s.shot_id && t2.error_code) : null;
     const errBadge = failedTask
       ? `<button class="errbadge" data-tid="${failedTask.task_id}" title="查看失败详情">⚠ ${esc(failedTask.error_code)}</button>` : "";
-    return `<div class="sb-row"><span class="idx">${String(s.idx + 1).padStart(2, "0")}</span>
-      <span class="tm">${shotRange(sb.shots, i)}</span>
-      <span class="desc" data-aid="${s.chosen_asset_id || ""}" title="${esc(s.prompt)}">${esc(s.prompt)}</span>
-      <span class="refs">${refs || '<span style="color:var(--dim)">—</span>'}</span>
-      <span class="aud">${aud || "—"}</span>
-      <span class="pv" data-aid="${s.chosen_asset_id || ""}">${pv}<span class="st ${cls}">${label}</span>${errBadge}</span></div>`;
+    return `<div class="sb-row" id="sb-row-${i}">
+      <span class="idx"><span class="num">${String(s.idx + 1).padStart(2, "0")}</span><span class="dur">${t.dur || "?"} 秒</span></span>
+      <span class="tm"><span>${t.start}</span><span class="sep">▼</span><span>${t.end}</span></span>
+      <span class="desc" data-aid="${s.chosen_asset_id || ""}"><span class="txt" title="${esc(s.prompt)}">${esc(s.prompt)}</span>
+        <span class="meta">${esc(meta)}<span class="st ${cls}">${label}</span>${errBadge}</span></span>
+      <span class="refs">${refs || '<span class="noref">—</span>'}</span></div>`;
   }).join("");
   box.innerHTML = bar + rows;
   const cb = $("#btn-confirm-sb");
@@ -751,6 +838,11 @@ function renderBoard() {
   box.querySelectorAll(".errbadge").forEach((el) => {
     el.onclick = (e) => { e.stopPropagation(); openTaskError(el.dataset.tid); };
   });
+  // 左侧目录：逐镜定位 + 生成/核查状态角标
+  mountToc($("#board-toc"), box, `目录 · ${sb.shots.length} 镜`, sb.shots.map((s) => {
+    const [cls, label] = shotStatus(s);
+    return { n: String(s.idx + 1).padStart(2, "0"), t: s.prompt || `镜 ${s.idx + 1}`, st: { cls, label } };
+  }), [...box.querySelectorAll(".sb-row")]);
 }
 
 /* ---------- 媒体视图 ---------- */
@@ -774,44 +866,65 @@ function renderMedia() {
   box.querySelectorAll(".mtile").forEach((el) => { el.onclick = () => openPreview(el.dataset.aid); });
 }
 
-/* ---------- 时间线视图（S8/S9） ---------- */
-function tlCandidates() {
+/* ---------- 剪辑视图（S8/S9） ---------- */
+function tlBinList(kind) {
   const out = [];
-  const composed = state.assets.find((a) => a.source === "composed");
-  if (composed) out.push({ asset: composed, label: "成片", sub: `${(composed.duration_sec || 0).toFixed(1)}s · 合成产物` });
-  if (state.sb) for (const s of state.sb.shots) {
-    if (s.chosen_asset_id) {
-      const a = assetById(s.chosen_asset_id);
-      if (a) out.push({ asset: a, label: `镜 ${String(s.idx + 1).padStart(2, "0")}`, sub: `${s.params.duration || "?"}s · ${shotStatus(s)[1]}` });
+  const used = new Set();
+  if (kind === "video") {
+    // 合成版本倒序版本号在前，其次镜头选片，其余视频素材兜底
+    const composed = state.assets.filter((a) => a.source === "composed");
+    composed.forEach((a, i) => {
+      out.push({ asset: a, label: `成片 v${composed.length - i}`, sub: `${(a.duration_sec || 0).toFixed(1)}s · 合成产物` });
+      used.add(a.id);
+    });
+    if (state.sb) for (const s of state.sb.shots) {
+      if (s.chosen_asset_id && !used.has(s.chosen_asset_id)) {
+        const a = assetById(s.chosen_asset_id);
+        if (a) {
+          out.push({ asset: a, label: `镜 ${String(s.idx + 1).padStart(2, "0")}`, sub: `${(a.duration_sec || s.params.duration || 0).toFixed(1)}s · ${shotStatus(s)[1]}` });
+          used.add(a.id);
+        }
+      }
+    }
+    for (const a of state.assets) if (a.kind === "video" && !used.has(a.id)) {
+      out.push({ asset: a, label: a.description || shortId(a.id), sub: `${(a.duration_sec || 0).toFixed(1)}s · ${a.source === "uploaded" || a.source === "upload" ? "上传" : "生成"}` });
+    }
+  } else {
+    for (const a of state.assets) if (a.kind === kind) {
+      out.push({ asset: a, label: a.description || shortId(a.id), sub: kind === "audio" ? (a.duration_sec ? `${a.duration_sec.toFixed(1)}s · 音频` : "音频") : "图片" });
     }
   }
   return out;
 }
 function renderTimeline() {
   const left = $("#tl-left-body");
-  const cands = tlCandidates();
-  if (state.tlPlanTab) {
-    const p = state.editPlan && state.editPlan.content;
-    left.innerHTML = p ? `<div class="tl-plan">
-      <div class="row"><b>逐缝转场</b><br>${(p.seams || []).map((s) => `缝 ${s.after_idx}→${s.after_idx + 1}：${esc(s.transition)}${s.fade_sec ? ` ${s.fade_sec}s` : ""}${s.reason ? `（${esc(s.reason)}）` : ""}`).join("<br>") || "无"}</div>
-      <div class="row"><b>裁剪</b>：${(p.trims || []).length ? p.trims.map((t) => `镜${t.shot_idx} ${t.in_sec}–${t.out_sec}s`).join("，") : "无"}</div>
-      <div class="row"><b>调色</b>：${esc((p.color || {}).preset || "neutral")}</div>
-      <div class="row"><b>声音</b>：${p.audio && p.audio.bgm_asset_id ? `BGM @${esc(assetName(p.audio.bgm_asset_id))}` : "无配乐"}${p.audio && p.audio.jcut_sec ? ` · J-cut ${p.audio.jcut_sec}s` : ""}</div>
-    </div>` : `<div class="tl-trackempty">暂无剪辑计划<br>S7 逐缝裁决后由 Agent 产出</div>`;
-  } else if (!cands.length) {
-    left.innerHTML = `<div class="tl-trackempty">此轨道暂无片段<br>镜头生成并选片后出现在这里</div>`;
+  const cands = tlBinList(state.tlBinKind);
+  if (!cands.length) {
+    left.innerHTML = `<div class="tl-trackempty"><span class="ic"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M7 4v16M17 4v16M3 9h4M3 15h4M17 9h4M17 15h4" /></svg></span>此轨道暂无片段</div>`;
   } else {
-    left.innerHTML = cands.map((c) => `<div class="tl-seg ${c.asset.id === state.tlSelected ? "on" : ""}" data-aid="${c.asset.id}">
-      <span class="th">${c.asset.has_thumb ? `<img loading="lazy" src="/api/assets/${c.asset.id}/file?thumb=true" />` : "🎬"}</span>
+    left.innerHTML = cands.map((c) => `<div class="tl-seg ${c.asset.id === state.tlSelected ? "on" : ""}" draggable="true" data-aid="${c.asset.id}">
+      <span class="th">${c.asset.has_thumb ? `<img loading="lazy" src="/api/assets/${c.asset.id}/file?thumb=true" />` : c.asset.kind === "audio" ? "🎵" : c.asset.kind === "image" ? "🖼" : "🎬"}</span>
       <span style="min-width:0"><span class="nm">${esc(c.label)}</span><br><span class="ds">${esc(c.sub)}</span></span></div>`).join("");
-    left.querySelectorAll(".tl-seg").forEach((el) => { el.onclick = () => selectTl(el.dataset.aid, true); });
+    left.querySelectorAll(".tl-seg").forEach((el) => {
+      el.onclick = () => selectTl(el.dataset.aid, true);
+      el.ondragstart = (e) => {
+        state.tlDragId = el.dataset.aid;
+        e.dataTransfer.setData("text/bv-asset", el.dataset.aid);
+        e.dataTransfer.effectAllowed = "copyMove";
+        el.classList.add("dragging");
+      };
+      el.ondragend = () => { state.tlDragId = null; el.classList.remove("dragging"); clearDropHints(); };
+    });
   }
-  // 自动上屏：优先成片，用户手动选择后不覆盖
-  const composed = state.assets.find((a) => a.source === "composed");
-  if (!state.tlManual || !assetById(state.tlSelected)) {
-    const target = composed || (cands[0] && cands[0].asset);
-    if (target && target.id !== state.tlSelected) selectTl(target.id, false);
-    else if (!target) { state.tlSelected = null; renderTlPreview(); }
+  // 自动上屏（仅视频 bin）：优先最新合成版本，用户手动选择后不覆盖
+  if (state.tlBinKind === "video") {
+    const composed = state.assets.find((a) => a.source === "composed");
+    if (!state.tlManual || !assetById(state.tlSelected)) {
+      const vc = tlBinList("video");
+      const target = composed || (vc[0] && vc[0].asset);
+      if (target && target.id !== state.tlSelected) selectTl(target.id, false);
+      else if (!target) { state.tlSelected = null; renderTlPreview(); }
+    }
   }
   renderTlTrack();
 }
@@ -830,8 +943,10 @@ function renderTlPreview() {
     $("#tl-title").textContent = "成片 / 镜头预览";
     $("#tl-time").textContent = "00:00.00 / 00:00.00";
     dl.classList.add("hidden");
+    $("#tl-playhead").classList.add("hidden");
     return;
   }
+  if (a.source !== "composed") $("#tl-playhead").classList.add("hidden");
   const url = `/api/assets/${a.id}/file`;
   $("#tl-title").textContent = a.source === "composed" ? "🎬 成片预览" : (a.description || shortId(a.id));
   dl.href = url; dl.classList.remove("hidden");
@@ -839,7 +954,10 @@ function renderTlPreview() {
     : a.kind === "image" ? `<img src="${url}" />` : `<audio src="${url}" controls></audio>`;
   const v = box.querySelector("video");
   if (v) {
-    v.addEventListener("timeupdate", () => { $("#tl-time").textContent = `${fmtT(v.currentTime)} / ${fmtT(v.duration)}`; });
+    v.addEventListener("timeupdate", () => {
+      $("#tl-time").textContent = `${fmtT(v.currentTime)} / ${fmtT(v.duration)}`;
+      updateTlPlayhead(v.currentTime, v.duration, a.source === "composed");
+    });
     v.addEventListener("loadedmetadata", () => { $("#tl-time").textContent = `00:00.00 / ${fmtT(v.duration)}`; });
   } else {
     $("#tl-time").textContent = a.duration_sec ? `00:00.00 / ${fmtT(a.duration_sec)}` : "";
@@ -851,8 +969,15 @@ function renderTlTrack() {
   const sb = state.sb;
   if (!sb || !sb.shots.length) {
     track.classList.remove("editing");
+    $("#tl-tracks").classList.remove("editing");
     bar.classList.add("hidden");
-    track.innerHTML = `<div class="tl-empty-bottom" style="border:none;flex:1"><span class="t">暂无片段</span><span>在故事版视图中生成镜头后可在此查看</span></div>`;
+    $("#tl-subadd").classList.add("hidden");
+    track.innerHTML = `<span class="tl-laneempty">暂无片段 · 在故事版视图生成镜头后可在此查看</span>`;
+    track.ondragover = track.ondragleave = track.ondrop = null;
+    $("#tl-subtrack").innerHTML = `<span class="tl-laneempty">无文字片段</span>`;
+    $("#tl-audiotrack").innerHTML = `<span class="tl-laneempty">无音频片段</span>`;
+    renderTlRuler(0);
+    $("#tl-playhead").classList.add("hidden");
     return;
   }
   if (tlEditable()) {
@@ -860,7 +985,10 @@ function renderTlTrack() {
     return;
   }
   track.classList.remove("editing");
+  $("#tl-tracks").classList.remove("editing");
   bar.classList.add("hidden");
+  $("#tl-subadd").classList.add("hidden");
+  track.ondragover = track.ondragleave = track.ondrop = null;
   const seams = (state.editPlan && state.editPlan.content.seams) || [];
   const total = sb.shots.reduce((t, s) => t + (s.params.duration || 1), 0);
   track.innerHTML = sb.shots.map((s, i) => {
@@ -881,9 +1009,21 @@ function renderTlTrack() {
   track.querySelectorAll(".tl-clip").forEach((el) => {
     el.onclick = () => { if (el.dataset.aid) selectTl(el.dataset.aid, true); };
   });
+  // T1/A1 只读：已存计划的字幕/BGM 以轨道块展示
+  const p = state.editPlan && state.editPlan.storyboard_id === sb.storyboard_id ? state.editPlan.content : null;
+  const rt = tlDisplayTotal();
+  renderTlRuler(rt);
+  const subs = ((p && p.subtitles) || []).slice().sort((a, b) => a.start_sec - b.start_sec);
+  $("#tl-subtrack").innerHTML = subs.length && rt ? subs.map((s, i) => {
+    const vEnd = i < subs.length - 1 ? Math.min(s.end_sec, subs[i + 1].start_sec) : s.end_sec;
+    const l = Math.max(0, Math.min(98, (s.start_sec / rt) * 100));
+    const w = Math.max(2, ((vEnd - s.start_sec) / rt) * 100);
+    return `<div class="tl-sub readonly" style="left:${l}%;width:${w}%" title="${s.start_sec}–${s.end_sec}s"><span class="tx">${esc(s.text)}</span></div>`;
+  }).join("") : `<span class="tl-laneempty">无文字片段</span>`;
+  renderTlAudio();
 }
 
-/* ---------- 时间线手动剪辑（排序/剪切/转场 → 白名单 REST 合成） ---------- */
+/* ---------- 剪辑手动工作台（排序/剪切/转场/字幕/BGM → 白名单 REST 合成） ---------- */
 function tlEditable() {
   const sb = state.sb;
   return !!(sb && sb.shots.length && sb.shots.every((s) => {
@@ -896,6 +1036,20 @@ const tlDur = (idx) => {
   const a = s && s.chosen_asset_id ? assetById(s.chosen_asset_id) : null;
   return (a && a.duration_sec) || (s && s.params.duration) || 0;
 };
+function tlSpansOf(order, trims, seams) {
+  // 成片时间线逐镜区间：xfade 重叠使下一镜起点提前 fade 秒
+  const out = [];
+  let t = 0;
+  order.forEach((idx, pos) => {
+    const tr = trims[idx] || {};
+    const dur = (tr.out_sec ?? tlDur(idx)) - (tr.in_sec || 0);
+    out.push({ pos, idx, start: t, end: t + dur });
+    const sm = seams[pos];
+    t += dur - (sm && sm.transition === "xfade" ? sm.fade_sec || 0 : 0);
+  });
+  return out;
+}
+const tlSpans = () => tlSpansOf(state.tlEdit.order, state.tlEdit.trims, state.tlEdit.seams);
 function ensureTlEdit() {
   const sb = state.sb;
   const sig = sb.storyboard_id + ":" + sb.shots.map((s) => s.chosen_asset_id || "-").join(",");
@@ -904,6 +1058,8 @@ function ensureTlEdit() {
   const trims = {};
   const seams = order.slice(0, -1).map((_, i) => ({ after_idx: i, transition: "cut" }));
   const p = state.editPlan && state.editPlan.storyboard_id === sb.storyboard_id ? state.editPlan.content : null;
+  state.tlSubs = { byPos: {}, custom: [] };
+  state.tlBgm = "";
   if (p) {
     if (Array.isArray(p.order) && [...p.order].sort().join() === [...order].sort().join()) {
       order.splice(0, order.length, ...p.order);
@@ -915,6 +1071,14 @@ function ensureTlEdit() {
           ? { after_idx: sm.after_idx, transition: "xfade", fade_sec: sm.fade_sec || 0.5 }
           : { after_idx: sm.after_idx, transition: "cut" };
       }
+    }
+    state.tlBgm = (p.audio || {}).bgm_asset_id || "";
+    // 已存字幕：区间与逐镜槽吻合的归位，其余进自定义列表
+    const spans = tlSpansOf(order, trims, seams);
+    for (const s of p.subtitles || []) {
+      const hit = spans.find((sp) => Math.abs(sp.start - s.start_sec) < 0.06 && Math.abs(sp.end - s.end_sec) < 0.06);
+      if (hit) state.tlSubs.byPos[hit.pos] = s.text;
+      else state.tlSubs.custom.push({ start_sec: s.start_sec, end_sec: s.end_sec, text: s.text });
     }
   }
   state.tlEdit = { sig, order, trims, seams };
@@ -933,18 +1097,20 @@ function renderTlEditor(track, bar) {
   ensureTlEdit();
   const ed = state.tlEdit;
   track.classList.add("editing");
+  $("#tl-tracks").classList.add("editing");
   bar.classList.remove("hidden");
   $("#tl-total").textContent = `成片时长 ≈ ${tlTotal().toFixed(1)}s`;
+  renderTlRuler(tlTotal());
   const btn = $("#tl-compose");
   btn.disabled = state.tlBusy;
-  btn.textContent = state.tlBusy ? "⏳ 合成中…" : "🎬 合成成片";
+  btn.textContent = state.tlBusy ? "⏳ 合成中…" : "🎬 合成成品";
   track.innerHTML = ed.order.map((idx, pos) => {
     const s = state.sb.shots.find((x) => x.idx === idx);
     const a = assetById(s.chosen_asset_id);
     const dur = tlDur(idx);
     const tr = ed.trims[idx] || {};
     const inS = tr.in_sec || 0, outS = tr.out_sec ?? dur;
-    const clip = `<div class="tl-clip edit ${a.id === state.tlSelected ? "on" : ""}" data-aid="${a.id}" style="flex-grow:${Math.max(6, outS - inS)}" title="${esc(s.prompt)}">
+    const clip = `<div class="tl-clip edit ${a.id === state.tlSelected ? "on" : ""}" data-aid="${a.id}" data-pos="${pos}" style="flex-grow:${Math.max(6, outS - inS)}" title="${esc(s.prompt)}">
       ${a.has_thumb ? `<img loading="lazy" src="/api/assets/${a.id}/file?thumb=true" />` : ""}
       <span>镜${String(idx + 1).padStart(2, "0")} · ${(outS - inS).toFixed(1)}s</span>
       <span class="tl-trim">✂ <input type="number" class="tl-in" data-idx="${idx}" value="${inS.toFixed(1)}" min="0" max="${dur}" step="0.1">–<input type="number" class="tl-out" data-idx="${idx}" value="${outS.toFixed(1)}" min="0" max="${dur}" step="0.1"></span>
@@ -995,6 +1161,190 @@ function renderTlEditor(track, bar) {
       renderTlTrack();
     };
   });
+  renderTlSubs();
+  renderTlAudio();
+  wireTlDnD(track);
+}
+/* T1 文字轨：逐镜字幕块（区间随排序/剪切/转场自动算）+ 自定义区间字幕块，按成片时间线百分比定位 */
+function renderTlSubs() {
+  const box = $("#tl-subtrack");
+  const add = $("#tl-subadd");
+  const ed = state.tlEdit, subs = state.tlSubs;
+  if (!ed || !subs) {
+    add.classList.add("hidden");
+    box.innerHTML = `<span class="tl-laneempty">无文字片段</span>`;
+    return;
+  }
+  add.classList.remove("hidden");
+  const total = Math.max(0.1, tlTotal());
+  const pct = (t) => Math.max(0, Math.min(100, (t / total) * 100));
+  const spans = tlSpans();
+  const chips = spans.map((sp, pos) => {
+    // 块按可见区间平铺（叠化重叠区归后块），烧录区间仍用完整 span
+    const vEnd = pos < spans.length - 1 ? Math.min(sp.end, spans[pos + 1].start) : sp.end;
+    const l = pct(sp.start), w = Math.max(2, pct(vEnd) - l);
+    const text = subs.byPos[pos] || "";
+    return `<div class="tl-sub ${text ? "" : "blank"}" style="left:${l}%;width:${w}%" title="${sp.start.toFixed(1)}–${sp.end.toFixed(1)}s 镜${String(sp.idx + 1).padStart(2, "0")}">
+      <input data-pos="${pos}" placeholder="镜${String(sp.idx + 1).padStart(2, "0")}字幕" value="${esc(text)}">
+      <button class="clr" data-pos="${pos}" title="清空">×</button></div>`;
+  }).join("");
+  const custom = subs.custom.map((c, i) => {
+    const w = Math.max(8, pct(c.end_sec) - pct(c.start_sec));
+    const l = Math.min(pct(c.start_sec), 100 - w);
+    return `<div class="tl-sub custom" style="left:${l}%;width:${w}%">
+      <input class="cs" type="number" step="0.1" min="0" data-ci="${i}" value="${c.start_sec.toFixed(1)}" title="起秒">
+      <input class="ce" type="number" step="0.1" min="0" data-ci="${i}" value="${c.end_sec.toFixed(1)}" title="止秒">
+      <input data-ci="${i}" placeholder="自定义字幕" value="${esc(c.text)}">
+      <button class="del" data-ci="${i}" title="删除">×</button></div>`;
+  }).join("");
+  box.innerHTML = chips + custom;
+  box.querySelectorAll("input[data-pos]").forEach((inp) => {
+    inp.onchange = () => { state.tlSubs.byPos[+inp.dataset.pos] = inp.value; renderTlSubs(); };
+  });
+  box.querySelectorAll(".clr").forEach((b) => {
+    b.onclick = () => { state.tlSubs.byPos[+b.dataset.pos] = ""; renderTlSubs(); };
+  });
+  box.querySelectorAll("input[data-ci]:not(.cs):not(.ce)").forEach((inp) => {
+    inp.onchange = () => { state.tlSubs.custom[+inp.dataset.ci].text = inp.value; };
+  });
+  box.querySelectorAll("input.cs,input.ce").forEach((inp) => {
+    inp.onchange = () => {
+      const c = state.tlSubs.custom[+inp.dataset.ci], tt = tlTotal();
+      const v = Math.max(0, Math.min(parseFloat(inp.value) || 0, tt));
+      if (inp.classList.contains("cs")) c.start_sec = v; else c.end_sec = v;
+      if (c.start_sec >= c.end_sec) { toast("字幕区间非法：入点需小于出点，已重置", "err"); c.start_sec = Math.max(0, tt - 3); c.end_sec = tt; }
+      renderTlSubs();
+    };
+  });
+  box.querySelectorAll(".del").forEach((b) => {
+    b.onclick = () => { state.tlSubs.custom.splice(+b.dataset.ci, 1); renderTlSubs(); };
+  });
+  add.onclick = () => {
+    const tt = tlTotal();
+    state.tlSubs.custom.push({ start_sec: Math.max(0, tt - 3), end_sec: tt, text: "" });
+    renderTlSubs();
+  };
+}
+/* A1 音频轨：BGM 块（可换/可移除）；只读态展示已存计划 */
+function renderTlAudio() {
+  const lane = $("#tl-audiotrack");
+  const audios = state.assets.filter((a) => a.kind === "audio");
+  const opts = audios.map((a) => `<option value="${a.id}">${esc((a.description || shortId(a.id)).slice(0, 18))}</option>`).join("");
+  if (tlEditable() && state.tlEdit) {
+    const a = state.tlBgm ? assetById(state.tlBgm) : null;
+    lane.innerHTML = a
+      ? `<div class="tl-bgmclip">🎵 <span>${esc(a.description || shortId(a.id))}</span>
+        <select id="tl-bgm" title="更换配乐"><option value="">无配乐</option>${opts}</select>
+        <button class="del" id="tl-bgmdel" title="移除配乐">×</button></div>`
+      : `<div class="tl-bgmempty">＋ 添加音频 <select id="tl-bgm"><option value="">选择音频…</option>${opts}</select></div>`;
+    const sel = $("#tl-bgm");
+    sel.value = state.tlBgm || "";
+    sel.onchange = () => { state.tlBgm = sel.value; renderTlAudio(); };
+    const del = $("#tl-bgmdel");
+    if (del) del.onclick = () => { state.tlBgm = ""; renderTlAudio(); };
+    lane.ondragover = (e) => { if (state.tlDragId) { e.preventDefault(); lane.classList.add("drop-hint"); } };
+    lane.ondragleave = (e) => { if (!lane.contains(e.relatedTarget)) lane.classList.remove("drop-hint"); };
+    lane.ondrop = (e) => {
+      e.preventDefault(); lane.classList.remove("drop-hint");
+      const a = assetById(state.tlDragId || "");
+      state.tlDragId = null;
+      if (!a) return;
+      if (a.kind !== "audio") { toast("音频轨只接受音频素材", "err"); return; }
+      state.tlBgm = a.id;
+      renderTlAudio();
+      toast("已设为配乐", "ok");
+    };
+  } else {
+    lane.ondragover = lane.ondragleave = lane.ondrop = null;
+    const p = state.editPlan && state.editPlan.content;
+    const a = p && p.audio && p.audio.bgm_asset_id ? assetById(p.audio.bgm_asset_id) : null;
+    lane.innerHTML = a ? `<div class="tl-bgmclip">🎵 <span>${esc(a.description || shortId(a.id))}</span></div>`
+      : `<span class="tl-laneempty">无音频片段</span>`;
+  }
+}
+function tlDisplayTotal() {
+  if (state.tlEdit && tlEditable()) return tlTotal();
+  const sb = state.sb;
+  if (!sb) return 0;
+  const seams = (state.editPlan && state.editPlan.content.seams) || [];
+  let t = sb.shots.reduce((x, s) => x + (s.params.duration || 1), 0);
+  for (const sm of seams) if (sm.transition === "xfade") t -= sm.fade_sec || 0;
+  return Math.max(0, t);
+}
+/* 时间标尺：按总时长自适应刻度步长 */
+function renderTlRuler(total) {
+  const r = $("#tl-ruler");
+  if (!total) { r.innerHTML = ""; return; }
+  const step = total <= 12 ? 1 : total <= 30 ? 2 : total <= 90 ? 5 : 10;
+  let html = "";
+  for (let t = 0; t <= total + 1e-6; t += step) {
+    const p = (t / total) * 100;
+    html += `<i style="left:${p}%"><b${p > 97 ? ' style="left:auto;right:3px"' : ""}>${t}s</b></i>`;
+  }
+  r.innerHTML = html;
+}
+/* 播放头：成片预览播放时在三轨上同步移动 */
+function updateTlPlayhead(cur, dur, isComposed) {
+  const ph = $("#tl-playhead");
+  const total = tlDisplayTotal();
+  if (!isComposed || !dur || !total) { ph.classList.add("hidden"); return; }
+  ph.classList.remove("hidden");
+  const p = Math.max(0, Math.min(1, cur / dur));
+  ph.style.left = `calc(64px + ${p} * (100% - 64px))`;
+}
+/* 拖拽：bin 素材 → V1 重排/换选片、A1 设配乐 */
+function clearDropHints() {
+  document.querySelectorAll(".tl-lane.drop-hint").forEach((x) => x.classList.remove("drop-hint"));
+}
+function wireTlDnD(track) {
+  track.ondragover = (e) => { if (state.tlDragId) { e.preventDefault(); track.classList.add("drop-hint"); } };
+  track.ondragleave = (e) => { if (!track.contains(e.relatedTarget)) track.classList.remove("drop-hint"); };
+  track.ondrop = async (e) => {
+    e.preventDefault(); track.classList.remove("drop-hint");
+    const a = assetById(state.tlDragId || "");
+    state.tlDragId = null;
+    if (!a) return;
+    if (a.kind !== "video") { toast("视频轨只接受视频素材", "err"); return; }
+    const ed = state.tlEdit;
+    const clipEl = e.target.closest(".tl-clip.edit");
+    const pos = clipEl ? +clipEl.dataset.pos : ed.order.length;
+    const own = state.sb.shots.find((s) => s.chosen_asset_id === a.id);
+    if (own) {
+      // 拖已选片段 = 重排：插到目标块前，拖空白处追加末尾
+      const ord = ed.order, from = ord.indexOf(own.idx);
+      ord.splice(from, 1);
+      const to = Math.max(0, Math.min(from < pos ? pos - 1 : pos, ord.length));
+      ord.splice(to, 0, own.idx);
+      renderTlTrack();
+    } else if (clipEl) {
+      // 拖其他视频到镜头块 = 换选片（旧核查作废，合成闸门会要求重核）
+      const target = state.sb.shots.find((s) => s.idx === ed.order[+clipEl.dataset.pos]);
+      try {
+        await jpost(`/api/shots/${target.id}/select`, { asset_id: a.id });
+        toast("已换选片：旧核查失效，合成前需重新核查", "ok");
+        await refreshWorkspace();
+      } catch (err) { toast(String(err.message || err), "err"); }
+      renderTlTrack();
+    } else {
+      toast("拖到镜头块上可替换该镜选片", "err");
+    }
+  };
+}
+function collectSubs() {
+  const out = [];
+  const subs = state.tlSubs;
+  if (!subs) return out;
+  for (const sp of tlSpans()) {
+    const text = (subs.byPos[sp.pos] || "").trim();
+    if (text) out.push({ start_sec: +sp.start.toFixed(2), end_sec: +sp.end.toFixed(2), text });
+  }
+  for (const c of subs.custom) {
+    const text = (c.text || "").trim();
+    if (text && c.end_sec > c.start_sec) {
+      out.push({ start_sec: +c.start_sec.toFixed(2), end_sec: +c.end_sec.toFixed(2), text });
+    }
+  }
+  return out;
 }
 async function tlCompose() {
   if (state.tlBusy || !tlEditable()) return;
@@ -1008,8 +1358,11 @@ async function tlCompose() {
       const inS = t.in_sec || 0, outS = t.out_sec ?? dur;
       if (inS > 0 || outS < dur - 0.01) trims.push({ shot_idx: idx, in_sec: inS, out_sec: outS });
     }
-    const plan = await jpost(`/api/projects/${state.pid}/edit-plan`,
-      { storyboard_id: sb.storyboard_id, order: ed.order, trims, seams: ed.seams });
+    // 剪辑计划：排序/剪切/逐缝转场/字幕/BGM 一次保存
+    const payload = { storyboard_id: sb.storyboard_id, order: ed.order, trims,
+      seams: ed.seams, subtitles: collectSubs() };
+    if (state.tlBgm) payload.bgm_asset_id = state.tlBgm;
+    const plan = await jpost(`/api/projects/${state.pid}/edit-plan`, payload);
     const doCompose = (force) => fetch(`/api/edit-plans/${plan.edit_plan_id}/compose`, {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ force }),
     });
@@ -1025,7 +1378,7 @@ async function tlCompose() {
       throw new Error(typeof d.detail === "string" ? d.detail : "合成失败");
     }
     const out = await r.json();
-    toast(`成片已合成（${out.shots} 镜）`, "ok");
+    toast(`成品已合成（${out.shots} 镜）`, "ok");
     state.tlManual = false;
     await refreshWorkspace();
     selectTl(out.asset_id, true);
@@ -1150,10 +1503,6 @@ async function uploadAsset(file) {
 
 /* ---------- 初始化 ---------- */
 async function init() {
-  const cfg = await api("/api/config");
-  state.mock = cfg.mock;
-  if (cfg.mock) $("#mock-badge").classList.remove("hidden");
-
   document.querySelectorAll(".tab").forEach((t) => { t.onclick = () => go(t.dataset.view); });
   $("#btn-send").onclick = sendMessage;
   $("#input").addEventListener("keydown", (e) => {
@@ -1180,17 +1529,13 @@ async function init() {
       renderMedia();
     };
   });
-  $("#tl-plan-tab").onclick = () => {
-    state.tlPlanTab = !state.tlPlanTab;
-    document.querySelectorAll(".seg span").forEach((x) => x.classList.toggle("on",
-      state.tlPlanTab ? x.id === "tl-plan-tab" : x.id !== "tl-plan-tab"));
-    renderTimeline();
-  };
-  document.querySelector(".seg span:first-child").onclick = () => {
-    state.tlPlanTab = false;
-    document.querySelectorAll(".seg span").forEach((x) => x.classList.toggle("on", x.id !== "tl-plan-tab"));
-    renderTimeline();
-  };
+  document.querySelectorAll(".tl-kind").forEach((b) => {
+    b.onclick = () => {
+      state.tlBinKind = b.dataset.kind;
+      document.querySelectorAll(".tl-kind").forEach((x) => x.classList.toggle("on", x === b));
+      renderTimeline();
+    };
+  });
   $("#tl-play").onclick = () => {
     const v = $("#tl-preview video") || $("#tl-preview audio");
     if (v) { v.paused ? v.play() : v.pause(); }

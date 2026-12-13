@@ -71,8 +71,11 @@ def stage_of(db, project) -> dict:
                        .order_by(Shot.idx)).all() if sb else []
     plan = db.scalars(select(EditPlan).where(EditPlan.storyboard_id == sb.id)
                       .order_by(EditPlan.created_at.desc()).limit(1)).first() if sb else None
-    composed = db.scalars(select(Asset).where(Asset.project_id == project.id,
-                                              Asset.source == "composed")).first()
+    # S9 只看最新分镜对应的成片（tags 绑 storyboard:<id>）：
+    # 改稿开新分镜后不再粘滞 S9，旧成片不掩盖新产线进度
+    composed = db.scalars(select(Asset).where(
+        Asset.project_id == project.id, Asset.source == "composed",
+        Asset.tags_json.like(f"%storyboard:{sb.id}%"))).first() if sb else None
 
     def st(code, label, nxt):
         return {"stage": code, "label": label, "next": nxt,

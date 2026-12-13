@@ -111,7 +111,7 @@ async def compose_video(ctx, args):
         ctx.db, ctx.project.id, out, "video", source="composed",
         description=args.get("description", f"成片：{sb.spec_json[:60]}"),
         tags=["成片", f"storyboard:{sb.id}"],
-        meta=info,
+        meta={**info, **({"edit_plan_id": plan.id} if plan else {})},
     )
     sb.status = "done"
     ctx.db.flush()

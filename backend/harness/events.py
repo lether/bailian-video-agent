@@ -14,7 +14,10 @@ def push(session_id: str | None, type_: str, payload: dict):
     """仅推 SSE，不落库（用于 token 级高频事件，避免 Trace 膨胀）。"""
     if session_id:
         for q in _subscribers.get(session_id, []):
-            q.put_nowait({"id": None, "type": type_, "payload": payload})
+            try:
+                q.put_nowait({"id": None, "type": type_, "payload": payload})
+            except asyncio.QueueFull:
+                pass  # 极端慢客户端积压：丢弃事件而非让异常冒泡进工具执行路径
 
 
 def emit(db, session_id: str | None, type_: str, payload: dict):

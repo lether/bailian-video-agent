@@ -196,6 +196,11 @@ async def concat_plan(clips: list[dict], seams: list[dict], out: str | Path,
     for s in seams:
         if s.get("transition") == "xfade":
             fades[int(s["after_idx"])] = float(s.get("fade_sec", 0))
+    # 执行层兜底：叠化不得超过相邻两片段较短者（否则 xfade offset 为负直接失败），
+    # 留 0.05s 余量防等长边界；片段过短无法叠化时退化为硬切
+    for i, f in enumerate(fades):
+        if f > 0:
+            fades[i] = max(0.0, min(f, min(durs[i], durs[i + 1]) - 0.05))
     runs: list[list[int]] = [[0]]
     for i, f in enumerate(fades):
         if f > 0:

@@ -154,14 +154,9 @@ async def script_confirm(ctx, args):
     return {"ok": True, "script_id": s.id, "status": s.status}
 
 
-def plan_total(shots, trims: list, seams: list) -> float:
-    """成片总时长估算：逐镜 trim 后时长（无 trim 用 params.duration）减去 xfade 重叠。"""
-    tb = {t.get("shot_idx"): t for t in trims}
-    total = 0.0
-    for s in shots:
-        t = tb.get(s.idx) or {}
-        dur = t.get("out_sec") or jload(s.params_json, {}).get("duration", 0)
-        total += dur - (t.get("in_sec") or 0)
+def plan_total(eff: dict, seams: list) -> float:
+    """成片总时长：逐镜有效时长（trim 后，probe 口径）之和减去 xfade 重叠。"""
+    total = sum(eff.values())
     total -= sum(s.get("fade_sec", 0) for s in seams if s.get("transition") == "xfade")
     return max(0.0, total)
 
@@ -185,14 +180,18 @@ async def edit_plan_create(ctx, args):
     n = len(shots)
     if n < 2:
         return {"error": "镜头数不足 2，无需剪辑计划"}
+    idxs = [s.idx for s in shots]
+    order = args.get("order") or idxs
+    if sorted(order) != sorted(idxs):
+        return {"error": f"order 必须是全部镜头 idx 的排列 {idxs}: {order}"}
     seams = args.get("seams") or []
     expect = set(range(n - 1))
     got = [s.get("after_idx") for s in seams]
     if sorted(got) != sorted(expect):
         return {"error": f"seams 必须覆盖全部 {n - 1} 条缝（after_idx 0..{n - 2}），当前: {got}"}
     for s in seams:
-        if s.get("transition") not in ("cut", "xfade", "match"):
-            return {"error": f"缝 {s.get('after_idx')} transition 非法: {s.get('transition')}"}
+        if s.get("transition") not in ("cut", "xfade"):
+            return {"error": f"缝 {s.get('after_idx')} transition 非法: {s.get('transition')}（仅支持 cut/xfade）"}
         if s["transition"] == "xfade" and not 0 < s.get("fade_sec", 0) <= 1:
             return {"error": f"缝 {s.get('after_idx')} xfade 需 fade_sec ∈ (0, 1]"}
     preset = (args.get("color") or {}).get("preset", "neutral")
@@ -203,22 +202,41 @@ async def edit_plan_create(ctx, args):
         au = ctx.db.get(Asset, audio["bgm_asset_id"])
         if au is None or au.project_id != ctx.project.id or au.kind != "audio":
             return {"error": "配乐素材不存在或不是本项目音频"}
+    # 逐镜 probe 实测时长 + trim 后有效时长（与 UI 保存/执行层同一口径）
+    trims = args.get("trims", [])
     by_idx = {s.idx: s for s in shots}
-    for t in args.get("trims", []):
-        sh = by_idx.get(t.get("shot_idx"))
-        if sh is None or not sh.chosen_asset_id:
-            return {"error": f"trim 镜头 {t.get('shot_idx')} 不存在或尚无产物"}
-        a = ctx.db.get(Asset, sh.chosen_asset_id)
-        dur = await ffmpeg.probe_duration(a.path)
-        if not 0 <= t.get("in_sec", 0) < t.get("out_sec", dur) <= dur + 0.05:
-            return {"error": f"镜{sh.idx} trim 区间非法（素材时长 {dur:.2f}s）: {t}"}
+    tb = {t.get("shot_idx"): t for t in trims}
+    if any(i not in by_idx for i in tb):
+        return {"error": f"trim 镜头不存在: {[i for i in tb if i not in by_idx]}"}
+    eff = {}
+    for s in shots:
+        t = tb.get(s.idx) or {}
+        a = ctx.db.get(Asset, s.chosen_asset_id) if s.chosen_asset_id else None
+        if a is not None and a.kind == "video":
+            # probe 失败/缺失时回退 params.duration，避免 0 时长误拦合法计划
+            dur = await ffmpeg.probe_duration(a.path) or jload(s.params_json, {}).get("duration", 0)
+        else:
+            if t:
+                return {"error": f"trim 镜头 {s.idx} 尚无可用视频产物"}
+            dur = jload(s.params_json, {}).get("duration", 0)
+        if t and not 0 <= t.get("in_sec", 0) < t.get("out_sec", dur) <= dur + 0.05:
+            return {"error": f"镜{s.idx} trim 区间非法（素材时长 {dur:.2f}s）: {t}"}
+        out = t["out_sec"] if t.get("out_sec") is not None else dur
+        eff[s.idx] = out - (t.get("in_sec") or 0)
+    for pos, s in enumerate(seams):
+        if s.get("transition") != "xfade":
+            continue
+        left, right = eff[order[pos]], eff[order[pos + 1]]
+        if s.get("fade_sec", 0) > min(left, right):
+            return {"error": f"缝 {pos + 1} 叠化 {s['fade_sec']}s 超过相邻片段时长"
+                             f"（左 {left:.2f}s / 右 {right:.2f}s），请缩短叠化或加长片段"}
     subs = args.get("subtitles") or []
     if subs:
-        err = validate_subtitles(subs, plan_total(shots, args.get("trims", []), seams))
+        err = validate_subtitles(subs, plan_total(eff, seams))
         if err:
             return {"error": err}
     plan = EditPlan(project_id=ctx.project.id, storyboard_id=sb.id,
-                    content_json=jdump({"seams": seams, "trims": args.get("trims", []),
+                    content_json=jdump({"order": order, "seams": seams, "trims": trims,
                                         "subtitles": subs,
                                         "color": {"preset": preset}, "audio": audio}))
     ctx.db.add(plan)
@@ -313,12 +331,15 @@ registry.register(
     script_confirm,
 )
 registry.register(
-    "edit_plan_create", "S8 剪辑计划：逐缝转场 seams（after_idx/transition=cut|xfade|match/fade_sec/reason，"
-    "引用 review_continuity 裁决）、每镜裁剪 trims（shot_idx/in_sec/out_sec）、"
+    "edit_plan_create", "S8 剪辑计划：成片顺序 order（镜头 idx 排列，缺省按分镜序）、"
+    "逐缝转场 seams（after_idx 按成片位置/transition=cut|xfade/fade_sec/reason，"
+    "引用 review_continuity 裁决；叠化时长不得超过相邻两片段较短者）、每镜裁剪 trims（shot_idx/in_sec/out_sec）、"
     "字幕 subtitles（start_sec/end_sec/text，成片时间线）、统一调色 color.preset、"
     "声音 audio（bgm_asset_id/jcut_sec）。compose_video 的执行依据。",
     {"type": "object", "properties": {
         "storyboard_id": {"type": "string"},
+        "order": {"type": "array", "items": {"type": "integer"},
+                  "description": "成片镜头顺序（全部镜头 idx 的排列），缺省按分镜序"},
         "seams": {"type": "array", "items": {"type": "object"}},
         "trims": {"type": "array", "items": {"type": "object"}},
         "subtitles": {"type": "array", "items": {"type": "object"},

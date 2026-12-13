@@ -9,6 +9,7 @@ const state = {
   mediaKind: "", assetQuery: "", tlSelected: null, tlManual: false, tlBinKind: "video",
   tlEdit: null, tlBusy: false, tlSubs: null, tlBgm: "", tlDragId: null, storyDirty: false, storyBid: null, storyAdd: null,
   tlZoom: null, tlUndo: [], tlRedo: [], tlSeek: 0, tlDragClip: null,
+  tlDirty: false, tlColor: "neutral", tlJcut: 0, tlPointerDrag: false, tlPendingRender: false, tlPendingUndo: null,
   storySel: 0, storyWork: null,
   streamEl: null, lastTrace: null, gateEl: null, refreshTimer: null, workerEls: {},
 };
@@ -43,6 +44,8 @@ function toast(text, kind = "") {
 }
 
 const assetById = (id) => state.assets.find((a) => a.id === id);
+// 播放头映射只认最新成片：预览旧版成片时不与当前时间线错位联动
+const latestComposedId = () => { const c = state.assets.find((a) => a.source === "composed"); return c ? c.id : null; };
 const assetName = (id) => {
   const a = assetById(id);
   return a ? (a.description || shortId(id)) : shortId(id);
@@ -303,8 +306,10 @@ function connectSSE() {
   es.addEventListener("tool_result", (e) => {
     const d = JSON.parse(e.data);
     const tr = state.lastTrace;
-    const isErr = d.result && d.result.error;
-    if (tr) traceStep(tr, `${isErr ? "✖" : "✔"} ${esc(d.name)} <span>${esc(JSON.stringify(d.result).slice(0, 110))}</span>`, isErr ? "err" : "ok");
+    // 后端 result 是 JSON 字符串：与历史视图同一判错口径，避免失败工具恒显绿✔
+    const isErr = typeof d.result === "string" ? d.result.includes('"error"') : !!(d.result && d.result.error);
+    const preview = typeof d.result === "string" ? d.result : JSON.stringify(d.result);
+    if (tr) traceStep(tr, `${isErr ? "✖" : "✔"} ${esc(d.name)} <span>${esc(String(preview).slice(0, 110))}</span>`, isErr ? "err" : "ok");
     if (ARTIFACT_TOOLS.has(d.name)) scheduleRefresh();
   });
   es.addEventListener("message_done", (e) => {
@@ -343,10 +348,19 @@ function connectSSE() {
     if (state.gateEl) { state.gateEl.remove(); state.gateEl = null; }
     updateBadges();
   });
+  let opened = false;
+  es.onopen = () => {
+    // 断线重连：无 Last-Event-ID 补发机制，主动全量拉历史+闸门+工作台兜底断线期间缺口
+    if (opened) { renderHistory(); scheduleRefresh(); }
+    opened = true;
+  };
   es.onerror = () => { /* EventSource 自动重连 */ };
 }
 
 /* ---------- 发送 ---------- */
+function renderAttachList() {
+  $("#attach-list").innerHTML = state.attachments.map((f) => `<span>📎 ${esc(f.name)}</span>`).join("");
+}
 async function sendMessage() {
   const text = $("#input").value.trim();
   if ((!text && !state.attachments.length) || !state.sid) return;
@@ -357,11 +371,12 @@ async function sendMessage() {
   }
   const fd = new FormData();
   fd.append("text", text);
+  const sentText = text, sentAtt = state.attachments;
   for (const f of state.attachments) fd.append("files", f);
   addUser(text + (state.attachments.length ? `\n📎 ${state.attachments.map((f) => f.name).join(", ")}` : ""));
   $("#input").value = "";
   state.attachments = [];
-  $("#attach-list").innerHTML = "";
+  renderAttachList();
   try {
     await api(`/api/sessions/${state.sid}/messages`, { method: "POST", body: fd });
     if (interrupt) toast("已插话：Agent 会在当前步骤结束后优先响应你的指令", "ok");
@@ -370,6 +385,10 @@ async function sendMessage() {
       state.busy = false;
       $("#btn-send").disabled = false;
     }
+    // 发送失败：回填文字与附件，可直接重发
+    if (!$("#input").value) $("#input").value = sentText;
+    state.attachments = sentAtt;
+    renderAttachList();
     toast("发送失败：" + err.message, "err");
   }
 }
@@ -382,6 +401,15 @@ function sendAgent(text) {
 }
 
 /* ---------- 工作台数据刷新（全量投影） ---------- */
+/* SSE 刷新不得打断进行中的拖拽/输入：跳过重建，交互结束后补渲染 */
+function tlInteracting() {
+  if (state.tlDragId != null || state.tlDragClip != null || state.tlPointerDrag) return true;
+  const ae = document.activeElement;
+  return !!(ae && ae.closest && ae.closest("#tl-tracks") && ["INPUT", "SELECT", "TEXTAREA"].includes(ae.tagName));
+}
+function maybeFlushTlRender() {
+  if (state.tlPendingRender && !tlInteracting()) { state.tlPendingRender = false; renderTimeline(); }
+}
 function scheduleRefresh() {
   clearTimeout(state.refreshTimer);
   state.refreshTimer = setTimeout(refreshWorkspace, 250);
@@ -601,7 +629,10 @@ function renderScript() {
   }
   const c = s.content || {};
   const beats = c.beats || [];
+  // 陈旧角标：剧本已确认但故事又回到草稿 → 提示重走确认链
+  const storyStale = s.status === "confirmed" && state.brief && state.brief.status !== "confirmed";
   tb.innerHTML = `<span class="chip ${s.status === "confirmed" ? "ok" : ""}">剧本 ${s.status === "confirmed" ? "已确认" : "草稿"}</span>
+    ${storyStale ? `<span class="chip warn">故事已改 · 剧本待更新</span>` : ""}
     <span>${beats.length} 节拍 · ${c.total_duration_sec || "?"}s</span><span class="spacer"></span>` +
     (s.status !== "confirmed" ? `<button class="gbtn pri" id="btn-confirm-script">✓ 确认剧本</button>` : "");
   let t = 0;
@@ -805,8 +836,10 @@ function renderBoard() {
     return;
   }
   const done = sb.shots.filter((s) => s.status === "done").length;
+  // 陈旧角标：分镜已确认但上游故事/剧本又回到草稿 → 提示重走确认链
+  const staleUp = sb.status !== "draft" && ((state.brief && state.brief.status !== "confirmed") || (state.script && state.script.status !== "confirmed"));
   const bar = `<div class="sb-bar"><b>${esc(sb.title || "分镜")} v${sb.version}</b>
-    <span class="pstat ${sb.status === "draft" ? "draft" : "ok"}">${sb.status === "draft" ? "草稿" : "已确认"}</span>
+    <span class="pstat ${sb.status === "draft" ? "draft" : staleUp ? "warn" : "ok"}">${sb.status === "draft" ? "草稿" : staleUp ? "已确认 · 上游已改" : "已确认"}</span>
     <span>${done}/${sb.shots.length} 完成 · 预估 ${yuan(sb.est_total_cents)}</span><span class="spacer"></span>
     ${sb.status === "draft" ? `<button class="gbtn pri" id="btn-confirm-sb">✓ 确认分镜</button>` : ""}</div>`;
   const rows = sb.shots.map((s, i) => {
@@ -877,7 +910,9 @@ function tlBinList(kind) {
     // 合成版本倒序版本号在前，其次镜头选片，其余视频素材兜底
     const composed = state.assets.filter((a) => a.source === "composed");
     composed.forEach((a, i) => {
-      out.push({ asset: a, label: `成片 v${composed.length - i}`, sub: `${(a.duration_sec || 0).toFixed(1)}s · 合成产物` });
+      // 成片版本绑剪辑计划：非最新计划的成片标注旧时间线，预览旧版不误导
+      const stale = a.edit_plan_id && state.editPlan && a.edit_plan_id !== state.editPlan.edit_plan_id;
+      out.push({ asset: a, label: `成片 v${composed.length - i}`, sub: `${(a.duration_sec || 0).toFixed(1)}s · 合成产物${stale ? " · 旧时间线" : ""}` });
       used.add(a.id);
     });
     if (state.sb) for (const s of state.sb.shots) {
@@ -900,6 +935,7 @@ function tlBinList(kind) {
   return out;
 }
 function renderTimeline() {
+  if (tlInteracting()) { state.tlPendingRender = true; return; }
   const left = $("#tl-left-body");
   const cands = tlBinList(state.tlBinKind);
   if (!cands.length) {
@@ -917,7 +953,7 @@ function renderTimeline() {
         e.dataTransfer.effectAllowed = "copyMove";
         el.classList.add("dragging");
       };
-      el.ondragend = () => { state.tlDragId = null; el.classList.remove("dragging"); clearDropHints(); };
+      el.ondragend = () => { state.tlDragId = null; el.classList.remove("dragging"); clearDropHints(); maybeFlushTlRender(); };
     });
   }
   // 自动上屏（仅视频 bin）：优先最新合成版本，用户手动选择后不覆盖
@@ -959,7 +995,7 @@ function renderTlPreview() {
   if (v) {
     v.addEventListener("timeupdate", () => {
       $("#tl-time").textContent = `${fmtT(v.currentTime)} / ${fmtT(v.duration)}`;
-      updateTlPlayhead(v.currentTime, v.duration, a.source === "composed");
+      updateTlPlayhead(v.currentTime, v.duration, a.id === latestComposedId());
     });
     v.addEventListener("loadedmetadata", () => { $("#tl-time").textContent = `00:00.00 / ${fmtT(v.duration)}`; });
   } else {
@@ -1027,16 +1063,29 @@ function tlZoomFit() {
   renderTlTrack();
   $("#tl-scroll").scrollLeft = 0;
 }
-/* 撤销/重做：order/trims/seams/字幕/BGM 全量快照栈（cap 50） */
+/* 撤销/重做：order/trims/seams/字幕/BGM 全量快照栈（cap 50）；
+   pushUndo 先挂起，渲染时确认状态真变了才入栈，避免空操作占一步撤销 */
 function tlSnapshot() {
   const ed = state.tlEdit;
   return JSON.stringify({ order: ed.order, trims: ed.trims, seams: ed.seams, subs: state.tlSubs, bgm: state.tlBgm });
 }
 function pushUndo() {
   if (!state.tlEdit) return;
-  state.tlUndo.push(tlSnapshot());
-  if (state.tlUndo.length > 50) state.tlUndo.shift();
-  state.tlRedo.length = 0;
+  state.tlPendingUndo = tlSnapshot();
+}
+function flushPendingUndo() {
+  if (state.tlPendingUndo == null || !state.tlEdit) return;
+  if (state.tlPendingUndo !== tlSnapshot()) {
+    state.tlUndo.push(state.tlPendingUndo);
+    if (state.tlUndo.length > 50) state.tlUndo.shift();
+    state.tlRedo.length = 0;
+    state.tlDirty = true;
+    // 入栈发生在渲染末尾：立即同步脏态与撤销按钮，避免 DOM 滞后一拍
+    $("#tl-undo").disabled = !state.tlUndo.length;
+    $("#tl-redo").disabled = !state.tlRedo.length;
+    $("#tl-dirty").classList.toggle("hidden", !state.tlDirty);
+  }
+  state.tlPendingUndo = null;
 }
 function tlRestore(snap) {
   const d = JSON.parse(snap);
@@ -1050,6 +1099,11 @@ const tlDur = (idx) => {
   const s = state.sb.shots.find((x) => x.idx === idx);
   const a = s && s.chosen_asset_id ? assetById(s.chosen_asset_id) : null;
   return (a && a.duration_sec) || (s && s.params.duration) || 0;
+};
+/* 逐镜有效时长（trim 后）：缝叠化校验与后端同一口径 */
+const effOf = (idx) => {
+  const tr = (state.tlEdit && state.tlEdit.trims[idx]) || {};
+  return (tr.out_sec ?? tlDur(idx)) - (tr.in_sec || 0);
 };
 function tlSpansOf(order, trims, seams) {
   // 成片时间线逐镜区间：xfade 重叠使下一镜起点提前 fade 秒
@@ -1069,13 +1123,33 @@ function ensureTlEdit() {
   const sb = state.sb;
   const sig = sb.storyboard_id + ":" + sb.shots.map((s) => s.chosen_asset_id || "-").join(",");
   if (state.tlEdit && state.tlEdit.sig === sig) return;
-  state.tlUndo = []; state.tlRedo = [];
+  const chosen = {};
+  sb.shots.forEach((s) => { chosen[s.idx] = s.chosen_asset_id || "-"; });
   const order = sb.shots.map((s) => s.idx);
   const trims = {};
   const seams = order.slice(0, -1).map((_, i) => ({ after_idx: i, transition: "cut" }));
   const p = state.editPlan && state.editPlan.storyboard_id === sb.storyboard_id ? state.editPlan.content : null;
-  state.tlSubs = { byPos: {}, custom: [] };
+  // 同分镜换选片（拖拽替换/重新生成）：保留排序/转场/字幕/BGM，仅重置变更镜头的剪切，
+  // 不静默丢弃未保存编辑；跨分镜才全量重建
+  const prev = state.tlEdit && state.tlEdit.sig.split(":")[0] === sb.storyboard_id ? state.tlEdit : null;
+  if (prev) {
+    const prevChosen = prev.chosen || {};
+    const changed = sb.shots.filter((s) => (prevChosen[s.idx] || "-") !== chosen[s.idx]).map((s) => s.idx);
+    if ([...prev.order].sort().join() === [...order].sort().join()) order.splice(0, order.length, ...prev.order);
+    Object.assign(trims, prev.trims);
+    for (const idx of changed) delete trims[idx]; // 新素材时长不同，旧 trim 天然失效
+    if (prev.seams.length === seams.length) seams.splice(0, seams.length, ...prev.seams);
+    // 旧快照含旧素材剪切，保留会恢复出非法区间；主编辑已保留，撤销栈重置
+    state.tlUndo = []; state.tlRedo = []; state.tlPendingUndo = null;
+    state.tlEdit = { sig, order, trims, seams, chosen };
+    if (changed.length) toast(`镜 ${changed.map((i) => i + 1).join("、")} 选片已更新：该镜剪切已重置，其余编辑保留`, "ok");
+    return;
+  }
+  state.tlUndo = []; state.tlRedo = []; state.tlPendingUndo = null;
+  state.tlSubs = { byIdx: {}, custom: [] };
   state.tlBgm = "";
+  state.tlColor = "neutral"; state.tlJcut = 0;
+  state.tlDirty = false;
   if (p) {
     if (Array.isArray(p.order) && [...p.order].sort().join() === [...order].sort().join()) {
       order.splice(0, order.length, ...p.order);
@@ -1089,15 +1163,18 @@ function ensureTlEdit() {
       }
     }
     state.tlBgm = (p.audio || {}).bgm_asset_id || "";
-    // 已存字幕：区间与逐镜槽吻合的归位，其余进自定义列表
+    // Agent 计划的调色/J-cut 只读透传，保存时不得静默抹掉
+    state.tlColor = (p.color || {}).preset || "neutral";
+    state.tlJcut = (p.audio || {}).jcut_sec || 0;
+    // 已存字幕：区间与逐镜槽吻合的归位（按镜头 idx 键控，重排后字幕跟随镜头），其余进自定义列表
     const spans = tlSpansOf(order, trims, seams);
     for (const s of p.subtitles || []) {
       const hit = spans.find((sp) => Math.abs(sp.start - s.start_sec) < 0.06 && Math.abs(sp.end - s.end_sec) < 0.06);
-      if (hit) state.tlSubs.byPos[hit.pos] = s.text;
+      if (hit) state.tlSubs.byIdx[hit.idx] = s.text;
       else state.tlSubs.custom.push({ start_sec: s.start_sec, end_sec: s.end_sec, text: s.text });
     }
   }
-  state.tlEdit = { sig, order, trims, seams };
+  state.tlEdit = { sig, order, trims, seams, chosen };
 }
 function tlTotal() {
   const ed = state.tlEdit;
@@ -1122,6 +1199,12 @@ function renderTlEditor() {
   $("#tl-zoomval").textContent = `${Math.round(zoom)}px/s`;
   $("#tl-undo").disabled = !state.tlUndo.length;
   $("#tl-redo").disabled = !state.tlRedo.length;
+  // 脏态可视化：未保存改动时点亮标记，建立用户对编辑态的信任
+  $("#tl-dirty").classList.toggle("hidden", !state.tlDirty);
+  $("#tl-extras").textContent = [
+    state.tlColor !== "neutral" ? `调色 ${state.tlColor}` : "",
+    state.tlJcut ? `J-cut ${state.tlJcut}s` : "",
+  ].filter(Boolean).join(" · ");
   const ready = tlReady(), missing = tlMissing();
   const btn = $("#tl-compose");
   btn.disabled = state.tlBusy || !ready;
@@ -1138,6 +1221,7 @@ function renderTlEditor() {
     const dur = tlDur(idx);
     const tr = ed.trims[idx] || {};
     const inS = tr.in_sec || 0, outS = tr.out_sec ?? dur;
+    const known = !!(a && a.duration_sec); // 时长未知（meta 缺失/探测失败）：禁用精确剪切防后端 probe 口径 400
     const left = sp.start * zoom, w = Math.max(12, (sp.end - sp.start) * zoom);
     const narrow = w < 120 ? "narrow" : "";
     const label = `镜${String(idx + 1).padStart(2, "0")}`;
@@ -1152,22 +1236,24 @@ function renderTlEditor() {
       style="left:${left}px;width:${w}px" title="${esc(s.prompt)}">
       ${a.has_thumb ? `<img loading="lazy" src="/api/assets/${a.id}/file?thumb=true" draggable="false" />` : ""}
       <span class="lb">${label} · ${(outS - inS).toFixed(1)}s</span>
-      <span class="tl-trim">✂ <input type="number" class="tl-in" data-idx="${idx}" value="${inS.toFixed(1)}" min="0" max="${dur}" step="0.1">–<input type="number" class="tl-out" data-idx="${idx}" value="${outS.toFixed(1)}" min="0" max="${dur}" step="0.1"></span>
+      <span class="tl-trim">✂ <input type="number" class="tl-in" data-idx="${idx}" value="${inS.toFixed(1)}" min="0" max="${dur}" step="0.1" ${known ? "" : "disabled title=素材时长未知，精确剪切不可用"}>–<input type="number" class="tl-out" data-idx="${idx}" value="${outS.toFixed(1)}" min="0" max="${dur}" step="0.1" ${known ? "" : "disabled"}></span>
       <span class="tl-move"><button class="tl-left" data-pos="${pos}" ${pos === 0 ? "disabled" : ""}>◀</button><button class="tl-right" data-pos="${pos}" ${pos === ed.order.length - 1 ? "disabled" : ""}>▶</button></span>
-      <i class="tl-th tl-thl" data-idx="${idx}" data-side="in" title="拖动改入点"></i><i class="tl-th tl-thr" data-idx="${idx}" data-side="out" title="拖动改出点"></i></div>`;
+      ${known ? `<i class="tl-th tl-thl" data-idx="${idx}" data-side="in" title="拖动改入点"></i><i class="tl-th tl-thr" data-idx="${idx}" data-side="out" title="拖动改出点"></i>` : ""}</div>`;
   }
-  // 缝控件悬浮在边界上方；叠化重叠区用斜纹覆盖层可视化
+  // 缝控件悬浮在边界上方；叠化重叠区用斜纹覆盖层可视化；超相邻片段时长的叠化档置灰
   spans.forEach((sp, pos) => {
     if (pos >= spans.length - 1) return;
     const sm = ed.seams[pos];
     const xf = sm.transition === "xfade";
     const bx = (xf ? (sp.end + spans[pos + 1].start) / 2 : sp.end) * zoom;
     const v = xf ? `xfade:${sm.fade_sec}` : "cut";
-    html += `<span class="tl-seam" style="left:${bx}px"><select class="tl-trans" data-pos="${pos}" title="转场">
+    const minAdj = Math.min(effOf(sp.idx), effOf(spans[pos + 1].idx));
+    const bad = xf && sm.fade_sec > minAdj;
+    html += `<span class="tl-seam" style="left:${bx}px"><select class="tl-trans ${bad ? "bad" : ""}" data-pos="${pos}" title="${bad ? "叠化超过相邻片段时长，请缩短叠化或加长片段" : "转场"}">
       <option value="cut" ${v === "cut" ? "selected" : ""}>硬切</option>
-      <option value="xfade:0.5" ${v === "xfade:0.5" ? "selected" : ""}>叠化.5s</option>
-      <option value="xfade:1" ${v === "xfade:1" ? "selected" : ""}>叠化1s</option></select></span>`;
-    if (xf) html += `<i class="tl-xfade" style="left:${spans[pos + 1].start * zoom}px;width:${(sm.fade_sec || 0) * zoom}px"></i>`;
+      <option value="xfade:0.5" ${v === "xfade:0.5" ? "selected" : ""} ${minAdj < 0.5 ? "disabled" : ""}>叠化.5s</option>
+      <option value="xfade:1" ${v === "xfade:1" ? "selected" : ""} ${minAdj < 1 ? "disabled" : ""}>叠化1s</option></select></span>`;
+    if (xf) html += `<i class="tl-xfade" data-pos="${pos}" style="left:${spans[pos + 1].start * zoom}px;width:${(sm.fade_sec || 0) * zoom}px"></i>`;
   });
   track.innerHTML = html;
   track.querySelectorAll(".tl-clip.edit").forEach((el) => {
@@ -1181,7 +1267,7 @@ function renderTlEditor() {
       e.dataTransfer.effectAllowed = "move";
       el.classList.add("dragging");
     };
-    el.ondragend = () => { state.tlDragClip = null; el.classList.remove("dragging"); $("#tl-insert").classList.add("hidden"); };
+    el.ondragend = () => { state.tlDragClip = null; el.classList.remove("dragging"); $("#tl-insert").classList.add("hidden"); maybeFlushTlRender(); };
   });
   track.querySelectorAll(".tl-in,.tl-out").forEach((inp) => {
     inp.onchange = () => {
@@ -1221,8 +1307,10 @@ function renderTlEditor() {
   wireTlDnD(track);
   wireTlRuler();
   renderTlPlayhead();
+  flushPendingUndo();
 }
-/* 剪切拖柄：pointer 拖动实时改入/出点（0.1s 吸附，片段至少留 0.2s） */
+/* 剪切拖柄：pointer 拖动实时改入/出点（0.1s 吸附，片段至少留 0.2s）；
+   拖动中缝徽章/叠化纹/T1/标尺/总时长实时跟随，不等松手 */
 function wireTrimHandle(h) {
   h.onpointerdown = (e) => {
     e.preventDefault(); e.stopPropagation();
@@ -1231,10 +1319,13 @@ function wireTrimHandle(h) {
     const tr = state.tlEdit.trims[idx] || (state.tlEdit.trims[idx] = { in_sec: 0, out_sec: dur });
     const origIn = tr.in_sec || 0, origOut = tr.out_sec ?? dur;
     const startX = e.clientX, zoom = tlZoomPx();
+    const wasFit = !state.tlZoom;
+    state.tlZoom = zoom; // 锁定缩放：拖动中总时长变化不改变 px/s，各轨刻度一致
     const clip = h.closest(".tl-clip"), track = $("#tl-track");
     const label = clip.querySelector(".lb");
     let moved = false;
     clip.draggable = false; // 避免与 HTML5 拖拽排序冲突
+    state.tlPointerDrag = true; // SSE 刷新跳过重建，保住 pointer capture
     h.classList.add("active");
     try { h.setPointerCapture(e.pointerId); } catch {}
     const mv = (ev) => {
@@ -1253,16 +1344,34 @@ function wireTrimHandle(h) {
         el.style.left = sp.start * zoom + "px";
         el.style.width = Math.max(12, (sp.end - sp.start) * zoom) + "px";
       });
+      // 缝徽章/叠化纹跟随边界；总时长/标尺/T1 同步重算（独立容器，不影响 V1 capture）
+      track.querySelectorAll(".tl-seam").forEach((el) => {
+        const p2 = +el.querySelector("select").dataset.pos;
+        const sm2 = state.tlEdit.seams[p2];
+        const bx = (sm2.transition === "xfade" ? (sps[p2].end + sps[p2 + 1].start) / 2 : sps[p2].end) * zoom;
+        el.style.left = bx + "px";
+      });
+      track.querySelectorAll(".tl-xfade").forEach((el) => {
+        const p2 = +el.dataset.pos, sm2 = state.tlEdit.seams[p2];
+        el.style.left = sps[p2 + 1].start * zoom + "px";
+        el.style.width = (sm2.fade_sec || 0) * zoom + "px";
+      });
+      $("#tl-total").textContent = `成片时长 ≈ ${tlTotal().toFixed(1)}s`;
+      renderTlRuler(Math.max(0.1, tlTotal()));
+      renderTlSubs();
       if (label) label.textContent = `镜${String(idx + 1).padStart(2, "0")} · ${(no - ni).toFixed(1)}s`;
       const tin = clip.querySelector(".tl-in"), tout = clip.querySelector(".tl-out");
       if (tin) tin.value = ni.toFixed(1);
       if (tout) tout.value = no.toFixed(1);
     };
     const up = () => {
+      state.tlPointerDrag = false;
+      if (wasFit) state.tlZoom = null;
       h.classList.remove("active");
       clip.draggable = true;
       h.onpointermove = h.onpointerup = h.onpointercancel = null;
       if (moved) renderTlTrack();
+      maybeFlushTlRender();
     };
     h.onpointermove = mv; h.onpointerup = up; h.onpointercancel = up;
   };
@@ -1279,34 +1388,43 @@ function renderTlSubs() {
   }
   add.classList.remove("hidden");
   const total = Math.max(0.1, tlTotal());
+  // 总时长收缩（trim/重排/加大叠化）时把自定义块拉回成片时间线，避免保存/合成被 400 阻断
+  for (const c of subs.custom) {
+    const wasOut = c.end_sec > total + 0.01 || c.start_sec >= total - 0.2;
+    if (wasOut) {
+      c.end_sec = +Math.min(c.end_sec, total).toFixed(2);
+      c.start_sec = +Math.max(0, Math.min(c.start_sec, c.end_sec - 0.2)).toFixed(2);
+    }
+    c.clamped = wasOut;
+  }
   const zoom = tlZoomPx();
   const spans = tlSpans();
   const chips = spans.map((sp, pos) => {
-    // 块按可见区间平铺（叠化重叠区归后块），烧录区间仍用完整 span
+    // 块按可见区间平铺（叠化重叠区归后块），烧录区间仍用完整 span；字幕按镜头 idx 键控，重排跟随镜头
     const vEnd = pos < spans.length - 1 ? Math.min(sp.end, spans[pos + 1].start) : sp.end;
     const l = sp.start * zoom, w = Math.max(26, (vEnd - sp.start) * zoom);
-    const text = subs.byPos[pos] || "";
+    const text = subs.byIdx[sp.idx] || "";
     return `<div class="tl-sub ${text ? "" : "blank"}" style="left:${l}px;width:${w}px" title="${sp.start.toFixed(1)}–${sp.end.toFixed(1)}s 镜${String(sp.idx + 1).padStart(2, "0")}">
-      <input data-pos="${pos}" placeholder="镜${String(sp.idx + 1).padStart(2, "0")}字幕" value="${esc(text)}">
-      <button class="clr" data-pos="${pos}" title="清空">×</button></div>`;
+      <input data-idx="${sp.idx}" maxlength="200" placeholder="镜${String(sp.idx + 1).padStart(2, "0")}字幕" value="${esc(text)}">
+      <button class="clr" data-idx="${sp.idx}" title="清空">×</button></div>`;
   }).join("");
   const custom = subs.custom.map((c, i) => {
     const l = c.start_sec * zoom, w = Math.max(34, (c.end_sec - c.start_sec) * zoom);
-    return `<div class="tl-sub custom" data-ci="${i}" style="left:${l}px;width:${w}px" title="${c.start_sec.toFixed(1)}–${c.end_sec.toFixed(1)}s · 拖动移动 / 拉边缘改区间">
+    return `<div class="tl-sub custom ${c.clamped ? "clamped" : ""}" data-ci="${i}" style="left:${l}px;width:${w}px" title="${c.start_sec.toFixed(1)}–${c.end_sec.toFixed(1)}s${c.clamped ? " · 已随成片时长拉回" : ""} · 拖动移动 / 拉边缘改区间">
       <i class="tl-sh shl" data-ci="${i}" data-side="s"></i>
-      <input data-ci="${i}" placeholder="自定义字幕" value="${esc(c.text)}">
+      <input data-ci="${i}" maxlength="200" placeholder="自定义字幕" value="${esc(c.text)}">
       <button class="del" data-ci="${i}" title="删除">×</button>
       <i class="tl-sh shr" data-ci="${i}" data-side="e"></i></div>`;
   }).join("");
   box.innerHTML = chips + custom;
-  box.querySelectorAll("input[data-pos]").forEach((inp) => {
-    inp.onchange = () => { pushUndo(); state.tlSubs.byPos[+inp.dataset.pos] = inp.value; renderTlSubs(); };
+  box.querySelectorAll("input[data-idx]").forEach((inp) => {
+    inp.onchange = () => { pushUndo(); state.tlSubs.byIdx[+inp.dataset.idx] = inp.value; renderTlSubs(); };
   });
   box.querySelectorAll(".clr").forEach((b) => {
-    b.onclick = () => { pushUndo(); state.tlSubs.byPos[+b.dataset.pos] = ""; renderTlSubs(); };
+    b.onclick = () => { pushUndo(); state.tlSubs.byIdx[+b.dataset.idx] = ""; renderTlSubs(); };
   });
   box.querySelectorAll("input[data-ci]").forEach((inp) => {
-    inp.onchange = () => { pushUndo(); state.tlSubs.custom[+inp.dataset.ci].text = inp.value; };
+    inp.onchange = () => { pushUndo(); state.tlSubs.custom[+inp.dataset.ci].text = inp.value; renderTlSubs(); };
   });
   box.querySelectorAll(".del").forEach((b) => {
     b.onclick = () => { pushUndo(); state.tlSubs.custom.splice(+b.dataset.ci, 1); renderTlSubs(); };
@@ -1321,6 +1439,7 @@ function renderTlSubs() {
       let moved = false;
       try { el.setPointerCapture(e.pointerId); } catch {}
       el.classList.add("grabbing");
+      state.tlPointerDrag = true;
       const mv = (ev) => {
         const d = (ev.clientX - startX) / zoom;
         const ns = Math.round(Math.max(0, Math.min(total - dur, orig + d)) * 10) / 10;
@@ -1331,9 +1450,11 @@ function renderTlSubs() {
         el.title = `${c.start_sec.toFixed(1)}–${c.end_sec.toFixed(1)}s · 拖动移动 / 拉边缘改区间`;
       };
       const up = () => {
+        state.tlPointerDrag = false;
         el.classList.remove("grabbing");
         el.onpointermove = el.onpointerup = el.onpointercancel = null;
         if (moved) renderTlSubs();
+        maybeFlushTlRender();
       };
       el.onpointermove = mv; el.onpointerup = up; el.onpointercancel = up;
     };
@@ -1346,6 +1467,7 @@ function renderTlSubs() {
       const startX = e.clientX, origS = c.start_sec, origE = c.end_sec;
       let moved = false;
       h.classList.add("active");
+      state.tlPointerDrag = true;
       try { h.setPointerCapture(e.pointerId); } catch {}
       const mv = (ev) => {
         const d = (ev.clientX - startX) / zoom;
@@ -1362,9 +1484,11 @@ function renderTlSubs() {
         el.title = `${ns.toFixed(1)}–${ne.toFixed(1)}s · 拖动移动 / 拉边缘改区间`;
       };
       const up = () => {
+        state.tlPointerDrag = false;
         h.classList.remove("active");
         h.onpointermove = h.onpointerup = h.onpointercancel = null;
         if (moved) renderTlSubs();
+        maybeFlushTlRender();
       };
       h.onpointermove = mv; h.onpointerup = up; h.onpointercancel = up;
     };
@@ -1388,6 +1512,7 @@ function renderTlSubs() {
     const inp = box.querySelector(`.tl-sub.custom[data-ci="${subs.custom.length - 1}"] input`);
     if (inp) inp.focus();
   };
+  flushPendingUndo();
 }
 /* A1 音频轨：BGM 块（可换/可移除/拖入音频），宽度随时间线缩放 */
 function renderTlAudio() {
@@ -1407,6 +1532,7 @@ function renderTlAudio() {
     sel.onchange = () => { pushUndo(); state.tlBgm = sel.value; renderTlAudio(); };
     const del = $("#tl-bgmdel");
     if (del) del.onclick = () => { pushUndo(); state.tlBgm = ""; renderTlAudio(); };
+    flushPendingUndo();
     lane.ondragover = (e) => { if (state.tlDragId) { e.preventDefault(); lane.classList.add("drop-hint"); } };
     lane.ondragleave = (e) => { if (!lane.contains(e.relatedTarget)) lane.classList.remove("drop-hint"); };
     lane.ondrop = (e) => {
@@ -1469,7 +1595,7 @@ function tlSeekTo(clientX) {
   const t = Math.max(0, Math.min(total, (clientX - rect.left) / tlZoomPx()));
   state.tlSeek = t;
   const v = $("#tl-preview video"), a = assetById(state.tlSelected);
-  if (v && a && a.source === "composed" && v.duration) v.currentTime = (t / Math.max(0.1, total)) * v.duration;
+  if (v && a && a.id === latestComposedId() && v.duration) v.currentTime = (t / Math.max(0.1, total)) * v.duration;
   renderTlPlayhead();
 }
 function wireTlRuler() {
@@ -1566,14 +1692,17 @@ function collectSubs() {
   const out = [];
   const subs = state.tlSubs;
   if (!subs) return out;
+  const total = tlTotal();
   for (const sp of tlSpans()) {
-    const text = (subs.byPos[sp.pos] || "").trim();
-    if (text) out.push({ start_sec: +sp.start.toFixed(2), end_sec: +sp.end.toFixed(2), text });
+    const text = (subs.byIdx[sp.idx] || "").trim();
+    if (text) out.push({ start_sec: +sp.start.toFixed(2), end_sec: +Math.min(sp.end, total).toFixed(2), text });
   }
   for (const c of subs.custom) {
     const text = (c.text || "").trim();
-    if (text && c.end_sec > c.start_sec) {
-      out.push({ start_sec: +c.start_sec.toFixed(2), end_sec: +c.end_sec.toFixed(2), text });
+    // 提交前再 clamp 一次：不依赖渲染路径，越界块不阻断合成
+    const end = Math.min(c.end_sec, total), start = Math.min(c.start_sec, end - 0.2);
+    if (text && start >= 0 && end > start) {
+      out.push({ start_sec: +start.toFixed(2), end_sec: +end.toFixed(2), text });
     }
   }
   return out;
@@ -1581,6 +1710,16 @@ function collectSubs() {
 async function tlCompose() {
   if (state.tlBusy || !tlReady()) return;
   const ed = state.tlEdit, sb = state.sb;
+  // 叠化预校验：给可操作提示，而非后端 400/ffmpeg 500 原文
+  for (let pos = 0; pos < ed.seams.length; pos++) {
+    const sm = ed.seams[pos];
+    if (sm.transition !== "xfade") continue;
+    const l = effOf(ed.order[pos]), r = effOf(ed.order[pos + 1]);
+    if (sm.fade_sec > Math.min(l, r)) {
+      toast(`缝 ${pos + 1} 叠化 ${sm.fade_sec}s 超过相邻片段时长（左 ${l.toFixed(1)}s / 右 ${r.toFixed(1)}s），请缩短叠化或加长片段`, "err");
+      return;
+    }
+  }
   state.tlBusy = true;
   renderTlTrack();
   try {
@@ -1590,9 +1729,10 @@ async function tlCompose() {
       const inS = t.in_sec || 0, outS = t.out_sec ?? dur;
       if (inS > 0 || outS < dur - 0.01) trims.push({ shot_idx: idx, in_sec: inS, out_sec: outS });
     }
-    // 剪辑计划：排序/剪切/逐缝转场/字幕/BGM 一次保存
+    // 剪辑计划：排序/剪切/逐缝转场/字幕/BGM 一次保存；Agent 计划的调色/J-cut 透传不丢弃
     const payload = { storyboard_id: sb.storyboard_id, order: ed.order, trims,
-      seams: ed.seams, subtitles: collectSubs() };
+      seams: ed.seams, subtitles: collectSubs(),
+      color_preset: state.tlColor, jcut_sec: state.tlJcut };
     if (state.tlBgm) payload.bgm_asset_id = state.tlBgm;
     const plan = await jpost(`/api/projects/${state.pid}/edit-plan`, payload);
     const doCompose = (force) => fetch(`/api/edit-plans/${plan.edit_plan_id}/compose`, {
@@ -1603,7 +1743,11 @@ async function tlCompose() {
       const d = (await r.json()).detail || {};
       if (d.blocked_shots && confirm(`镜头 ${d.blocked_shots.map((i) => i + 1).join("、")} 尚未通过核查，仍要强制合成吗？`)) {
         r = await doCompose(true);
-      } else { return; }
+      } else {
+        // 无 blocked_shots 的 409（配乐不存在/order 非法等）不得静默失败
+        if (!d.blocked_shots) toast(typeof d === "string" ? d : (d.error || "合成被拒绝"), "err");
+        return;
+      }
     }
     if (!r.ok) {
       const d = await r.json().catch(() => ({}));
@@ -1611,6 +1755,7 @@ async function tlCompose() {
     }
     const out = await r.json();
     toast(`成品已合成（${out.shots} 镜）`, "ok");
+    state.tlDirty = false;
     state.tlManual = false;
     state.tlSeek = 0;
     await refreshWorkspace();
@@ -1665,7 +1810,7 @@ async function openLedger() {
       <td>${yuan(e.est_cents)}</td><td>${yuan(e.actual_cents)}</td></tr>`).join("");
     $("#preview-body").innerHTML = `<div class="ledger">
       <div class="sum">已花费 <b>${yuan(l.spent_cents)}</b>${l.budget_cents ? ` / 预算 ${yuan(l.budget_cents)}` : " · 不限预算"} · ${entries.length} 笔</div>
-      ${rows ? `<table><thead><tr><th>时间</th><th>模型</th><th>规格</th><th>预估</th><th>实际</th></tr></thead><tbody>${rows}</tbody></table>`
+      ${rows ? `<table><thead><tr><th>时间</th><th>模型</th><th>规格</th><th>预估</th><th>结算（按预估）</th></tr></thead><tbody>${rows}</tbody></table>`
         : `<div class="hint">暂无花费记录</div>`}
     </div>`;
     $("#preview-modal").classList.remove("hidden");
@@ -1703,6 +1848,10 @@ async function switchSession(sid) {
   $("#session-select").value = sid;
   state.busy = false;
   state.tlSelected = null; state.tlManual = false; state.tlSeek = 0;
+  // 切会话清空剪辑工作态：编辑/撤销栈/脏标记不跨会话串台
+  state.tlEdit = null; state.tlSubs = null; state.tlBgm = ""; state.tlZoom = null;
+  state.tlUndo = []; state.tlRedo = []; state.tlPendingUndo = null; state.tlDirty = false;
+  state.tlColor = "neutral"; state.tlJcut = 0;
   await renderHistory();
   connectSSE();
 }
@@ -1710,7 +1859,12 @@ async function newProject() {
   const name = prompt("项目名称：", "新项目");
   if (!name) return;
   const budgetYuan = prompt("预算（元，留空不限）：", "20");
-  const budget_cents = budgetYuan ? Math.round(parseFloat(budgetYuan) * 100) : null;
+  let budget_cents = null;
+  if (budgetYuan && budgetYuan.trim()) {
+    const bv = parseFloat(budgetYuan);
+    if (!isFinite(bv) || bv < 0) { toast("预算需为非负数字", "err"); return; }
+    budget_cents = Math.round(bv * 100);
+  }
   const p = await jpost("/api/projects", { name, budget_cents });
   await loadProjects(p.project_id);
   toast("项目已创建", "ok");
@@ -1749,8 +1903,10 @@ async function init() {
   $("#project-select").onchange = (e) => selectProject(e.target.value);
   $("#session-select").onchange = (e) => switchSession(e.target.value);
   $("#attach-input").onchange = (e) => {
-    state.attachments = Array.from(e.target.files);
-    $("#attach-list").innerHTML = state.attachments.map((f) => `<span>📎 ${esc(f.name)}</span>`).join("");
+    // 追加而非覆盖：多次选择文件不丢已选附件
+    state.attachments = state.attachments.concat(Array.from(e.target.files));
+    e.target.value = "";
+    renderAttachList();
   };
   $("#btn-upload").onclick = () => $("#upload-input").click();
   $("#upload-input").onchange = (e) => { for (const f of e.target.files) uploadAsset(f); e.target.value = ""; };
@@ -1789,9 +1945,16 @@ async function init() {
   window.addEventListener("resize", () => {
     if (!state.tlZoom && $("#v-timeline").classList.contains("on")) renderTlTrack();
   });
+  // 轨道内输入框失焦后补刷挂起的时间线重绘（M2 防打断的收尾）
+  $("#tl-tracks").addEventListener("focusout", () => setTimeout(maybeFlushTlRender, 0));
+  // Escape 关闭预览/账本弹层
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !$("#preview-modal").classList.contains("hidden")) closePreview();
+  });
   // 剪辑视图快捷键：空格播放/暂停 · ←→ seek(Shift±5s) · +-缩放 · 0适配 · Ctrl+Z/Y 撤销重做
   document.addEventListener("keydown", (e) => {
     if (!$("#v-timeline").classList.contains("on")) return;
+    if (!$("#preview-modal").classList.contains("hidden")) return; // 弹层打开时不抢快捷键
     const tag = (e.target.tagName || "").toLowerCase();
     if (["input", "textarea", "select"].includes(tag) || e.target.isContentEditable) return;
     const mod = e.ctrlKey || e.metaKey;
@@ -1805,7 +1968,7 @@ async function init() {
       const total = tlDisplayTotal();
       state.tlSeek = Math.max(0, Math.min(total, (state.tlSeek || 0) + d));
       const v = $("#tl-preview video"), a = assetById(state.tlSelected);
-      if (v && a && a.source === "composed" && v.duration) v.currentTime = (state.tlSeek / Math.max(0.1, total)) * v.duration;
+      if (v && a && a.id === latestComposedId() && v.duration) v.currentTime = (state.tlSeek / Math.max(0.1, total)) * v.duration;
       renderTlPlayhead();
       return;
     }

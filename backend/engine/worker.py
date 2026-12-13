@@ -98,10 +98,23 @@ class TaskEngine:
                         await self._download(db, t)
                 except Exception as e:  # 单任务异常不影响其他任务
                     log.exception("task %s 处理异常", tid)
-                    t.status = FAILED
-                    t.error_code = "ENGINE"
-                    t.error_msg = str(e)[:500]
-                    self._notify(db, t)
+                    db.refresh(t)  # await 期间可能已被外部取消
+                    if t.status in TERMINAL:
+                        continue
+                    params = jload(t.params_json)
+                    retries = params.get("_tick_retry", 0) + 1
+                    if (t.provider_task_id or t.status == QUEUED) and retries < 5:
+                        # 瞬时异常（DB 锁/网络抖动）：退避重试而非永久失败；
+                        # 已提交平台的任务必须保持跟踪，否则平台侧继续跑继续计费但本地不再收产物
+                        params["_tick_retry"] = retries
+                        t.params_json = jdump(params)
+                        t.error_code, t.error_msg = "ENGINE", str(e)[:500]
+                        t.next_poll_at = time.time() + _backoff(min(retries, 3))
+                    else:
+                        t.status = FAILED
+                        t.error_code = "ENGINE"
+                        t.error_msg = str(e)[:500]
+                        self._notify(db, t)
         self._flush_wakes()
 
     def _flush_wakes(self):
@@ -119,10 +132,13 @@ class TaskEngine:
             t.status = POLLING
             return
         t.status = SUBMITTING
-        db.flush()
+        db.commit()  # 立即释放写锁：不持写事务跨平台提交 await，否则期间取消会被 SQLite 锁拒
         try:
             result = await generation.submit(t.kind, t.model_id, jload(t.params_json))
         except ProviderError as e:
+            db.refresh(t)
+            if t.status in TERMINAL:  # 提交期间已被取消：不再写状态
+                return
             t.attempt += 1
             t.error_code, t.error_msg = e.code, e.message[:500]
             if e.retryable and t.attempt < config.SUBMIT_RETRY:
@@ -132,8 +148,12 @@ class TaskEngine:
                 t.status = CONTENT_BLOCKED if e.code == CONTENT_BLOCKED else FAILED
                 self._notify(db, t)
             return
+        db.refresh(t)  # 重查状态：await 期间取消可能已落库，内存旧对象不能覆写 CANCELLED
         t.provider_task_id = result["provider_task_id"]
         t.submitted_at = time.time()
+        if t.status in TERMINAL:
+            # 提交期间被取消：平台任务 id 仍落库供追溯，但不复活任务、不跟踪产物
+            return
         t.error_code = t.error_msg = None
         if result["urls"]:  # 同步协议直接产出
             params = jload(t.params_json)
@@ -156,12 +176,18 @@ class TaskEngine:
         try:
             r = await generation.poll(t.kind, t.provider_task_id)
         except ProviderError as e:
+            db.refresh(t)
+            if t.status in TERMINAL:
+                return
             if e.retryable:
                 t.next_poll_at = time.time() + _backoff(1)
             else:
                 t.status = FAILED
                 t.error_code, t.error_msg = e.code, e.message[:500]
                 self._notify(db, t)
+            return
+        db.refresh(t)
+        if t.status in TERMINAL:  # 轮询期间被外部取消：放弃写回，防任务复活
             return
         if r["status"] == "SUCCEEDED":
             params = jload(t.params_json)
@@ -199,6 +225,9 @@ class TaskEngine:
                 )
                 assets.append(a)
         except Exception as e:
+            db.refresh(t)
+            if t.status in TERMINAL:
+                return
             retries = params.get("_dl_retry", 0) + 1
             params["_dl_retry"] = retries
             t.params_json = jdump(params)
@@ -211,6 +240,9 @@ class TaskEngine:
                 t.next_poll_at = time.time() + _backoff(retries)
             return
 
+        db.refresh(t)
+        if t.status in TERMINAL:  # 下载期间被外部取消：产物文件已落盘保留，但不复活任务、不计费
+            return
         t.result_asset_id = assets[0].id
         t.cost_actual_cents = t.cost_est_cents  # 按注册表公式计费，实际以账单为准
         t.status = ARCHIVED

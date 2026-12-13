@@ -33,6 +33,8 @@ log = logging.getLogger("bv.api")
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
+    if ffmpeg.find_cjk_font() is None:
+        log.warning("未找到 CJK 字体：字幕烧录将在合成末段失败，请安装 Noto Sans CJK / 文泉驿")
     await engine.start()
     yield
     await engine.stop()
@@ -68,6 +70,8 @@ class UiEditPlanIn(BaseModel):
     seams: list[dict] = []
     subtitles: list[dict] = []
     bgm_asset_id: Optional[str] = None
+    color_preset: Optional[str] = None   # Agent 计划调色透传（UI 不暴露编辑，保存不得静默丢弃）
+    jcut_sec: Optional[float] = None     # Agent 计划 J-cut 透传
 
 
 class UiComposeIn(BaseModel):
@@ -156,6 +160,37 @@ def create_session(pid: str, body: SessionIn):
         return {"session_id": s.id}
 
 
+# ---------- 上传共用校验（聊天附件与素材上传同一口径） ----------
+_UPLOAD_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".mp4", ".mov", ".webm", ".mp3", ".wav", ".m4a"}
+_UPLOAD_MAX = 200 * 1024 * 1024
+
+
+async def _save_upload(db, pid: str, f: UploadFile, description: str):
+    """扩展名白名单 + 200MB 上限 + 流式落盘（不全量读进内存）。"""
+    ext = Path(f.filename or "file").suffix.lower()
+    if ext not in _UPLOAD_EXTS:
+        raise HTTPException(400, f"不支持的文件类型: {ext}")
+    kind = "video" if ext in (".mp4", ".mov", ".webm") else \
+           "audio" if ext in (".mp3", ".wav", ".m4a") else "image"
+    dest = config.ASSETS_DIR / pid / f"upload_{uuid.uuid4().hex}{ext}"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    size = 0
+    try:
+        with dest.open("wb") as out:
+            while True:
+                chunk = await f.read(1 << 20)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if size > _UPLOAD_MAX:
+                    raise HTTPException(400, "文件超过 200MB")
+                out.write(chunk)
+    except Exception:
+        dest.unlink(missing_ok=True)
+        raise
+    return archive.register_local(db, pid, dest, kind, description=description)
+
+
 @app.post("/api/sessions/{sid}/messages")
 async def post_message(sid: str, text: str = Form(""), files: Optional[list[UploadFile]] = File(None)):
     """发消息触发 Loop（异步执行，进度走 SSE）。支持附件上传入库。"""
@@ -167,15 +202,8 @@ async def post_message(sid: str, text: str = Form(""), files: Optional[list[Uplo
             raise HTTPException(409, "会话有待确认事项，请先调用确认接口")
         parts = [text or ""]
         for f in files or []:
-            ext = Path(f.filename or "file").suffix.lower()
-            kind = "video" if ext in (".mp4", ".mov", ".webm") else \
-                   "audio" if ext in (".mp3", ".wav", ".m4a") else "image"
-            dest = config.ASSETS_DIR / s.project_id / f"upload_{uuid.uuid4().hex}{ext}"
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(await f.read())
-            a = archive.register_local(db, s.project_id, dest, kind,
-                                       description=f"用户上传: {f.filename}")
-            parts.append(f"[附件已入库 asset_id={a.id} kind={kind} 文件名={f.filename}]")
+            a = await _save_upload(db, s.project_id, f, f"用户上传: {f.filename}")
+            parts.append(f"[附件已入库 asset_id={a.id} kind={a.kind} 文件名={f.filename}]")
         user_text = "\n".join(p for p in parts if p)
         if not user_text.strip():
             raise HTTPException(400, "消息为空")
@@ -282,6 +310,7 @@ def list_assets(pid: str, kind: Optional[str] = None):
                         "has_thumb": bool(a.thumb_path),
                         "duration_sec": meta.get("duration_sec"),
                         "width": meta.get("width"), "height": meta.get("height"),
+                        "edit_plan_id": meta.get("edit_plan_id"),
                         "created_at": a.created_at})
         return out
 
@@ -291,19 +320,8 @@ async def upload_asset(pid: str, file: UploadFile, description: str = ""):
     with session_scope() as db:
         if db.get(Project, pid) is None:
             raise HTTPException(404, "项目不存在")
-        ext = Path(file.filename or "file").suffix.lower()
-        if ext not in (".jpg", ".jpeg", ".png", ".webp", ".mp4", ".mov", ".webm", ".mp3", ".wav", ".m4a"):
-            raise HTTPException(400, f"不支持的文件类型: {ext}")
-        data = await file.read()
-        if len(data) > 200 * 1024 * 1024:
-            raise HTTPException(400, "文件超过 200MB")
-        kind = "video" if ext in (".mp4", ".mov", ".webm") else \
-               "audio" if ext in (".mp3", ".wav", ".m4a") else "image"
-        dest = config.ASSETS_DIR / pid / f"upload_{uuid.uuid4().hex}{ext}"
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(data)
-        a = archive.register_local(db, pid, dest, kind, description=description or f"上传: {file.filename}")
-        return {"asset_id": a.id, "kind": kind}
+        a = await _save_upload(db, pid, file, description or f"上传: {file.filename}")
+        return {"asset_id": a.id, "kind": a.kind}
 
 
 @app.get("/api/assets/{aid}/file")
@@ -315,6 +333,9 @@ def asset_file(aid: str, thumb: bool = False):
         path = a.thumb_path if thumb and a.thumb_path else a.path
     if not Path(path).exists():
         raise HTTPException(410, "文件已丢失")
+    if Path(path).suffix.lower() not in _UPLOAD_EXTS:
+        # 非媒体类型（历史数据/未知扩展名）：强制下载，防 html/svg 同源渲染存储型 XSS
+        return FileResponse(path, media_type="application/octet-stream", filename=Path(path).name)
     return FileResponse(path)
 
 
@@ -339,8 +360,11 @@ def cancel_task(tid: str):
             raise HTTPException(404, "任务不存在")
         if t.status in TERMINAL:
             raise HTTPException(409, f"任务已是终态 {t.status}")
+        submitted = bool(t.provider_task_id)
         t.status = CANCELLED
-        return {"ok": True}
+        return {"ok": True,
+                "note": "任务已提交平台：取消仅停止本地跟踪，平台侧生成与费用仍会产生"
+                        if submitted else "任务尚未提交，已取消，不产生费用"}
 
 
 @app.get("/api/projects/{pid}/storyboards")
@@ -498,6 +522,8 @@ def ui_select_shot(shot_id: str, body: UiSelectIn):
         if shot is None:
             raise HTTPException(404, "镜头不存在")
         sb = db.get(Storyboard, shot.storyboard_id)
+        if sb is None:
+            raise HTTPException(404, "镜头所属分镜不存在")
         a = db.get(Asset, body.asset_id)
         if a is None or a.project_id != sb.project_id or a.kind != "video":
             raise HTTPException(400, "候选素材不存在或不是本项目视频")
@@ -551,23 +577,33 @@ async def save_ui_edit_plan(pid: str, body: UiEditPlanIn):
             if sm["transition"] == "xfade" and not 0 < sm.get("fade_sec", 0) <= 1:
                 raise HTTPException(400, f"xfade 需 fade_sec ∈ (0, 1]: {sm}")
         durs = {}
+        for s in shots:
+            # probe 失败/缺失时回退 params.duration，避免 0 时长误拦合法计划
+            durs[s.idx] = await ffmpeg.probe_duration(by_idx[s.idx].path) \
+                or jload(s.params_json, {}).get("duration", 0)
+        tb = {t["shot_idx"]: t for t in body.trims}
         for t in body.trims:
-            a = by_idx.get(t.get("shot_idx"))
-            if a is None:
+            if t.get("shot_idx") not in by_idx:
                 raise HTTPException(400, f"trim 镜头不存在: {t}")
-            dur = await ffmpeg.probe_duration(a.path)
-            durs[t["shot_idx"]] = dur
+            dur = durs[t["shot_idx"]]
             if not 0 <= t.get("in_sec", 0) < t.get("out_sec", dur) <= dur + 0.05:
                 raise HTTPException(400, f"镜{t['shot_idx']} trim 区间非法（素材时长 {dur:.2f}s）")
+        # 逐镜有效时长（trim 后）：缝校验与字幕总时长共用同一口径
+        eff = {}
+        for s in shots:
+            t = tb.get(s.idx) or {}
+            out = t["out_sec"] if t.get("out_sec") is not None else durs[s.idx]
+            eff[s.idx] = out - (t.get("in_sec") or 0)
+        for pos, sm in enumerate(body.seams):
+            if sm["transition"] != "xfade":
+                continue
+            left, right = eff[body.order[pos]], eff[body.order[pos + 1]]
+            if sm.get("fade_sec", 0) > min(left, right):
+                raise HTTPException(400, f"缝 {pos + 1} 叠化 {sm['fade_sec']}s 超过相邻片段时长"
+                                         f"（左 {left:.2f}s / 右 {right:.2f}s），请缩短叠化或加长片段")
         if body.subtitles:
             from .tools.pipeline import validate_subtitles
-            tb = {t["shot_idx"]: t for t in body.trims}
-            total = 0.0
-            for s in shots:
-                a = by_idx[s.idx]
-                dur = durs.get(s.idx) or await ffmpeg.probe_duration(a.path)
-                t = tb.get(s.idx) or {}
-                total += (t.get("out_sec") or dur) - (t.get("in_sec") or 0)
+            total = sum(eff.values())
             total -= sum(sm.get("fade_sec", 0) for sm in body.seams if sm["transition"] == "xfade")
             err = validate_subtitles(body.subtitles, total)
             if err:
@@ -578,10 +614,19 @@ async def save_ui_edit_plan(pid: str, body: UiEditPlanIn):
             if au is None or au.project_id != pid or au.kind != "audio":
                 raise HTTPException(400, "配乐素材不存在或不是本项目音频")
             audio["bgm_asset_id"] = body.bgm_asset_id
+        # 调色/J-cut 透传：UI 不暴露编辑，但 Agent 计划的设计不得被保存静默抹掉
+        from .tools.pipeline import COLOR_PRESETS
+        preset = body.color_preset or "neutral"
+        if preset not in COLOR_PRESETS:
+            raise HTTPException(400, f"color.preset 非法: {preset}，可选 {list(COLOR_PRESETS)}")
+        if body.jcut_sec is not None:
+            if not 0 <= body.jcut_sec <= 2:
+                raise HTTPException(400, "jcut_sec 需 ∈ [0, 2]")
+            audio["jcut_sec"] = body.jcut_sec
         plan = EditPlan(project_id=pid, storyboard_id=sb.id,
                         content_json=jdump({"order": body.order, "seams": body.seams,
                                             "trims": body.trims, "subtitles": body.subtitles,
-                                            "color": {"preset": "neutral"},
+                                            "color": {"preset": preset},
                                             "audio": audio, "source": "ui"}))
         db.add(plan)
         db.flush()
@@ -608,10 +653,10 @@ async def ui_compose(plan_id: str, body: UiComposeIn):
             raise HTTPException(500, f"合成失败: {e}")
         if r.get("error"):
             raise HTTPException(409, r)
-        sess = db.scalars(select(Session).where(Session.project_id == project.id)
-                          .order_by(Session.created_at.desc()).limit(1)).first()
-        events.emit(db, sess.id if sess else None, "asset_created",
-                    {"asset_id": r["asset_id"], "source": "composed"})
+        # 广播到项目全部会话：在旧会话操作剪辑台也能收到产物事件
+        for sess in db.scalars(select(Session).where(Session.project_id == project.id)).all():
+            events.emit(db, sess.id, "asset_created",
+                        {"asset_id": r["asset_id"], "source": "composed"})
         return r
 
 

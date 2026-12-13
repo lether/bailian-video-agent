@@ -1,13 +1,20 @@
 ---
 name: screenwriting-craft
-description: 编剧三模式（故事转剧本/剧本扩写/剧本直达）创作工艺：短剧改编铁则（动作优先/台词≤15字/冲突密度/强钩子）/台词正反例/伏笔与运镜提示/manifest 身份锁/自检清单/改稿纪律与防偏移
+description: 编剧三模式（故事转剧本/剧本扩写/剧本直达）创作工艺：短剧改编铁则（动作优先/台词≤15字/冲突密度/强钩子）/台词正反例/16品类打法/运镜词库与预兆引入链/manifest 身份锁/审核评级/改稿纪律与防偏移
 ---
 
 # 剧本创作 Skill
 
 加载时机：screenwriter Worker 接到 S2 剧本 / 剧本扩写 / 剧本改稿任务时。
 分工：文字故事创作与故事扩写见 story-craft（story-writer Worker）；产线地图与闸门见 longform-pipeline；分镜切镜见 storyboard-craft；本 Skill 只管剧本层。
-工艺来源：novel-to-drama 短剧改编法则（高密度/强情绪/强钩子）+ 剧本节拍工艺。
+工艺来源：有机融合 novel-to-drama 短剧改编法则（高密度/强情绪/强钩子）+ 剧本节拍工艺，
+参考层已消化重写为项目原生文件（映射 beats/manifest/shot_hints schema）；原包留存 .agents/skills/ 仅供溯源。
+
+## 参考文件使用指引（L3，load_skill(name="screenwriting-craft", ref="references/…")）
+- references/adaptation-core.md — 改编核心法则：黄金法则→beats 落位/情绪递进配速/伏笔五类型/情绪放大/避坑清单（改编/扩写前必读）
+- references/genre-playbooks.md — 16 品类打法手册：速查矩阵+开篇法则/爽点设计/人设/钩子/禁忌（按 brief 题材选读对应小节）
+- references/camera-hints.md — shot_hints 运镜词库：基础运镜/跟拍几何/预兆引入链拆拍/接缝技巧/钩子爽点配置（写 shot_hints 前查词库）
+- references/review-checklist.md — 审核清单：格式红线字段校验/七维度权重/S-D 评级处置（自检修订轮与 reviewer 用）
 
 ## 三种任务模式（先判定接的是哪种）
 1. **故事转剧本**（S2 主路径）：brief 已确认 → script_create 据故事改编节拍。改编铁则见下。

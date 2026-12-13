@@ -7,7 +7,16 @@ description: 分镜双入口（剧本转分镜/小说转分镜）工艺：段落
 
 加载时机：storyboarder Worker 接到 S4 分镜 / S5 提示词优化任务时。
 分工：产线地图与闸门见 longform-pipeline；提示词写法见 wan-video-prompting；一致性原理与逐缝裁决表见 long-video-consistency。
-工艺来源：产线拆镜纪律 + xiaoshuojubenzhuanfenjing 转分镜语法（景别/运镜/氛围映射/时长参考/特征卡）融合。
+工艺来源：产线拆镜纪律 + 有机融合 xiaoshuojubenzhuanfenjing 转分镜语法（景别/运镜/氛围映射/时长参考/特征卡），
+参考层与模板已消化重写为项目原生文件（映射 storyboard_create schema 与 DB 资产链）；原包留存 .agents/skills/ 仅供溯源。
+
+## 参考文件使用指引（L3，load_skill(name="storyboard-craft", ref="…")）
+- references/shot-grammar.md — 切镜语法：景别代码对照/运镜关键词/段落拆镜规则/prompt 七段自查/画面运动分工/容错（切镜前必读）
+- references/relay-contracts.md — 接力契约：同源一致性四规则/原包字段对齐表/小说入口主线覆盖核对/编剧接力参考（双入口衔接时读）
+- templates/script-template.md — script_create 载荷示例（beats/manifest，理解上游剧本结构用）
+- templates/storyboard-template.md — storyboard_create 载荷示例 + 人读分镜表 + 落库自检
+- templates/character-card-template.md — 角色/场景特征卡工艺与定妆照变体示例（核对身份锁用）
+- 原包 scripts/extract_storyboard.py 为文件批处理脚本，本项目 Worker 无 shell 执行能力未搬入，需要时查 .agents/skills/ 原包
 
 ## 两种入口（先判定接的是哪种）
 1. **剧本转分镜**（主路径）：script 已确认 → 按 beats 切镜。

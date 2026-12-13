@@ -1,0 +1,56 @@
+"""Skills 三层渐进式披露回归：L1 摘要 / L2 全文+资源索引 / L3 ref 按需加载与路径防护。"""
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from backend.harness import skills
+from backend.tools import registry
+
+
+def _call(name, args):
+    return {"id": "call-1", "name": name, "arguments": json.dumps(args, ensure_ascii=False)}
+
+
+def test_l1_summary_stays_thin():
+    s = skills.summary()
+    assert "story-craft" in s and "screenwriting-craft" in s
+    assert "死区判定" not in s                            # 正文不进 L1
+
+
+def test_l2_appends_ref_index():
+    text = skills.load("story-craft")
+    assert "参考文件" in text
+    assert "references/chapter-craft.md" in text         # 索引含相对路径
+    assert "references/ideation.md" in text
+    refs = skills.list_refs("storyboard-craft")
+    assert "references/shot-grammar.md" in refs
+    assert "templates/storyboard-template.md" in refs    # templates 也在 L3
+    plain = skills.load("bailian-pitfalls")
+    assert "参考文件（L3" not in plain                    # 无资源不附索引
+
+
+def test_l3_load_ref_digest():
+    text = skills.load("screenwriting-craft", ref="references/adaptation-core.md")
+    assert "短剧" in text
+    assert "消化自" in text                               # 有机融合：消化重写非照抄
+    assert "script_create" in text
+
+
+def test_l3_rejects_traversal_and_missing():
+    with pytest.raises(KeyError):
+        skills.load("story-craft", ref="../bailian-pitfalls/SKILL.md")
+    with pytest.raises(KeyError):
+        skills.load("story-craft", ref="references/nope.md")
+
+
+async def test_load_skill_tool_ref(db, session, project):
+    r = await registry.dispatch(db, session, _call("load_skill", {
+        "name": "story-craft", "ref": "references/chapter-craft.md"}))
+    assert "content" in r and "消化自" in r["content"]
+    r = await registry.dispatch(db, session, _call("load_skill", {
+        "name": "story-craft", "ref": "../../etc/passwd"}))
+    assert "error" in r
+    r = await registry.dispatch(db, session, _call("load_skill", {"name": "story-craft"}))
+    assert "参考文件" in r["content"]                     # 不传 ref 走 L2

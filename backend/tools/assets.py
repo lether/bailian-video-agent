@@ -48,7 +48,7 @@ async def asset_tag(ctx, args):
 
 async def load_skill(ctx, args):
     try:
-        return {"name": args["name"], "content": skills.load(args["name"])}
+        return {"name": args["name"], "content": skills.load(args["name"], args.get("ref"))}
     except KeyError as e:
         return {"error": str(e)}
 
@@ -77,7 +77,11 @@ registry.register(
     asset_tag,
 )
 registry.register(
-    "load_skill", "按需加载领域 Skill 全文（万相提示词规范/分镜工艺/百炼防坑/长视频一致性）。",
-    {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]},
+    "load_skill", "按需加载领域 Skill（三层披露）：不传 ref 返回 SKILL.md 全文+参考文件索引；"
+    "传 ref=相对路径（如 references/xxx.md）加载单个参考文件/模板，索引见全文末尾。",
+    {"type": "object", "properties": {
+        "name": {"type": "string"},
+        "ref": {"type": "string", "description": "可选，参考文件相对路径（见 SKILL.md 末尾索引）"},
+    }, "required": ["name"]},
     load_skill,
 )

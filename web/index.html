@@ -165,25 +165,34 @@
               </div>
               <div class="tl-editbar hidden" id="tl-editbar">
                 <span class="tc" id="tl-total"></span>
+                <button class="gbtn icobtn" id="tl-undo" title="撤销 (Ctrl+Z)">↩</button>
+                <button class="gbtn icobtn" id="tl-redo" title="重做 (Ctrl+Y)">↪</button>
                 <span class="spacer"></span>
-                <span class="tc hint">◀▶ 排序 · ✂ 剪切 · 缝上选转场 · T1 字幕 · A1 配乐</span>
-                <button class="gbtn pri" id="tl-compose">🎬 合成成品</button>
+                <span class="tl-zoomctl">
+                  <button class="gbtn icobtn" id="tl-zoomout" title="缩小 (-)">−</button>
+                  <span class="tc" id="tl-zoomval"></span>
+                  <button class="gbtn icobtn" id="tl-zoomin" title="放大 (+)">＋</button>
+                  <button class="gbtn" id="tl-zoomfit" title="适配窗口 (0)">适配</button>
+                </span>
+                <button class="gbtn pri" id="tl-compose" title="拖动片段排序 · 拉边缘剪切 · 缝上选转场 · 双击T1加字幕 · 拖音频到A1">🎬 合成成品</button>
               </div>
               <div class="tl-tracks" id="tl-tracks">
-                <div class="tl-rulerrow"><div class="tl-gutter"></div><div class="tl-ruler" id="tl-ruler"></div></div>
-                <div class="tl-row">
-                  <div class="tl-gutter"><b>T1</b><span class="tl-tico">文字</span><button class="tl-gadd hidden" id="tl-subadd">＋添加文字</button></div>
-                  <div class="tl-lane tl-textlane" id="tl-subtrack"></div>
+                <div class="tl-gutcol">
+                  <div class="tl-guthead"></div>
+                  <div class="tl-gutter g-t1"><b>T1</b><span class="tl-tico">文字</span><button class="tl-gadd hidden" id="tl-subadd">＋添加</button></div>
+                  <div class="tl-gutter g-v1"><b>V1</b><span class="tl-tico">视频</span></div>
+                  <div class="tl-gutter g-a1"><b>A1</b><span class="tl-tico">音频</span></div>
                 </div>
-                <div class="tl-row">
-                  <div class="tl-gutter"><b>V1</b><span class="tl-tico">视频</span></div>
-                  <div class="tl-lane tl-track" id="tl-track"></div>
+                <div class="tl-scroll" id="tl-scroll">
+                  <div class="tl-canvas" id="tl-canvas">
+                    <div class="tl-rulerrow" id="tl-rulerrow" title="点击/拖动定位播放头"><div class="tl-ruler" id="tl-ruler"></div></div>
+                    <div class="tl-lane tl-textlane" id="tl-subtrack"></div>
+                    <div class="tl-lane tl-track" id="tl-track"></div>
+                    <div class="tl-lane tl-audiolane" id="tl-audiotrack"></div>
+                    <div class="tl-playhead hidden" id="tl-playhead"></div>
+                    <div class="tl-insert hidden" id="tl-insert"></div>
+                  </div>
                 </div>
-                <div class="tl-row">
-                  <div class="tl-gutter"><b>A1</b><span class="tl-tico">音频</span></div>
-                  <div class="tl-lane tl-audiolane" id="tl-audiotrack"></div>
-                </div>
-                <div class="tl-playhead hidden" id="tl-playhead"></div>
               </div>
             </div>
           </div>

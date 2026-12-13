@@ -251,64 +251,89 @@ svg { display: block }
 .tl-seg .ds { font-size: 11px; color: var(--dim) }
 .tl-trackempty { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; color: var(--dim); font-size: 12.5px; min-height: 140px; text-align: center; line-height: 1.7 }
 .tl-trackempty .ic { color: var(--faint); display: flex }
-.tl-right { display: flex; flex-direction: column; min-height: 0; padding: 14px 16px }
+.tl-right { display: flex; flex-direction: column; min-height: 0; min-width: 0; padding: 14px 16px }
 .preview { flex: 1; background: #000; border-radius: 10px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; color: #8b8b93; font-size: 13px; min-height: 200px; overflow: hidden }
 .preview video, .preview img { max-width: 100%; max-height: 100%; width: 100%; height: 100%; object-fit: contain }
 .transport { display: flex; align-items: center; gap: 12px; padding: 12px 4px; color: var(--sub) }
 .playbtn { width: 34px; height: 34px; border-radius: 50%; border: 1px solid var(--line); background: #fff; color: var(--ink); display: flex; align-items: center; justify-content: center; flex: none }
 .playbtn:hover { border-color: var(--dim) }
 .tc { font-size: 12.5px; font-variant-numeric: tabular-nums; color: var(--body); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 40% }
-.tl-track { border-top: 1px solid var(--line2); padding: 14px 2px 6px; display: flex; align-items: stretch; gap: 0; min-height: 74px; overflow-x: auto }
-.tl-clip { position: relative; border-radius: 7px; background: linear-gradient(135deg, #26282e, #101114); color: #c9c9cf; font-size: 10.5px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; cursor: pointer; overflow: hidden; min-width: 46px; border: 2px solid transparent; flex-shrink: 1 }
-.tl-clip img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; opacity: .55 }
-.tl-clip span { position: relative; z-index: 1; text-shadow: 0 1px 2px rgba(0,0,0,.7) }
+.tl-clip { position: absolute; top: 24px; height: 60px; box-sizing: border-box; border-radius: 7px; background: linear-gradient(135deg, #26282e, #101114); color: #c9c9cf; font-size: 10.5px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; cursor: grab; overflow: hidden; border: 2px solid transparent }
+.tl-clip img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; opacity: .55; pointer-events: none }
+.tl-clip span { position: relative; z-index: 1; text-shadow: 0 1px 2px rgba(0,0,0,.7); white-space: nowrap }
 .tl-clip.on { border-color: var(--lime) }
-.tl-clip.empty { background: var(--gray-bg2); color: var(--dim); border: 1.5px dashed var(--faint) }
-.tl-clip.empty span { text-shadow: none }
-.tl-seam { flex: none; width: 34px; display: flex; align-items: center; justify-content: center; font-size: 9.5px; color: var(--sub); font-weight: 700 }
+.tl-clip.dragging { opacity: .45 }
+.tl-clip.empty, .tl-clip.placeholder { background: var(--gray-bg2); color: var(--dim); border: 1.5px dashed var(--faint) }
+.tl-clip.empty span, .tl-clip.placeholder span { text-shadow: none }
+.tl-clip.narrow .tl-trim, .tl-clip.narrow .tl-move { display: none }
+/* 剪切拖柄：片段左右边缘，拖动改入/出点 */
+.tl-th { position: absolute; top: 0; bottom: 0; width: 9px; z-index: 2; cursor: ew-resize }
+.tl-thl { left: 0 }
+.tl-thr { right: 0 }
+.tl-th::after { content: ""; position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); width: 2px; height: 14px; border-radius: 2px; background: rgba(255,255,255,.55) }
+.tl-th:hover, .tl-th.active { background: rgba(154, 230, 0, .45) }
+.tl-seam { position: absolute; top: 2px; transform: translateX(-50%); z-index: 4; display: flex; align-items: center; font-size: 9.5px; color: var(--sub); font-weight: 700 }
 .tl-seam i { font-style: normal; background: var(--gray-bg); border-radius: 4px; padding: 1px 4px }
 /* 剪辑手动工作台（排序/剪切/转场/字幕/BGM） */
-.tl-editbar { display: flex; align-items: center; gap: 10px; padding: 8px 2px 0 }
+.tl-editbar { display: flex; align-items: center; gap: 8px; padding: 8px 2px 0 }
 .tl-editbar .hint { color: var(--dim); max-width: none }
 .gbtn:disabled { opacity: .5; cursor: default }
-.tl-track.editing .tl-seam { width: 62px }
-.tl-seam select { width: 58px; font-size: 9.5px; border: 1px solid var(--line); border-radius: 4px; background: #fff; color: var(--sub); padding: 1px 2px }
-/* 多轨时间线（T1 文字 / V1 视频 / A1 音频，剪映式轨道形态） */
-.tl-tracks { position: relative; border-top: 1px solid var(--line2); margin-top: 10px; --gut: 64px }
-.tl-rulerrow { display: flex; height: 20px }
-.tl-ruler { position: relative; flex: 1; border-left: 1px solid var(--line2); overflow: hidden }
-.tl-ruler i { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--line2) }
-.tl-ruler i b { position: absolute; top: 3px; left: 3px; font-size: 9.5px; font-weight: 500; color: var(--dim) }
-.tl-row { display: flex; align-items: stretch; border-top: 1px solid var(--line2) }
-.tl-gutter { flex: none; width: var(--gut); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 1px; padding: 4px 0; color: var(--sub); font-size: 11px }
+.icobtn { padding: 5px 9px; font-size: 13px; line-height: 1 }
+.tl-zoomctl { display: flex; align-items: center; gap: 4px }
+.tl-zoomctl .tc { min-width: 46px; text-align: center; font-size: 11px; color: var(--dim) }
+.tl-seam select { width: 60px; font-size: 9.5px; border: 1px solid var(--line); border-radius: 4px; background: #fff; color: var(--sub); padding: 1px 2px }
+/* 叠化重叠区：斜纹覆盖层 */
+.tl-xfade { position: absolute; top: 24px; height: 60px; box-sizing: border-box; z-index: 3; pointer-events: none; background: repeating-linear-gradient(45deg, rgba(154,230,0,.30) 0 5px, rgba(154,230,0,.06) 5px 10px); border-left: 1px dashed var(--lime-ink); border-right: 1px dashed var(--lime-ink) }
+/* 多轨时间线：固定轨道头列 + 共享横向滚动画布（标尺/T1/V1/A1 同步） */
+.tl-tracks { display: flex; border-top: 1px solid var(--line2); margin-top: 10px; --gut: 64px }
+.tl-gutcol { flex: none; width: var(--gut); border-right: 1px solid var(--line2) }
+.tl-guthead { height: 22px }
+.tl-gutter { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 1px; color: var(--sub); font-size: 11px; border-top: 1px solid var(--line2); box-sizing: border-box }
+.tl-gutter.g-t1 { height: 64px }
+.tl-gutter.g-v1 { height: 92px }
+.tl-gutter.g-a1 { height: 46px }
 .tl-gutter .tl-tico { font-size: 9.5px; color: var(--dim) }
 .tl-gadd { border: none; background: none; padding: 0; font-size: 10px; color: var(--lime-ink); cursor: pointer }
 .tl-gadd:hover { text-decoration: underline }
-.tl-lane { position: relative; flex: 1; min-width: 0; border-left: 1px solid var(--line2) }
-.tl-lane.tl-track { border-top: none; padding: 6px 4px; min-height: 66px }
+.tl-scroll { flex: 1; min-width: 0; overflow-x: auto; overflow-y: hidden }
+.tl-canvas { position: relative; min-width: 100% }
+.tl-rulerrow { position: relative; height: 22px; cursor: pointer }
+.tl-ruler { position: absolute; inset: 0; overflow: hidden }
+.tl-ruler i { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--line2) }
+.tl-ruler i b { position: absolute; top: 4px; left: 3px; font-size: 9.5px; font-weight: 500; color: var(--dim); white-space: nowrap }
+.tl-lane { position: relative; border-top: 1px solid var(--line2); box-sizing: border-box }
+.tl-lane.tl-track { height: 92px }
 .tl-laneempty { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--dim); font-size: 11px }
-.tl-textlane { min-height: 38px }
-.tl-tracks.editing .tl-textlane { min-height: 64px }
-.tl-sub { position: absolute; top: 5px; height: 26px; display: flex; align-items: center; gap: 3px; background: #f3e8d3; border: 1px solid #ddcba8; border-radius: 5px; padding: 0 4px; overflow: hidden }
+.tl-textlane { height: 64px }
+.tl-sub { position: absolute; top: 6px; height: 26px; box-sizing: border-box; display: flex; align-items: center; gap: 3px; background: #f3e8d3; border: 1px solid #ddcba8; border-radius: 5px; padding: 0 4px; overflow: hidden }
 .tl-sub.blank { background: transparent; border-style: dashed }
-.tl-sub.custom { top: 34px; background: #e8edf8; border-color: #c8d3ea }
+.tl-sub.custom { top: 34px; background: #e8edf8; border-color: #c8d3ea; cursor: grab; padding: 0 9px }
+.tl-sub.custom.grabbing { cursor: grabbing; opacity: .85; z-index: 5 }
 .tl-sub.readonly { cursor: default }
+/* 字幕块边缘拖柄：改区间 */
+.tl-sh { position: absolute; top: 0; bottom: 0; width: 7px; cursor: ew-resize; z-index: 2 }
+.tl-sh.shl { left: 0 }
+.tl-sh.shr { right: 0 }
+.tl-sh:hover, .tl-sh.active { background: rgba(90, 120, 200, .35) }
 .tl-sub .tx { flex: 1; min-width: 0; font-size: 11px; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
 .tl-sub input { flex: 1; min-width: 0; border: none; background: transparent; font-size: 11px; color: var(--ink); padding: 0 2px }
 .tl-sub input:focus { outline: none; background: #fff; border-radius: 3px }
 .tl-sub input.cs, .tl-sub input.ce { flex: none; width: 36px; font-size: 9.5px; border: 1px solid var(--line); border-radius: 3px; background: #fff; padding: 1px 2px }
 .tl-sub button { flex: none; border: none; background: none; color: var(--dim); font-size: 12px; cursor: pointer; padding: 0 2px }
 .tl-sub button:hover { color: var(--ink) }
-.tl-audiolane { display: flex; min-height: 40px; padding: 5px 4px }
-.tl-bgmclip { flex: 1; display: flex; align-items: center; gap: 6px; background: #e0f0e5; border: 1px solid #bcd9c6; border-radius: 6px; padding: 3px 8px; font-size: 11px; color: #2c6e49; overflow: hidden }
+.tl-audiolane { height: 46px }
+.tl-bgmclip { position: absolute; top: 5px; bottom: 5px; box-sizing: border-box; display: flex; align-items: center; gap: 6px; background: #e0f0e5; border: 1px solid #bcd9c6; border-radius: 6px; padding: 3px 8px; font-size: 11px; color: #2c6e49; overflow: hidden }
 .tl-bgmclip span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
 .tl-bgmclip select { flex: none; border: 1px solid #bcd9c6; border-radius: 4px; background: #fff; color: var(--ink); font-size: 10.5px; padding: 1px 4px; max-width: 150px }
 .tl-bgmclip .del { margin-left: auto; border: none; background: none; color: #2c6e49; font-size: 13px; cursor: pointer; padding: 0 2px }
-.tl-bgmempty { flex: 1; display: flex; align-items: center; justify-content: center; gap: 6px; border: 1.5px dashed var(--faint); border-radius: 6px; color: var(--dim); font-size: 11px }
+.tl-bgmempty { position: absolute; top: 5px; bottom: 5px; box-sizing: border-box; display: flex; align-items: center; justify-content: center; gap: 6px; border: 1.5px dashed var(--faint); border-radius: 6px; color: var(--dim); font-size: 11px }
 .tl-bgmempty select { border: 1px solid var(--line); border-radius: 4px; background: #fff; color: var(--sub); font-size: 10.5px; padding: 1px 4px; max-width: 160px }
-.tl-playhead { position: absolute; top: 0; bottom: 0; width: 1.5px; background: var(--black); z-index: 3; pointer-events: none }
+.tl-playhead { position: absolute; top: 0; bottom: 0; width: 1.5px; background: var(--black); z-index: 8; pointer-events: none }
 .tl-playhead::before { content: ""; position: absolute; top: 0; left: -4px; border: 5px solid transparent; border-top-color: var(--black) }
-.tl-clip.edit { min-width: 138px; padding: 6px 4px; gap: 3px; cursor: default }
+/* 拖拽插入指示线 */
+.tl-insert { position: absolute; top: 0; bottom: 0; width: 2px; background: var(--lime-ink); z-index: 9; pointer-events: none }
+.tl-insert::before { content: ""; position: absolute; top: -1px; left: -4px; width: 10px; height: 10px; border-radius: 50%; background: var(--lime-ink) }
+.tl-clip.edit { padding: 6px 8px; gap: 3px }
 .tl-clip.edit .tl-trim, .tl-clip.edit .tl-move { position: relative; z-index: 1; display: flex; align-items: center; gap: 2px; text-shadow: none }
 .tl-clip.edit input { width: 42px; background: rgba(0,0,0,.55); border: 1px solid #3a3d45; color: #e6e6ea; border-radius: 4px; font-size: 10px; padding: 1px 3px }
 .tl-clip.edit .tl-move button { background: rgba(0,0,0,.55); border: 1px solid #3a3d45; color: #c9c9cf; border-radius: 4px; font-size: 9px; padding: 1px 6px; cursor: pointer }

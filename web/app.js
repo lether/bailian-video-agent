@@ -7,11 +7,11 @@ const state = {
   pid: null, sid: null, es: null, busy: false, attachments: [],
   assets: [], sb: null, brief: null, script: null, editPlan: null, stage: null, policy: {}, tasks: [],
   mediaKind: "", assetQuery: "", tlSelected: null, tlManual: false, tlBinKind: "video",
-  tlEdit: null, tlBusy: false, tlSubs: null, tlBgm: "", tlDragId: null, storyDirty: false, storyBid: null, storyAdd: null,
+  tlEdit: null, tlBusy: false, tlSubs: null, tlBgm: "", tlDragId: null, storyDirty: false, storyBid: null, storyAdd: null, storyMeta: null,
   tlZoom: null, tlUndo: [], tlRedo: [], tlSeek: 0, tlDragClip: null,
   tlDirty: false, tlColor: "neutral", tlJcut: 0, tlPointerDrag: false, tlPendingRender: false, tlPendingUndo: null,
   storySel: 0, storyWork: null,
-  streamEl: null, lastTrace: null, gateEl: null, refreshTimer: null, workerEls: {},
+  streamEl: null, streamRaw: "", mdTimer: null, ctx: null, lastTrace: null, gateEl: null, refreshTimer: null, workerEls: {},
 };
 
 /* ---------- 基础工具 ---------- */
@@ -105,10 +105,94 @@ function mountToc(toc, scrollEl, head, items, targets) {
 const chatBody = () => $("#chat-body");
 function scrollBottom() { const m = chatBody(); m.scrollTop = m.scrollHeight; }
 
-function addUser(text) {
+const fmtClock = (ts) => {
+  const d = ts ? new Date(ts) : new Date();
+  if (isNaN(d.getTime())) return "";
+  const hm = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  return new Date().toDateString() === d.toDateString() ? hm : `${d.getMonth() + 1}/${d.getDate()} ${hm}`;
+};
+
+async function copyText(text) {
+  try { await navigator.clipboard.writeText(text); toast("已复制", "ok"); }
+  catch {
+    const ta = document.createElement("textarea");
+    ta.value = text; document.body.appendChild(ta); ta.select();
+    try { document.execCommand("copy"); toast("已复制", "ok"); } catch { toast("复制失败", "err"); }
+    ta.remove();
+  }
+}
+
+/* 安全 Markdown 渲染：先全量 esc 再解析，无第三方依赖；支持标题/列表/表格/代码块(带复制)/引用/链接 */
+function mdInline(s) {
+  return s
+    .replace(/`([^`]+)`/g, "<code>$1</code>")
+    .replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>")
+    .replace(/(^|[^\w*])\*([^*\n]+)\*(?!\*)/g, "$1<i>$2</i>")
+    .replace(/~~([^~]+)~~/g, "<del>$1</del>")
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+}
+function mdToHtml(src) {
+  const lines = String(src ?? "").replace(/\r\n/g, "\n").split("\n");
+  const out = [];
+  let para = [], list = null;
+  const flushP = () => { if (para.length) { out.push("<p>" + para.map(mdInline).join("<br>") + "</p>"); para = []; } };
+  const flushL = () => { if (list) { out.push(`</${list}>`); list = null; } };
+  const flush = () => { flushP(); flushL(); };
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i];
+    const fence = raw.match(/^\s*```([\w+-]*)\s*$/);
+    if (fence) {
+      flush();
+      const buf = [];
+      i++;
+      while (i < lines.length && !/^\s*```\s*$/.test(lines[i])) buf.push(lines[i++]);
+      out.push(`<div class="codeblock"><div class="cb-head"><span>${esc(fence[1] || "text")}</span><button class="cb-copy" type="button">复制</button></div><pre><code>${esc(buf.join("\n"))}</code></pre></div>`);
+      continue;
+    }
+    const line = esc(raw);
+    if (!line.trim()) { flush(); continue; }
+    const h = line.match(/^(#{1,4})\s+(.+)$/);
+    if (h) { flush(); const lv = Math.min(h[1].length + 2, 6); out.push(`<h${lv}>${mdInline(h[2])}</h${lv}>`); continue; }
+    if (/^\s*(-{3,}|\*{3,})\s*$/.test(line)) { flush(); out.push("<hr>"); continue; }
+    if (/^&gt;\s?/.test(line)) {
+      flush();
+      const buf = [line.replace(/^&gt;\s?/, "")];
+      while (i + 1 < lines.length && /^&gt;\s?/.test(esc(lines[i + 1]))) buf.push(esc(lines[++i]).replace(/^&gt;\s?/, ""));
+      out.push("<blockquote>" + buf.map(mdInline).join("<br>") + "</blockquote>");
+      continue;
+    }
+    const ul = line.match(/^\s*[-*+]\s+(.+)$/), ol = line.match(/^\s*\d+[.)]\s+(.+)$/);
+    if (ul || ol) {
+      flushP();
+      const kind = ul ? "ul" : "ol";
+      if (list !== kind) { flushL(); out.push(`<${kind}>`); list = kind; }
+      out.push("<li>" + mdInline((ul || ol)[1]) + "</li>");
+      continue;
+    }
+    if (line.includes("|") && i + 1 < lines.length && /^\s*\|?[\s:|-]+\|?\s*$/.test(lines[i + 1]) && lines[i + 1].includes("-")) {
+      flush();
+      const cells = (r) => r.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => mdInline(c.trim()));
+      const head = cells(line);
+      i += 2;
+      const body = [];
+      while (i < lines.length && lines[i].includes("|") && lines[i].trim()) body.push(cells(esc(lines[i++])));
+      i--;
+      out.push("<table><thead><tr>" + head.map((c) => `<th>${c}</th>`).join("") + "</tr></thead><tbody>" +
+        body.map((r) => "<tr>" + r.map((c) => `<td>${c}</td>`).join("") + "</tr>").join("") + "</tbody></table>");
+      continue;
+    }
+    flushL();
+    para.push(line);
+  }
+  flush();
+  return out.join("");
+}
+
+function addUser(text, ts) {
   const el = document.createElement("div");
   el.className = "msg user";
-  el.textContent = text;
+  el._raw = text;
+  el.innerHTML = esc(text) + `<span class="msg-time u">${fmtClock(ts)}</span>`;
   chatBody().appendChild(el);
   scrollBottom();
 }
@@ -119,11 +203,18 @@ function addSys(text) {
   chatBody().appendChild(el);
   scrollBottom();
 }
-function aiTurn(text = "") {
+function aiTurn(text = "", ts) {
   const el = document.createElement("div");
   el.className = "msg ai";
-  el.innerHTML = `<div class="who"><span class="badge">AI 导演</span>片语 Agent</div>` +
-    (text !== null ? `<div class="bubble">${esc(text)}</div>` : "");
+  el.innerHTML = `<div class="who"><span class="badge">AI 导演</span>片语 Agent<span class="msg-time">${fmtClock(ts)}</span>` +
+    (text !== null ? `<button class="msg-copy" type="button" title="复制原文">⧉</button>` : "") + `</div>`;
+  if (text !== null) {
+    const b = document.createElement("div");
+    b.className = "bubble";
+    b.innerHTML = mdToHtml(text);
+    el.appendChild(b);
+    el._raw = text;
+  }
   chatBody().appendChild(el);
   scrollBottom();
   return el;
@@ -151,15 +242,20 @@ function ensureStream() {
     const turn = aiTurn("");
     state.streamEl = turn.querySelector(".bubble");
     state.streamEl.classList.add("streaming");
+    state.streamRaw = "";
     state.lastTrace = null;
   }
   return state.streamEl;
 }
 function finalizeStream(text) {
   const el = ensureStream();
+  const raw = text || state.streamRaw || "";
   el.classList.remove("streaming");
-  if (text) el.textContent = text;
-  state.streamEl = null;
+  el.innerHTML = mdToHtml(raw);
+  const turn = el.closest(".msg.ai");
+  if (turn) turn._raw = raw;
+  state.streamEl = null; state.streamRaw = "";
+  clearTimeout(state.mdTimer);
   scrollBottom();
 }
 
@@ -171,10 +267,10 @@ async function renderHistory() {
   for (const m of msgs) {
     if (m.role === "user") {
       if (m.system_event) addSys(m.content);
-      else addUser(m.content);
+      else addUser(m.content, m.created_at);
       lastTurn = null;
     } else if (m.role === "assistant") {
-      lastTurn = aiTurn(m.content || "");
+      lastTurn = aiTurn(m.content || "", m.created_at);
       if (!m.content) lastTurn.querySelector(".bubble").remove();
       const calls = m.tool_calls || [];
       if (calls.length) {
@@ -226,6 +322,7 @@ function renderGate(info) {
   state.gateEl = turn;
   scrollBottom();
   updateBadges();
+  updateSendUi();
 }
 async function restoreGate() {
   const p = await api(`/api/sessions/${state.sid}/pending`);
@@ -233,6 +330,7 @@ async function restoreGate() {
   $("#btn-send").disabled = false; // 运行中也可插话，按钮不再禁用
   if (p.status === "awaiting_confirmation" && p.pending) renderGate(p.pending);
   updateBadges();
+  updateSendUi();
 }
 async function resolveGate(approved) {
   if (state.gateEl) { state.gateEl.remove(); state.gateEl = null; }
@@ -242,6 +340,7 @@ async function resolveGate(approved) {
     addSys(approved ? "已确认，Agent 继续执行…" : "已退回，请在输入框说明修改意见");
     if (!approved) $("#input").focus();
     updateBadges();
+    updateSendUi();
   } catch (err) { toast(err.message, "err"); restoreGate(); }
 }
 
@@ -290,7 +389,16 @@ function connectSSE() {
   const es = new EventSource(`/api/sessions/${state.sid}/events`);
   state.es = es;
 
-  es.addEventListener("agent_token", (e) => { ensureStream().textContent += (JSON.parse(e.data).text || ""); scrollBottom(); });
+  es.addEventListener("agent_token", (e) => {
+    ensureStream();
+    state.streamRaw += (JSON.parse(e.data).text || "");
+    // 节流重渲染 Markdown：逐 token 全量解析会卡，90ms 一批兼顾流畅与开销
+    clearTimeout(state.mdTimer);
+    state.mdTimer = setTimeout(() => {
+      if (state.streamEl) { state.streamEl.innerHTML = mdToHtml(state.streamRaw); scrollBottom(); }
+    }, 90);
+    scrollBottom();
+  });
   es.addEventListener("user_message", (e) => {
     const d = JSON.parse(e.data);
     if (d.system_event) addSys(d.text);
@@ -316,7 +424,14 @@ function connectSSE() {
     finalizeStream(JSON.parse(e.data).text);
     state.busy = false;
     $("#btn-send").disabled = false;
+    updateSendUi();
     scheduleRefresh();
+    refreshCtx();
+  });
+  es.addEventListener("context_compacted", (e) => {
+    const d = JSON.parse(e.data);
+    refreshCtx();
+    toast(d.noop ? "上下文无需压缩" : `上下文已压缩：摘要 ${d.summary_chars} 字${d.manual ? "" : "（自动）"}`, "ok");
   });
   es.addEventListener("worker_start", (e) => workerBlock(JSON.parse(e.data)));
   es.addEventListener("worker_step", (e) => {
@@ -343,10 +458,12 @@ function connectSSE() {
     renderGate(JSON.parse(e.data));
     state.busy = false;
     $("#btn-send").disabled = false;
+    updateSendUi();
   });
   es.addEventListener("confirmation_resolved", () => {
     if (state.gateEl) { state.gateEl.remove(); state.gateEl = null; }
     updateBadges();
+    updateSendUi();
   });
   let opened = false;
   es.onopen = () => {
@@ -368,6 +485,7 @@ async function sendMessage() {
   const interrupt = state.busy; // 运行中发送 = 插话：不占 busy，Agent 步边界优先响应
   if (!interrupt) {
     state.busy = true;
+    updateSendUi();
   }
   const fd = new FormData();
   fd.append("text", text);
@@ -375,6 +493,7 @@ async function sendMessage() {
   for (const f of state.attachments) fd.append("files", f);
   addUser(text + (state.attachments.length ? `\n📎 ${state.attachments.map((f) => f.name).join(", ")}` : ""));
   $("#input").value = "";
+  $("#input").style.height = "";
   state.attachments = [];
   renderAttachList();
   try {
@@ -384,6 +503,7 @@ async function sendMessage() {
     if (!interrupt) {
       state.busy = false;
       $("#btn-send").disabled = false;
+      updateSendUi();
     }
     // 发送失败：回填文字与附件，可直接重发
     if (!$("#input").value) $("#input").value = sentText;
@@ -398,6 +518,145 @@ function sendAgent(text) {
   if (state.gateEl) { toast("请先处理确认闸门", "err"); return; }
   $("#input").value = text;
   sendMessage();
+}
+
+/* ---------- 停止生成 / 发送区状态 ---------- */
+function updateSendUi() {
+  // 运行中或有闸门时亮停止钮；发送钮常驻（运行中发送=插话）
+  $("#btn-stop").classList.toggle("hidden", !state.busy && !state.gateEl);
+  $("#btn-send").title = state.busy ? "插话：Agent 步边界优先响应" : "发送";
+}
+async function stopTurn() {
+  if (!state.sid) return;
+  try {
+    const r = await jpost(`/api/sessions/${state.sid}/stop`, {});
+    if (r.stopping) {
+      toast("停止指令已下达：流式/步边界即时中断", "ok");
+    } else {
+      state.busy = false;
+      if (state.gateEl) { state.gateEl.remove(); state.gateEl = null; }
+      toast(r.note || "已停止", "ok");
+    }
+    updateSendUi();
+    refreshCtx();
+  } catch (err) { toast("停止失败：" + err.message, "err"); }
+}
+
+/* ---------- 上下文用量指示 + 手动压缩 ---------- */
+async function refreshCtx() {
+  if (!state.sid) return;
+  try {
+    const c = await api(`/api/sessions/${state.sid}/context`);
+    state.ctx = c;
+    const pct = Math.min(100, Math.round((c.est_tokens / Math.max(1, c.limit)) * 100));
+    $("#ctx-fill").style.width = pct + "%";
+    $("#ctx-pill").classList.toggle("warn", pct >= 70 && pct < 90);
+    $("#ctx-pill").classList.toggle("danger", pct >= 90);
+    $("#ctx-text").textContent = `${(c.est_tokens / 1000).toFixed(1)}k`;
+    $("#ctx-pill").title = `上下文约 ${c.est_tokens} / ${c.limit} tokens（${pct}%），点击查看与压缩`;
+    $("#ctx-detail").innerHTML =
+      `估算 <b>${c.est_tokens}</b> / ${c.limit} tokens（${pct}%）<br>` +
+      `消息 ${c.messages} 条 · 逐字窗口 ${c.window} 条 · 摘要 ${c.summary_chars} 字<br>` +
+      `会话累计 ${c.tokens_used} tokens`;
+    $("#ctx-summary").textContent = c.summary || "（暂无摘要：超阈值自动或手动压缩后生成）";
+    $("#btn-compact").disabled = c.status === "running";
+    $("#btn-compact").title = c.status === "running" ? "回合运行中：步边界会自动压缩，手动压缩请先停止" : "";
+  } catch { /* 面板非关键路径，静默降级 */ }
+}
+async function compactCtx() {
+  try {
+    await jpost(`/api/sessions/${state.sid}/compact`, {});
+    $("#btn-compact").disabled = true;
+    toast("压缩任务已提交，完成后自动更新指示", "ok");
+  } catch (err) { toast(err.message, "err"); }
+}
+
+/* ---------- Skills 工艺库管理（内置 + 自定义上传/新建/启停/删除） ---------- */
+async function reloadSkills() {
+  renderSkills((await api("/api/skills")).skills);
+}
+async function openSkills() {
+  try {
+    const rows = (await api("/api/skills")).skills;
+    $("#preview-title").textContent = "Skills 工艺库";
+    $("#preview-download").classList.add("hidden");
+    $("#preview-body").innerHTML = `<div class="skills" id="skills-body"></div>`;
+    $("#preview-modal").classList.remove("hidden");
+    renderSkills(rows);
+  } catch (err) { toast(err.message, "err"); }
+}
+function skillRow(s) {
+  return `<div class="sk-row ${s.enabled ? "" : "off"}" data-name="${esc(s.name)}">
+    <label class="switch" title="${s.enabled ? "停用：不进 System 目录且拒加载" : "启用"}"><input type="checkbox" data-act="toggle" ${s.enabled ? "checked" : ""}><i></i></label>
+    <div class="sk-main">
+      <div class="sk-name">${esc(s.name)}<span class="sk-badge ${s.custom ? "custom" : ""}">${s.custom ? "自定义" : "内置"}</span></div>
+      <div class="sk-desc">${esc(s.description || "（无描述）")}</div>
+    </div>
+    ${s.custom ? `<button class="gbtn sk-del" data-act="del">删除</button>` : ""}
+  </div>`;
+}
+function renderSkills(rows) {
+  const body = $("#skills-body");
+  if (!body) return;
+  body.innerHTML = `
+    <div class="sk-bar">
+      <span class="sk-hint">启用的 Skill 进 System 目录，Agent 按需加载正文与参考文件；内置工艺可停用不可删。</span>
+      <span class="spacer"></span>
+      <button class="gbtn" id="sk-upload-btn">⬆ 上传 .md / .zip</button>
+      <button class="gbtn pri" id="sk-new-btn">＋ 新建 Skill</button>
+      <input type="file" id="sk-upload-input" accept=".md,.zip" hidden />
+    </div>
+    <div class="sk-form hidden" id="sk-form">
+      <input id="sk-name" placeholder="名称（字母/数字/中文/连字符，如 my-style）" />
+      <input id="sk-desc" placeholder="一句话描述（Agent 据此判断何时加载）" />
+      <textarea id="sk-content" rows="6" placeholder="Skill 正文（Markdown 工艺规范，无需 frontmatter，系统自动生成）"></textarea>
+      <div class="row"><button class="gbtn pri" id="sk-save">保存</button><button class="gbtn" id="sk-cancel">取消</button></div>
+    </div>
+    <div class="sk-list">${rows.map(skillRow).join("") || `<div class="sk-hint">暂无 Skill</div>`}</div>`;
+  body.querySelector("#sk-upload-btn").onclick = () => body.querySelector("#sk-upload-input").click();
+  body.querySelector("#sk-upload-input").onchange = async (e) => {
+    const f = e.target.files[0];
+    e.target.value = "";
+    if (!f) return;
+    const fd = new FormData();
+    fd.append("file", f);
+    try {
+      const s = await api("/api/skills/upload", { method: "POST", body: fd });
+      toast(`Skill ${s.name} 已安装`, "ok");
+      await reloadSkills();
+    } catch (err) { toast("安装失败：" + err.message, "err"); }
+  };
+  body.querySelector("#sk-new-btn").onclick = () => body.querySelector("#sk-form").classList.toggle("hidden");
+  body.querySelector("#sk-cancel").onclick = () => body.querySelector("#sk-form").classList.add("hidden");
+  body.querySelector("#sk-save").onclick = async () => {
+    const name = body.querySelector("#sk-name").value.trim();
+    const description = body.querySelector("#sk-desc").value.trim();
+    const content = body.querySelector("#sk-content").value;
+    if (!name || !content.trim()) { toast("名称与正文必填", "err"); return; }
+    try {
+      await jpost("/api/skills", { name, description, content });
+      toast(`Skill ${name} 已创建，下一轮对话即生效`, "ok");
+      await reloadSkills();
+    } catch (err) { toast("创建失败：" + err.message, "err"); }
+  };
+  body.querySelectorAll(".sk-row").forEach((row) => {
+    const name = row.dataset.name;
+    row.querySelector('[data-act="toggle"]').onchange = async (e) => {
+      try {
+        await jpost(`/api/skills/${encodeURIComponent(name)}/toggle`, { enabled: e.target.checked });
+        row.classList.toggle("off", !e.target.checked);
+      } catch (err) { toast(err.message, "err"); e.target.checked = !e.target.checked; }
+    };
+    const del = row.querySelector('[data-act="del"]');
+    if (del) del.onclick = async () => {
+      if (!confirm(`删除自定义 Skill「${name}」？不可恢复。`)) return;
+      try {
+        await api(`/api/skills/${encodeURIComponent(name)}`, { method: "DELETE" });
+        toast("已删除", "ok");
+        await reloadSkills();
+      } catch (err) { toast(err.message, "err"); }
+    };
+  });
 }
 
 /* ---------- 工作台数据刷新（全量投影） ---------- */
@@ -429,7 +688,7 @@ async function refreshWorkspace() {
   state.stage = stage; state.brief = brief; state.script = script;
   state.sb = sbs[0] || null; state.editPlan = plan; state.assets = assets;
   state.tasks = tasks; state.policy = ov.policy || {};
-  renderBudget(ov); renderStage(); renderStory(); renderScript(); renderPrompts();
+  renderBudget(ov); renderStory(); renderScript(); renderPrompts();
   renderAssets(); renderBoard(); renderMedia(); renderTimeline();
   updateBadges();
 }
@@ -439,16 +698,6 @@ function renderBudget(ov) {
     ? `${yuan(ov.spent_cents)} / ${yuan(ov.budget_cents)}`
     : `已花费 ${yuan(ov.spent_cents)} · 不限预算`;
   $("#budget-pill").classList.toggle("over", !!ov.budget_cents && ov.spent_cents > ov.budget_cents);
-  $("#confirm-mode").lastChild.textContent = state.policy.auto_mode ? "自动模式" : "手动确认";
-}
-function renderStage() {
-  const st = state.stage;
-  // direct 标识：已有单镜活动才显示，避免空项目误标
-  const direct = st && st.mode === "direct" && (state.sb || state.assets.length);
-  $("#stage-label").textContent = st
-    ? (direct ? "直接生成 · 单镜路径" : `${st.stage} ${st.label}`)
-    : "片语 Agent";
-  $("#stage-label").parentElement.title = st ? st.next : "";
 }
 function updateBadges() {
   const set = (id, n) => {
@@ -481,23 +730,35 @@ function renderStory() {
   const b = state.brief;
   if (!b) {
     state.storyDirty = false; state.storyBid = null; state.storyAdd = null;
-    state.storySel = 0; state.storyWork = null;
+    state.storySel = 0; state.storyWork = null; state.storyMeta = null;
     tb.innerHTML = `<span class="spacer"></span><span>S1 文字故事 → S2 剧本改编 → S3 素材 → S4 分镜</span>`;
     $("#story-toc").classList.add("hidden");
     $("#story-main").innerHTML = `<div class="view-empty"><span class="circ">📖</span><span class="t">暂无故事</span>
-      <span>在右侧描述完整需求，Agent 会按章节写一段文字故事；<br>左目录切换章节，右侧像小说一样阅读/改稿，也可让 AI 改；确认后改编成剧本，再切分镜。单镜短请求（≤15s）走直接生成，无需故事。</span></div>`;
+      <span>在右侧描述完整需求，Agent 会按章节写一段文字故事；<br>右侧像小说一样连续阅读，滚动即翻章，左目录可跳转/改稿，也可让 AI 改；确认后改编成剧本，再切分镜。单镜短请求（≤15s）走直接生成，无需故事。</span></div>`;
     return;
   }
   if (state.storyBid !== b.brief_id) {
     state.storyBid = b.brief_id; state.storyDirty = false; state.storyAdd = null;
-    state.storySel = 0; state.storyWork = null;
+    state.storySel = 0; state.storyWork = null; state.storyMeta = null;
+    state.storyScrollReset = true;   // 换项目/简报：长卷回顶
   }
   const c = b.content || {};
-  // 工作副本：编辑先落 storyWork，切章不丢未保存稿；非脏时跟随服务器投影
-  if (!state.storyDirty) state.storyWork = storyChapters(c).map((ch) => ({ ...ch }));
-  if (state.storySel >= state.storyWork.length) state.storySel = Math.max(0, state.storyWork.length - 1);
+  // 工作副本：编辑先落 storyWork/storyMeta，切章不丢未保存稿；非脏时跟随服务器投影
+  if (!state.storyDirty) {
+    state.storyWork = storyChapters(c).map((ch) => ({ ...ch }));
+    state.storyMeta = {
+      logline: c.logline || "", style: c.style || "",
+      audio_plan: typeof c.audio_plan === "string" ? c.audio_plan : (c.audio_plan ? JSON.stringify(c.audio_plan) : ""),
+      total_duration: c.total_duration ?? "", aspect: c.aspect || "16:9",
+    };
+    // 序章纯文字：优先用已存原文；首次由结构化字段序列化，保存时再解析回字段
+    state.storyMeta.prologue = c.prologue || prologueSerialize(state.storyMeta);
+  }
+  // 目录页 0=序章·基础设定，1..N=正文章；上限含序章页
+  if (state.storySel > state.storyWork.length) state.storySel = state.storyWork.length;
+  const totalChars = (state.storyWork || []).reduce((n, ch) => n + (ch.text || "").length, 0);
   tb.innerHTML = `<span class="chip ${b.status === "confirmed" ? "ok" : ""}">故事 ${b.status === "confirmed" ? "已确认" : "草稿"}</span>
-    <span>${esc(c.theme || "")}</span><span class="spacer"></span>
+    <span>${esc(c.theme || "")}</span><span class="story-chars">全文 ${totalChars} 字</span><span class="spacer"></span>
     <button class="gbtn" id="btn-save-story" ${state.storyDirty ? "" : "disabled"}>💾 保存修改</button>` +
     (b.status !== "confirmed" ? `<button class="gbtn pri" id="btn-confirm-story">✓ 确认故事</button>` : "");
   const cbtn = $("#btn-confirm-story");
@@ -506,58 +767,134 @@ function renderStory() {
   if (state.storyDirty || state.storyAdd !== null) return; // 输入/新增中：跳过重渲染，避免 SSE 刷新覆盖输入
   renderStoryBody();
 }
-/* 左目录 + 右单章：小说式阅读/编辑，目录或上/下章切换 */
+/* 左目录 + 右侧连续长卷：序章与全部正文章一次渲染，滚动即翻章；目录点击跳转，滚动同步高亮 */
 function renderStoryBody() {
   const toc = $("#story-toc"), main = $("#story-main");
-  const b = state.brief, c = b.content || {};
-  const chs = state.storyWork, i = state.storySel, ch = chs[i];
+  const b = state.brief;
+  const chs = state.storyWork;
+  const keepScroll = main.scrollTop;   // SSE 刷新重渲染不丢阅读位置
   toc.classList.remove("hidden");
-  toc.innerHTML = `<div class="toc-h">目录 · ${chs.length} 章</div>` + chs.map((x, k) =>
-    `<button class="toc-item ${k === i ? "on" : ""}" data-i="${k}"><span class="toc-n">${String(k + 1).padStart(2, "0")}</span><span class="toc-t">${esc(x.title)}</span></button>`).join("") +
+  toc.innerHTML = `<div class="toc-h">目录 · ${chs.length} 章</div>` +
+    `<button class="toc-item ${state.storySel === 0 ? "on" : ""}" data-i="0"><span class="toc-n">00</span><span class="toc-t">序章 · 基础设定</span></button>` +
+    chs.map((x, k) =>
+      `<button class="toc-item ${k + 1 === state.storySel ? "on" : ""}" data-i="${k + 1}"><span class="toc-n">${String(k + 1).padStart(2, "0")}</span><span class="toc-t">${esc(x.title)}</span><span class="toc-c">${(x.text || "").length} 字</span></button>`).join("") +
     `<button class="toc-add" id="btn-add-ch">＋ 新增章节</button>`;
-  main.innerHTML = (c.logline ? `<div class="story-logline">一句话故事：${esc(c.logline)}</div>` : "") +
-    `<section class="story-chapter">
-      <div class="novel-top"><span class="ch-n">第${i + 1}章</span>
-        <button class="gbtn ch-ai">✦ AI 修改本章</button></div>
-      <input class="novel-title" value="${esc(ch.title)}" placeholder="章节标题">
-      <textarea class="novel-text" placeholder="章节正文">${esc(ch.text)}</textarea>
-      <div class="novel-nav">
-        <button class="gbtn" id="btn-prev-ch" ${i === 0 ? "disabled" : ""}>← 上一章</button>
-        <span class="novel-pos">${i + 1} / ${chs.length}</span>
-        <button class="gbtn" id="btn-next-ch" ${i >= chs.length - 1 ? "disabled" : ""}>下一章 →</button>
-      </div>
-    </section>` +
-    (state.storyAdd !== null ? storyAddHtml() : "") +
-    `<div class="story-meta">` +
-      (c.style ? `<span>风格：${esc(c.style)}</span>` : "") +
-      (c.audio_plan ? `<span>声音：${esc(typeof c.audio_plan === "string" ? c.audio_plan : JSON.stringify(c.audio_plan))}</span>` : "") +
-      `<span>规格：${esc(String(c.total_duration || "?"))}s · ${esc(c.aspect || "16:9")}</span></div>`;
-  const ta = main.querySelector(".novel-text");
-  ta.style.height = "auto"; ta.style.height = ta.scrollHeight + "px";
+  main.innerHTML = storySettingsHtml() +
+    chs.map((ch, k) => storyChapterHtml(ch, k)).join("") +
+    (state.storyAdd !== null ? storyAddHtml() : "");
   toc.querySelectorAll(".toc-item").forEach((el) => {
-    el.onclick = () => { state.storySel = +el.dataset.i; renderStoryBody(); main.scrollTop = 0; };
+    el.onclick = () => {
+      const sec = main.querySelector(`.story-chapter[data-page="${el.dataset.i}"]`);
+      if (!sec) return;
+      state.storySel = +el.dataset.i;
+      state.storySpyGuard = true;   // 平滑滚动期间不反写高亮，避免途中闪烁
+      setTimeout(() => { state.storySpyGuard = false; }, 700);
+      sec.scrollIntoView({ behavior: "smooth", block: "start" });
+      syncStoryToc();
+    };
   });
-  const title = main.querySelector(".novel-title");
-  title.addEventListener("input", () => {
-    ch.title = title.value; state.storyDirty = true;
-    $("#btn-save-story").disabled = false;
-    const t = toc.querySelectorAll(".toc-t")[i];
-    if (t) t.textContent = title.value || `第${i + 1}章`;
+  // 序章：纯文字基础设定
+  const pta = main.querySelector('.story-settings .novel-text');
+  pta.style.height = "auto"; pta.style.height = pta.scrollHeight + "px";
+  pta.addEventListener("input", () => {
+    state.storyMeta.prologue = pta.value;
+    state.storyDirty = true; $("#btn-save-story").disabled = false;
+    pta.style.height = "auto"; pta.style.height = pta.scrollHeight + "px";
   });
-  ta.addEventListener("input", () => {
-    ch.text = ta.value; state.storyDirty = true;
-    $("#btn-save-story").disabled = false;
+  // 正文章：逐章绑定标题/正文/AI 改稿
+  chs.forEach((ch, k) => {
+    const sec = main.querySelector(`.story-chapter[data-page="${k + 1}"]`);
+    const title = sec.querySelector(".novel-title"), ta = sec.querySelector(".novel-text");
     ta.style.height = "auto"; ta.style.height = ta.scrollHeight + "px";
+    title.addEventListener("input", () => {
+      ch.title = title.value; state.storyDirty = true;
+      $("#btn-save-story").disabled = false;
+      const t = toc.querySelectorAll(".toc-t")[k + 1]; // 0=序章，正文章偏移 1
+      if (t) t.textContent = title.value || `第${k + 1}章`;
+    });
+    ta.addEventListener("input", () => {
+      ch.text = ta.value; state.storyDirty = true;
+      $("#btn-save-story").disabled = false;
+      ta.style.height = "auto"; ta.style.height = ta.scrollHeight + "px";
+      const cc = toc.querySelectorAll(".toc-c")[k];
+      if (cc) cc.textContent = `${ta.value.length} 字`;
+      const tc = $("#story-toolbar .story-chars");
+      if (tc) tc.textContent = `全文 ${chs.reduce((n, x) => n + (x.text || "").length, 0)} 字`;
+    });
+    sec.querySelector(".ch-ai").onclick = () => {
+      $("#input").value = `请修改故事第${k + 1}章「${ch.title.trim() || `第${k + 1}章`}」（brief_id=${b.brief_id}）：`;
+      $("#input").focus();
+      toast(state.storyDirty ? "补充修改诉求后发送；AI 改稿基于已保存版本，未保存修改请先点「保存修改」" : "在输入框补充修改诉求后发送，AI 会重写故事并回到草稿");
+    };
   });
-  main.querySelector(".ch-ai").onclick = () => {
-    $("#input").value = `请修改故事第${i + 1}章「${ch.title.trim() || `第${i + 1}章`}」（brief_id=${b.brief_id}）：`;
-    $("#input").focus();
-    toast(state.storyDirty ? "补充修改诉求后发送；AI 改稿基于已保存版本，未保存修改请先点「保存修改」" : "在输入框补充修改诉求后发送，AI 会重写故事并回到草稿");
-  };
-  $("#btn-prev-ch").onclick = () => { if (state.storySel > 0) { state.storySel--; renderStoryBody(); main.scrollTop = 0; } };
-  $("#btn-next-ch").onclick = () => { if (state.storySel < chs.length - 1) { state.storySel++; renderStoryBody(); main.scrollTop = 0; } };
+  main.scrollTop = state.storyScrollReset ? 0 : keepScroll;   // 自适应高度完成后再恢复阅读位置
+  state.storyScrollReset = false;
+  // 滚动监听：滚到哪个章节，目录就高亮哪个（rAF 节流）
+  if (!state.storySpyBound) {
+    state.storySpyBound = true;
+    let ticking = false;
+    main.addEventListener("scroll", () => {
+      if (ticking) return;
+      ticking = true;
+      requestAnimationFrame(() => {
+        ticking = false;
+        if (state.storySpyGuard || !state.storyWork) return;
+        const top = main.getBoundingClientRect().top;
+        let cur = 0;
+        main.querySelectorAll(".story-chapter[data-page]").forEach((s) => {
+          if (s.getBoundingClientRect().top - top <= 140) cur = +s.dataset.page;
+        });
+        if (cur !== state.storySel) { state.storySel = cur; syncStoryToc(); }
+      });
+    });
+  }
   $("#btn-add-ch").onclick = openStoryAdd;
   bindStoryAdd();
+}
+function syncStoryToc() {
+  $("#story-toc").querySelectorAll(".toc-item").forEach((el) =>
+    el.classList.toggle("on", +el.dataset.i === state.storySel));
+}
+/* 序章·基础设定：像正文章一样的纯文字阅读/编辑，是整个创作的基础信息（下游逐字承接） */
+function storySettingsHtml() {
+  const m = state.storyMeta || {};
+  return `<section class="story-chapter story-settings" data-page="0">
+    <div class="novel-top"><span class="ch-n">序章</span>
+      <span class="set-hint">整个创作的基础信息：下游剧本/分镜/合成逐字承接；改后保存需重新确认</span></div>
+    <div class="novel-title">序章 · 基础设定</div>
+    <textarea class="novel-text" placeholder="一句话故事：…&#10;风格：…&#10;声音：…&#10;总时长：… 秒&#10;画幅：…">${esc(m.prologue || "")}</textarea>
+  </section>`;
+}
+/* 序章纯文字 ↔ 结构化字段：标签行起新字段，后续行并入当前字段（多行风格/声音不丢） */
+const PROLOGUE_LABELS = [["一句话故事", "logline"], ["风格", "style"], ["声音", "audio_plan"], ["总时长", "total_duration"], ["画幅", "aspect"]];
+function prologueSerialize(m) {
+  const parts = [];
+  if (m.logline) parts.push(`一句话故事：${m.logline}`);
+  if (m.style) parts.push(`风格：${m.style}`);
+  if (m.audio_plan) parts.push(`声音：${m.audio_plan}`);
+  if (m.total_duration !== "" && m.total_duration != null) parts.push(`总时长：${m.total_duration} 秒`);
+  parts.push(`画幅：${m.aspect || "16:9"}`);
+  return parts.join("\n");
+}
+function prologueParse(text, prev) {
+  const out = { logline: prev.logline || "", style: prev.style || "", audio_plan: prev.audio_plan || "",
+                total_duration: prev.total_duration ?? "", aspect: prev.aspect || "16:9" };
+  let cur = null;
+  for (const line of (text || "").split("\n")) {
+    const t = line.trim();
+    const hit = PROLOGUE_LABELS.find(([lb]) => t.startsWith(lb + "：") || t.startsWith(lb + ":"));
+    if (hit) { cur = hit[1]; out[cur] = t.slice(hit[0].length + 1).trim(); }
+    else if (cur && t) out[cur] += (out[cur] ? "\n" : "") + t;
+  }
+  return out;
+}
+function storyChapterHtml(ch, ci) {
+  return `<section class="story-chapter" data-page="${ci + 1}">
+    <div class="novel-top"><span class="ch-n">第${ci + 1}章</span>
+      <button class="gbtn ch-ai">✦ AI 修改本章</button></div>
+    <input class="novel-title" value="${esc(ch.title)}" placeholder="章节标题">
+    <textarea class="novel-text" placeholder="章节正文">${esc(ch.text)}</textarea>
+  </section>`;
 }
 /* 新增章节：用户给主题，AI 补全标题与正文（需 LLM → 对话指令走 story_update） */
 function storyAddHtml() {
@@ -574,9 +911,7 @@ function openStoryAdd() {
   if (state.storyAdd !== null) { $("#ch-new-theme").focus(); return; }
   state.storyAdd = "";
   if (!$("#story-ch-new")) {
-    const meta = main.querySelector(".story-meta");
-    if (meta) meta.insertAdjacentHTML("beforebegin", storyAddHtml());
-    else main.insertAdjacentHTML("beforeend", storyAddHtml());
+    main.insertAdjacentHTML("beforeend", storyAddHtml());
     bindStoryAdd();
   }
   $("#ch-new-theme").focus();
@@ -608,8 +943,21 @@ async function saveStory() {
   if (!chapters.length || chapters.some((ch) => !ch.title || !ch.text)) {
     toast("每章都需要标题与正文", "err"); return;
   }
+  // 序章纯文字随章保存：原文落 prologue（canon/快照注入），标签行解析回结构化字段供下游防偏移
+  const m = state.storyMeta || {};
+  const raw = (m.prologue || "").trim();
+  const p = prologueParse(raw, m);
+  const meta = { prologue: raw, logline: p.logline, style: p.style,
+                 audio_plan: p.audio_plan, aspect: p.aspect || "16:9" };
+  const tdStr = String(p.total_duration ?? "").trim();
+  if (tdStr !== "") {
+    const num = tdStr.match(/\d+(\.\d+)?/);
+    const td = num ? parseFloat(num[0]) : NaN;
+    if (!isFinite(td) || td <= 0) { toast("序章「总时长」需为大于 0 的数字", "err"); return; }
+    meta.total_duration = td;
+  }
   try {
-    await jpost(`/api/briefs/${b.brief_id}/story`, { chapters });
+    await jpost(`/api/briefs/${b.brief_id}/story`, { chapters, meta });
     state.storyDirty = false;
     toast("故事已保存，回到草稿需重新确认", "ok");
     await refreshWorkspace();
@@ -621,10 +969,10 @@ function renderScript() {
   const tb = $("#script-toolbar"), sp = $("#screenplay");
   const s = state.script;
   if (!s) {
-    tb.innerHTML = `<span class="spacer"></span><span>S2 剧本 · 据故事改编 · 确认后进入分镜</span>`;
+    tb.innerHTML = `<span class="spacer"></span><span>S2 剧本 · 据故事改编或直接生成 · 确认后进入分镜</span>`;
     $("#script-toc").classList.add("hidden");
     sp.innerHTML = `<div class="view-empty"><span class="circ">✍</span><span class="t">暂无剧本</span>
-      <span>单镜短请求（≤15s）走直接生成，无需剧本；<br>多镜成片：先在故事版确认文字故事，Agent 会据此改编剧本，确认后进入分镜。</span></div>`;
+      <span>单镜短请求（≤15s）走直接生成，无需剧本；<br>多镜成片：可先在故事版确认文字故事再改编，也可直接要求生成剧本；确认后进入分镜。</span></div>`;
     return;
   }
   const c = s.content || {};
@@ -633,13 +981,14 @@ function renderScript() {
   const storyStale = s.status === "confirmed" && state.brief && state.brief.status !== "confirmed";
   tb.innerHTML = `<span class="chip ${s.status === "confirmed" ? "ok" : ""}">剧本 ${s.status === "confirmed" ? "已确认" : "草稿"}</span>
     ${storyStale ? `<span class="chip warn">故事已改 · 剧本待更新</span>` : ""}
-    <span>${beats.length} 节拍 · ${c.total_duration_sec || "?"}s</span><span class="spacer"></span>` +
+    <span>${beats.length} 节拍 · ${c.total_duration_sec || "?"}s</span><span class="spacer"></span>
+    <button class="gbtn" id="btn-ai-script">✦ AI 修改剧本</button>` +
     (s.status !== "confirmed" ? `<button class="gbtn pri" id="btn-confirm-script">✓ 确认剧本</button>` : "");
   let t = 0;
   const html = beats.map((beat, i) => {
     const d = beat.duration_sec || 0;
     const range = `${t}–${t + d}s`; t += d;
-    const parts = [`<div class="slug" id="slug-${i}">${beat.scene ? `场景 ${i + 1} · ${esc(beat.scene)}` : `场景 ${i + 1}`} – ${range}</div>`];
+    const parts = [`<div class="slug" id="slug-${i}"><span>${beat.scene ? `场景 ${i + 1} · ${esc(beat.scene)}` : `场景 ${i + 1}`} – ${range}</span><button class="gbtn ch-ai beat-ai" data-i="${i}">✦ AI 修改本场</button></div>`];
     if (beat.action) parts.push(`<div class="action">${esc(beat.action)}</div>`);
     if (beat.dialogue_or_narration) {
       parts.push(`<div class="char">${esc(beat.speaker || "台词 / 旁白")}</div>`);
@@ -648,7 +997,7 @@ function renderScript() {
     }
     if (beat.shot_hints) parts.push(`<div class="hint">镜头提示：${esc(typeof beat.shot_hints === "string" ? beat.shot_hints : JSON.stringify(beat.shot_hints))}</div>`);
     if (i < beats.length - 1) parts.push(`<div class="trans">切至：</div>`);
-    return parts.join("");
+    return `<section class="script-beat">${parts.join("")}</section>`;
   }).join("");
   const mf = c.manifest || {};
   const mfItem = (x) => {
@@ -665,14 +1014,31 @@ function renderScript() {
   for (const [k, v] of Object.entries(mf)) {                 // 兜底：未知键名也不静默隐藏
     if (!(k in mfKnown) && Array.isArray(v) && v.length) mfHtml += mfLine(esc(k), v);
   }
-  sp.innerHTML = html + (mfHtml
-    ? `<div class="manifest" id="script-manifest"><div class="mf-title">资产清单 · S3 定妆 / 场景 / 道具准备依据</div>${mfHtml}</div>` : "");
+  // 资产清单置顶（剧本的“序章”：S3 定妆/场景/道具准备依据），场景连续长卷随后
+  sp.innerHTML = (mfHtml
+    ? `<section class="script-beat manifest" id="script-manifest"><div class="mf-title">资产清单 · S3 定妆 / 场景 / 道具准备依据</div>${mfHtml}</section>` : "") + html;
   const btn = $("#btn-confirm-script");
   if (btn) btn.onclick = () => confirmArtifact("script", s.script_id);
-  // 左侧目录：逐场定位，资产清单殿后
-  const tocItems = beats.map((beat, i) => ({ n: String(i + 1).padStart(2, "0"), t: beat.scene || `场景 ${i + 1}` }));
-  const tocTargets = beats.map((_, i) => $(`#slug-${i}`));
-  if (mfHtml) { tocItems.push({ n: "附", t: "资产清单" }); tocTargets.push($("#script-manifest")); }
+  // AI 改稿入口（剧本可不经故事直接生成，改稿只依赖 script_id）：预填对话指令走 script_update
+  const aiPrefill = (text) => {
+    $("#input").value = text;
+    $("#input").focus();
+    toast("在输入框补充修改诉求后发送，AI 会重写剧本并回到草稿");
+  };
+  $("#btn-ai-script").onclick = () => aiPrefill(`请修改剧本（script_id=${s.script_id}）：`);
+  sp.querySelectorAll(".beat-ai").forEach((el) => {
+    el.onclick = () => {
+      const i = +el.dataset.i, beat = beats[i];
+      aiPrefill(`请修改剧本第${i + 1}场「${(beat.scene || "").trim() || `场景 ${i + 1}`}」（script_id=${s.script_id}），其余场次保持不变：`);
+    };
+  });
+  // 左侧目录：资产清单居首，逐场定位；点击跳转 + 滚动同步高亮（mountToc）
+  const tocItems = [], tocTargets = [];
+  if (mfHtml) { tocItems.push({ n: "00", t: "资产清单" }); tocTargets.push($("#script-manifest")); }
+  beats.forEach((beat, i) => {
+    tocItems.push({ n: String(i + 1).padStart(2, "0"), t: beat.scene || `场景 ${i + 1}` });
+    tocTargets.push($(`#slug-${i}`));
+  });
   mountToc($("#script-toc"), $("#script-scroll"), `目录 · ${beats.length} 场`, tocItems, tocTargets);
 }
 
@@ -811,7 +1177,7 @@ function renderAssets() {
   if (anchors.length) html += sec("🧷", "设定锚点", anchors.length, anchors.map((a) => card(a, "跨场景锚点")).join(""));
   if (others.length) html += sec("🗂", "其他图片", others.length, others.map((a) => card(a)).join(""));
   box.innerHTML = html;
-  box.querySelectorAll(".mcard").forEach((el) => { el.onclick = () => openPreview(el.dataset.aid); });
+  box.querySelectorAll(".mcard").forEach((el) => { el.onclick = () => openAssetEditor(el.dataset.aid); });
   box.querySelectorAll("[data-upload]").forEach((el) => { el.onclick = () => $("#upload-input").click(); });
 }
 
@@ -1780,6 +2146,199 @@ function openPreview(aid) {
     : a.kind === "image" ? `<img src="${url}" />` : `<audio src="${url}" controls autoplay></audio>`;
   $("#preview-modal").classList.remove("hidden");
 }
+/* 素材详情工作台（图片精修窗口）：左栏描述/标签/参考图/编辑/删除 + 右栏提示词/媒体卡设为/操作行 + 底部图像创作器 */
+const AD_SIZES = [["1024*1024", "1:1"], ["1280*720", "16:9"], ["720*1280", "9:16"], ["768*1024", "3:4"], ["1024*768", "4:3"]];
+function adTime(ts) {
+  if (!ts) return "";
+  const d = new Date(ts * 1000), now = new Date();
+  if (d.toDateString() === now.toDateString()) return "今天";
+  const y = new Date(now); y.setDate(y.getDate() - 1);
+  if (d.toDateString() === y.toDateString()) return "昨天";
+  return `${d.getMonth() + 1}月${d.getDate()}日`;
+}
+function adCost() {
+  const m = (state.models.models || []).find((x) => x.id === state.ad.model);
+  return m ? Math.floor((m.price_per_image_cents || 0) * 1.1) : 0;
+}
+async function openAssetEditor(aid) {
+  const a = assetById(aid);
+  if (!a) { toast("素材不存在", "err"); return; }
+  if (a.kind !== "image") { openPreview(aid); return; }   // 视频/音频走纯预览，工作台只精修图片
+  if (!state.models) {
+    try { state.models = await api("/api/models"); } catch (err) { toast(err.message, "err"); return; }
+  }
+  if (!state.ad || state.ad.aid !== aid) {
+    const gp = a.gen_params || {};
+    const ms = state.models.models.filter((m) => m.type === "image");
+    state.ad = {
+      aid, edit: false, picker: false, markMenu: false,
+      refs: [...(a.refs || [])], prompt: a.prompt || a.description || "",
+      model: ms.some((m) => m.id === a.model) ? a.model : state.models.defaults.image,
+      size: gp.size || "1024*1024",
+    };
+  }
+  renderAssetDetail();
+  $("#preview-modal").classList.remove("hidden");
+}
+function renderAssetDetail() {
+  const a = assetById(state.ad.aid);
+  if (!a) { closePreview(); return; }
+  const st = state.ad;
+  $("#preview-modal .modal-card").classList.add("ad-mode");
+  $("#preview-title").textContent = a.description || shortId(a.id);
+  $("#preview-download").href = `/api/assets/${a.id}/file`;
+  $("#preview-download").classList.remove("hidden");
+  const url = `/api/assets/${a.id}/file`;
+  const spec = (state.sb && state.sb.spec) || {};
+  const isChar = (a.tags || []).includes("角色");
+  const isAnchor = (a.tags || []).includes("锚点") || (spec.anchors || []).includes(a.id);
+  const markLabel = isChar ? "✓ 已设为角色卡" : isAnchor ? "✓ 已设为场景锚点" : "设为…";
+  const ms = state.models.models.filter((m) => m.type === "image");
+  const cur = ms.find((m) => m.id === st.model) || ms[0];
+  if (cur && st.model !== cur.id) st.model = cur.id;
+  const specOpts = AD_SIZES.map(([v, lb]) => `<option value="${v}" ${v === st.size ? "selected" : ""}>${lb} · ${v.replace("*", "×")}</option>`).join("");
+  const refThumb = (id) => `<button class="ad-refth" data-ref="${id}" title="${esc(assetName(id))}">
+    <img loading="lazy" src="/api/assets/${id}/file?thumb=true" alt=""><span>${esc(assetName(id).slice(0, 8))}</span></button>`;
+  const descHtml = st.edit
+    ? `<textarea class="ad-input" id="ad-desc-in" rows="5">${esc(a.description || "")}</textarea>`
+    : `<div class="ad-desc">${esc(a.description || "（无描述）")}</div>`;
+  const tagsHtml = st.edit
+    ? `<input class="ad-input" id="ad-tags-in" value="${esc((a.tags || []).join(", "))}" placeholder="逗号分隔标签">`
+    : `<div class="ad-tags">${(a.tags || []).map((t) => `<span class="chip">${esc(t)}</span>`).join("") || '<span class="ad-dim">无标签</span>'}</div>`;
+  $("#preview-body").classList.add("ad-body");
+  $("#preview-body").innerHTML = `<div class="ad-wrap">
+    <aside class="ad-side">
+      <div class="ad-sec"><div class="ad-lb">描述</div>${descHtml}</div>
+      <div class="ad-sec"><div class="ad-lb">标签</div>${tagsHtml}</div>
+      <div class="ad-sec"><div class="ad-lb">参考图片（原生成所用）</div>
+        <div class="ad-refs">${(a.refs || []).map(refThumb).join("") || '<span class="ad-dim">无参考图</span>'}</div>
+        <button class="gbtn ad-wide" id="ad-upref">⬆ 上传参考图片</button>
+        <input type="file" accept="image/*" id="ad-ref-input" class="hidden"></div>
+      <span class="spacer"></span>
+      <button class="gbtn ad-wide" id="ad-edit">${st.edit ? "💾 保存编辑" : "✎ 编辑"}</button>
+      <button class="gbtn ad-wide danger" id="ad-del">🗑 删除资产</button>
+    </aside>
+    <div class="ad-main">
+      <div class="ad-scroll">
+        <div class="ad-meta"><span class="chip kind">IMAGE</span>
+          <span>${esc(a.model || "未知模型")} · ${esc((a.gen_params || {}).size || "")}</span></div>
+        <div class="ad-prompt">${spec.style ? `<span class="ad-style" title="${esc(spec.style)}">@全局风格</span>` : ""}${esc(a.prompt || a.description || "（无提示词）")}</div>
+        <div class="ad-media"><img src="${url}" />
+          <div class="ad-media-ops">
+            <div class="ad-markwrap"><button class="gbtn" id="ad-mark-btn">${markLabel}</button>
+              ${st.markMenu ? `<div class="ad-menu">
+                <button data-role="character">设为角色卡</button>
+                <button data-role="anchor">设为场景锚点</button>
+                <button data-role="none">取消标记</button></div>` : ""}</div>
+            <button class="icobtn" id="ad-dl" title="下载">⬇</button>
+          </div>
+        </div>
+        <div class="ad-actions">
+          <button class="gbtn" id="ad-reedit">✎ 重新编辑</button>
+          <button class="gbtn" id="ad-regen">⟳ 重新生成</button>
+          <span class="spacer"></span><span class="ad-time">${adTime(a.created_at)}</span>
+        </div>
+      </div>
+      <div class="ad-composer">
+        <div class="ad-comp-refs">
+          <button class="ad-addref" id="ad-addref">＋<span>参考</span></button>
+          ${st.refs.map((id) => `<span class="ad-refchip">${refThumb(id)}<button class="ad-refx" data-x="${id}">✕</button></span>`).join("")}
+          ${st.picker ? `<div class="ad-picker">
+            <div class="ad-picker-h">选择参考图（点击加入/移除）<button class="gbtn" id="ad-picker-up">⬆ 上传</button></div>
+            <div class="ad-picker-grid">${state.assets.filter((x) => x.kind === "image").map((x) =>
+              `<button class="ad-pick ${st.refs.includes(x.id) ? "on" : ""}" data-pick="${x.id}">
+                <img loading="lazy" src="/api/assets/${x.id}/file?thumb=true" alt=""><span>${esc(assetName(x.id).slice(0, 10))}</span></button>`).join("") || '<span class="ad-dim">库内暂无图片</span>'}</div>
+          </div>` : ""}
+        </div>
+        <textarea class="ad-comp-prompt" id="ad-comp-prompt" placeholder="描述你想要创作的内容…">${esc(st.prompt)}</textarea>
+        <div class="ad-comp-bar">
+          <select id="ad-model">${ms.map((m) => `<option ${m.id === st.model ? "selected" : ""}>${m.id}</option>`).join("")}</select>
+          <select id="ad-spec">${specOpts}</select>
+          <span class="spacer"></span>
+          <button class="gbtn pri" id="ad-send">➤ ${yuan(adCost())}</button>
+        </div>
+      </div>
+    </div>
+  </div>`;
+  bindAssetDetail(a);
+}
+function bindAssetDetail(a) {
+  const st = state.ad;
+  const rerender = () => renderAssetDetail();
+  $("#ad-edit").onclick = async () => {
+    if (!st.edit) { st.edit = true; rerender(); return; }
+    try {
+      await api(`/api/assets/${a.id}`, { method: "PATCH", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ description: $("#ad-desc-in").value,
+          tags: $("#ad-tags-in").value.split(/[,，]/).map((s) => s.trim()).filter(Boolean) }) });
+      st.edit = false; toast("素材已更新", "ok");
+      await refreshWorkspace(); rerender();
+    } catch (err) { toast(err.message, "err"); }
+  };
+  $("#ad-del").onclick = async () => {
+    if (!confirm(`删除资产「${a.description || shortId(a.id)}」？文件将一并删除，不可恢复。`)) return;
+    try {
+      await api(`/api/assets/${a.id}`, { method: "DELETE" });
+      toast("资产已删除", "ok"); closePreview(); await refreshWorkspace();
+    } catch (err) { toast(err.message, "err"); }
+  };
+  $("#ad-upref").onclick = () => $("#ad-ref-input").click();
+  $("#ad-ref-input").onchange = async (e) => {
+    const f = e.target.files[0]; e.target.value = "";
+    if (!f) return;
+    const fd = new FormData(); fd.append("file", f); fd.append("description", f.name);
+    try {
+      const r = await api(`/api/projects/${state.pid}/assets`, { method: "POST", body: fd });
+      st.refs.push(r.asset_id); toast(`参考图 ${f.name} 已入库并加入`, "ok");
+      await refreshWorkspace(); rerender();
+    } catch (err) { toast("上传失败：" + err.message, "err"); }
+  };
+  $("#preview-body").querySelectorAll(".ad-refth").forEach((el) => {
+    el.onclick = () => openAssetEditor(el.dataset.ref);
+  });
+  $("#preview-body").querySelectorAll(".ad-refx").forEach((el) => {
+    el.onclick = () => { st.refs = st.refs.filter((x) => x !== el.dataset.x); rerender(); };
+  });
+  $("#ad-mark-btn").onclick = () => { st.markMenu = !st.markMenu; rerender(); };
+  $("#preview-body").querySelectorAll(".ad-menu [data-role]").forEach((el) => {
+    el.onclick = async () => {
+      try {
+        await jpost(`/api/assets/${a.id}/mark`, { role: el.dataset.role });
+        st.markMenu = false; toast("标记已更新", "ok");
+        await refreshWorkspace(); rerender();
+      } catch (err) { toast(err.message, "err"); }
+    };
+  });
+  $("#ad-dl").onclick = () => $("#preview-download").click();
+  $("#ad-reedit").onclick = () => {
+    const ta = $("#ad-comp-prompt"); ta.focus(); ta.scrollIntoView({ behavior: "smooth", block: "center" });
+  };
+  $("#ad-regen").onclick = () => {
+    const gp = a.gen_params || {};
+    const refs = (a.refs || []).length ? `，参考图 aid=[${a.refs.join(", ")}]` : "";
+    const instr = `请重新生成该图像素材（aid=${a.id}）：模型=${a.model || st.model}，尺寸=${gp.size || st.size}${refs}，提示词：${a.prompt || a.description}。新产物入库供对比，保留原素材。`;
+    closePreview(); sendAgent(instr);
+  };
+  $("#ad-addref").onclick = () => { st.picker = !st.picker; rerender(); };
+  const pu = $("#ad-picker-up"); if (pu) pu.onclick = () => $("#ad-ref-input").click();
+  $("#preview-body").querySelectorAll(".ad-pick").forEach((el) => {
+    el.onclick = () => {
+      const id = el.dataset.pick;
+      st.refs = st.refs.includes(id) ? st.refs.filter((x) => x !== id) : [...st.refs, id];
+      rerender();
+    };
+  });
+  $("#ad-comp-prompt").addEventListener("input", (e) => { st.prompt = e.target.value; });
+  $("#ad-model").onchange = (e) => { st.model = e.target.value; rerender(); };
+  $("#ad-spec").onchange = (e) => { st.size = e.target.value; rerender(); };
+  $("#ad-send").onclick = () => {
+    const p = $("#ad-comp-prompt").value.trim();
+    if (!p) { toast("先描述想要创作的内容", "err"); return; }
+    const refs = st.refs.length ? `，参考图 aid=[${st.refs.join(", ")}]` : "";
+    const instr = `请生成图像（素材创作，非分镜）：模型=${st.model}，尺寸=${st.size}${refs}，提示词：${p}。产物入库供对比选用。`;
+    closePreview(); sendAgent(instr);
+  };
+}
 /* 失败任务详情（故事版错误角标入口） */
 function openTaskError(tid) {
   const t = state.tasks.find((x) => x.task_id === tid);
@@ -1818,6 +2377,8 @@ async function openLedger() {
 }
 function closePreview() {
   $("#preview-modal").classList.add("hidden");
+  $("#preview-modal .modal-card").classList.remove("ad-mode");
+  $("#preview-body").classList.remove("ae-mode", "ad-body");
   $("#preview-body").innerHTML = "";
 }
 
@@ -1854,6 +2415,7 @@ async function switchSession(sid) {
   state.tlColor = "neutral"; state.tlJcut = 0;
   await renderHistory();
   connectSSE();
+  refreshCtx();
 }
 async function newProject() {
   const name = prompt("项目名称：", "新项目");
@@ -1892,9 +2454,31 @@ async function uploadAsset(file) {
 async function init() {
   document.querySelectorAll(".tab").forEach((t) => { t.onclick = () => go(t.dataset.view); });
   $("#btn-send").onclick = sendMessage;
-  $("#input").addEventListener("keydown", (e) => {
-    if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendMessage(); }
+  $("#btn-stop").onclick = stopTurn;
+  $("#btn-skills").onclick = openSkills;
+  $("#ctx-pill").onclick = (e) => { e.stopPropagation(); $("#ctx-pop").classList.toggle("hidden"); refreshCtx(); };
+  $("#btn-compact").onclick = compactCtx;
+  // 点击面板外关闭上下文弹层
+  document.addEventListener("click", (e) => {
+    if (!e.target.closest("#ctx-pop") && !e.target.closest("#ctx-pill")) $("#ctx-pop").classList.add("hidden");
   });
+  // 消息区复制委托：代码块复制 / 整条回复复制原文（Markdown 源码）
+  chatBody().addEventListener("click", (e) => {
+    const cb = e.target.closest(".cb-copy");
+    if (cb) { copyText(cb.closest(".codeblock").querySelector("code").textContent); return; }
+    const mc = e.target.closest(".msg-copy");
+    if (mc) { const turn = mc.closest(".msg"); copyText(turn._raw || ""); }
+  });
+  const inp = $("#input");
+  inp.addEventListener("input", () => {
+    // 多行自适应：随内容长高，封顶 160px 后内部滚动
+    inp.style.height = "auto";
+    inp.style.height = Math.min(inp.scrollHeight, 160) + "px";
+  });
+  inp.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); sendMessage(); }
+  });
+  updateSendUi();
   $("#btn-new-project").onclick = newProject;
   $("#budget-pill").onclick = openLedger;
   $("#budget-pill").title = "点击查看花费账本";
@@ -1947,9 +2531,11 @@ async function init() {
   });
   // 轨道内输入框失焦后补刷挂起的时间线重绘（M2 防打断的收尾）
   $("#tl-tracks").addEventListener("focusout", () => setTimeout(maybeFlushTlRender, 0));
-  // Escape 关闭预览/账本弹层
+  // Escape 关闭预览/账本弹层与上下文弹层
   document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && !$("#preview-modal").classList.contains("hidden")) closePreview();
+    if (e.key !== "Escape") return;
+    if (!$("#preview-modal").classList.contains("hidden")) closePreview();
+    $("#ctx-pop").classList.add("hidden");
   });
   // 剪辑视图快捷键：空格播放/暂停 · ←→ seek(Shift±5s) · +-缩放 · 0适配 · Ctrl+Z/Y 撤销重做
   document.addEventListener("keydown", (e) => {

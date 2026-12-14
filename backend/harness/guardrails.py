@@ -41,6 +41,28 @@ def is_paused(session_id: str) -> bool:
     return _paused.get(session_id, False)
 
 
+# ---- 用户停止（进程内）----
+# 停止=中断当前回合+进入暂停态：流式 token 回调/步边界/工具派发前检查，
+# 不硬取消 asyncio 任务（避免工具执行到一半被撕开留下半成品副作用）。
+class TurnStopped(Exception):
+    """用户要求停止：中断 LLM 流式读取，由 Loop 收尾落库。"""
+
+
+_stopped: set[str] = set()
+
+
+def request_stop(session_id: str):
+    _stopped.add(session_id)
+
+
+def stop_requested(session_id: str) -> bool:
+    return session_id in _stopped
+
+
+def clear_stop(session_id: str):
+    _stopped.discard(session_id)
+
+
 class ConfirmationRequired(Exception):
     """闸口触发：Loop 挂起，等待用户确认后从断点续跑。"""
 

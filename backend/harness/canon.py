@@ -18,7 +18,7 @@ from ..models import Asset, Shot, jdump, jload
 from . import pipeline
 
 MAX_BLOCK_CHARS = 8000     # 逐字块总长上限（防上下文膨胀）
-CHAPTER_CHARS = 600        # 每章正文注入上限（匹配 300–600 字章节口径，超长保留开头叙事锚点）
+CHAPTER_CHARS = 600        # 每章正文注入上限（canon 是上下文预算的压缩投影；创作/修订角色经快照拿全文，不受此限）
 MAX_DECISIONS = 30         # 决策日志保留条数
 SHOWN_DECISIONS = 8        # 逐字块展示的最近决策条数
 
@@ -42,6 +42,8 @@ def _brief_lines(brief, chapter_chars: int) -> list[str]:
                       if c.get(k))
     if meta:
         lines.append(meta)
+    if c.get("prologue"):
+        lines.append(f"### 序章 · 基础设定（创作基础，下游逐字承接）\n{c['prologue']}")
     truncated = False
     for i, ch in enumerate(c.get("chapters") or []):
         text = str(ch.get("text") or "")

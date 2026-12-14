@@ -24,12 +24,15 @@ async def dispatch_worker(ctx, args):
         for t in tasks:
             if t.get("role") not in workers.WORKERS or not t.get("task"):
                 return {"error": f"tasks 每项需含合法 role 与 task: {t}"}
-        results = await asyncio.gather(*[
+        results = list(await asyncio.gather(*[
             workers.run_worker(ctx.db, ctx.session, ctx.project,
                                t["role"], t["task"], readonly=True)
             for t in tasks
-        ])
-        return {"parallel": True, "results": list(results)}
+        ]))
+        out = {"parallel": True, "results": results}
+        if any(r.get("stopped") for r in results):
+            out["stopped"] = True  # 任一并行 Worker 响应停止：外层同步收尾
+        return out
     role = args.get("role")
     if role not in workers.WORKERS:
         return {"error": f"未知 Worker 角色: {role}，可用: {list(workers.WORKERS)}"}

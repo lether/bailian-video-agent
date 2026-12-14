@@ -30,6 +30,7 @@ WORKER_DISCIPLINE = """# 纪律（防故事/角色偏移）
 - 故事圣经（canon 逐字块）是故事与角色的唯一事实源：创作必须承接已确认的章节/节拍/设定，禁止另起炉灶。
 - 角色外观/风格一律逐字引用 canon 与身份锁，禁止转述、改写或"优化"设定；提示词中的身份锁块原样保留。
 - 工件快照是 DB 实时事实：ID 引用一律用快照中的完整值，不要凭空编造或凭记忆补全。
+- 逐字保留未涉及章节/节拍：唯一复制源是快照全文或 pipeline_get 原文；canon 逐字块是压缩投影，禁止从它复制正文当逐字源。
 - 需要改动故事/角色设定，或产物草稿需用户确认时：结束任务并在 summary 中说明，由 Supervisor 与用户交互，不要自行确认。
 - 每步只执行一个工具调用；领域知识按需 load_skill，不要凭记忆猜模型参数。
 - 完成任务后用中文输出交接摘要（≤200字）：做了什么/产物 ID/待 Supervisor 处理的事项。不要输出过程流水账。"""
@@ -39,7 +40,8 @@ WORKERS: dict[str, dict] = {
     "story-writer": {
         "title": "故事创作（S1 主题规划）",
         "system": "你是故事创作 Worker，两种任务：①故事创作：brief_create 产分章文字故事（每章一个叙事段落，"
-                  "钩子开场/四拍推进/章末钩子；章节字数按叙事自然展开不做硬性限制，动作链/感官细节/旁观者反应完整，禁止写成梗概）；"
+                  "钩子开场/四拍推进/章末钩子；章节字数按叙事自然展开不做硬性限制，不得按时长/章节数反推字数上限，"
+                  "动作链/感官细节/旁观者反应完整，禁止写成梗概）；"
                   "用户不想写故事时按任务书用概要模式（synopsis=true，chapters 为幕概要）；"
                   "用户提供小说素材时改编落库（novel=true，挖点保主线，分章承接小说章节）；"
                   "②故事扩写/改稿：story_update（append 只传新章；replace 时未涉及章节逐字保留）。"
@@ -147,8 +149,8 @@ STORY_CRITIQUE_PROMPT = (
     "[自检修订轮] 故事草稿已落库。现在对照 story-craft 的自检清单逐条检查刚产出的草稿："
     "每章叙事是否自然完整（字数不设硬性限制，但四拍/动作链/感官细节齐全，不是被压缩的梗概；太短按扩写优先级补情绪密度）/"
     "开场钩子/章节四拍（目标→阻碍→转折→钩子）/情绪回报密度（无连续抽象抒情死区）/"
-    "可视化动作而非情绪宣布/与 canon 逐字块一致/扩写改稿时未涉及章节是否逐字保留。"
-    "有硬伤：用 story_update 修订一次（无需改动的章节逐字保留）；"
+    "可视化动作而非情绪宣布/与 canon 逐字块一致/扩写改稿时未涉及章节是否逐字保留（复制源用快照全文，canon 是压缩投影）。"
+    "有硬伤：用 story_update 修订一次（无需改动的章节从快照全文逐字复制）；"
     "全部达标：直接输出交接摘要。只允许这一轮修订，不要循环自检。"
 )
 SCRIPT_CRITIQUE_PROMPT = (
@@ -165,8 +167,12 @@ _CRITIQUE_RULES = {
 }
 
 
-def snapshot(db, project) -> dict:
-    """工件快照：DB 实时事实的确定性投影（Worker 任务书附件）。"""
+def snapshot(db, project, full_story: bool = False) -> dict:
+    """工件快照：DB 实时事实的确定性投影（Worker 任务书附件）。
+
+    full_story=True（story-writer/screenwriter）：章节携全文——修订/改编逐字保留的唯一复制源，
+    防从 canon 压缩块复制正文导致故事越改越短。
+    """
     brief = pipeline.latest_brief(db, project.id)
     script = pipeline.latest_script(db, project.id)
     sb = pipeline.latest_storyboard(db, project.id)
@@ -175,7 +181,10 @@ def snapshot(db, project) -> dict:
         c = jload(brief.content_json)
         out["brief"] = {"brief_id": brief.id, "status": brief.status,
                         "theme": c.get("theme"), "style": c.get("style"),
-                        "chapters": [ch.get("title") for ch in c.get("chapters") or []]}
+                        "prologue": c.get("prologue"),   # 序章·基础设定原文：整个创作的基础信息
+                        "chapters": ([{"title": ch.get("title"), "text": ch.get("text")}
+                                      for ch in c.get("chapters") or []] if full_story
+                                     else [ch.get("title") for ch in c.get("chapters") or []])}
     if script is not None:
         c = jload(script.content_json)
         out["script"] = {"script_id": script.id, "status": script.status,
@@ -228,14 +237,19 @@ def build_messages(db, project, role: str, task: str) -> list[dict]:
         parts.append(canon_block)
     parts.append("# 任务书（Supervisor 派发）\n" + task)
     parts.append("# 工件快照（DB 实时事实，JSON）\n```json\n"
-                 + json.dumps(snapshot(db, project), ensure_ascii=False) + "\n```")
+                 + json.dumps(snapshot(db, project, full_story=(role in ("story-writer", "screenwriter"))),
+                              ensure_ascii=False) + "\n```")
     return [{"role": "system", "content": system},
             {"role": "user", "content": "\n\n".join(parts)}]
 
 
-def _result_message(call_id: str, result: dict) -> dict:
+FULLTEXT_CHARS = 24000   # pipeline_get 全文读豁免投影截断：章节/节拍全文是逐字复制源，截尾会丢章
+
+
+def _result_message(call_id: str, result: dict, name: str = "") -> dict:
+    cap = FULLTEXT_CHARS if name == "pipeline_get" else config.TOOL_RESULT_CHARS
     return {"role": "tool", "tool_call_id": call_id,
-            "content": json.dumps(result, ensure_ascii=False)[:config.TOOL_RESULT_CHARS]}
+            "content": json.dumps(result, ensure_ascii=False)[:cap]}
 
 
 async def run_worker(db, session, project, role: str, task: str, state: dict | None = None,
@@ -264,6 +278,12 @@ async def run_worker(db, session, project, role: str, task: str, state: dict | N
         "role": role, "task": task[:200], "resumed": state is not None, "readonly": readonly})
 
     for _ in range(max(1, spec["max_steps"] - steps)):
+        if guardrails.stop_requested(session.id):
+            # 用户点停止：Worker 立即让位，外层 Supervisor 同步收尾（在途任务自然结束）
+            summary = "用户已停止本轮：Worker 中断推进，未提交新生成任务。"
+            events.emit(db, session.id, "worker_done", {"role": role, "steps": steps, "stopped": True})
+            return {"role": role, "summary": summary, "steps": steps,
+                    "artifacts": artifacts[-20:], "stopped": True}
         if guardrails.is_paused(session.id):
             # 用户插话暂停：Worker 立即让位（在途任务自然结束，不再提交新生成）
             summary = "用户已要求暂停：Worker 停止推进，未提交新生成任务。等用户恢复后由 Supervisor 重新派发。"
@@ -302,7 +322,7 @@ async def run_worker(db, session, project, role: str, task: str, state: dict | N
             except Exception as e:
                 log.exception("Worker %s 工具 %s 执行失败", role, call["name"])
                 result = {"error": str(e)}
-        messages.append(_result_message(call["id"], result))
+        messages.append(_result_message(call["id"], result, call["name"]))
         if isinstance(result, dict):
             artifacts.append({"tool": call["name"], **result})
         # 创作草稿落库后注入一次自检修订轮（故事/剧本各对照本角色 Skill；从 messages 推导已注入标记，断点重入不重复）
@@ -340,7 +360,7 @@ async def resume_worker(db, session, project, envelope: dict, approved: bool) ->
     else:
         result = {"rejected": True,
                   "message": "用户拒绝了本次执行。请调整方案（降低成本/换档位）或结束任务交由 Supervisor 询问用户，不要原样重试。"}
-    messages.append(_result_message(call["id"], result))
+    messages.append(_result_message(call["id"], result, call["name"]))
     artifacts = envelope.get("artifacts") or []
     if isinstance(result, dict):
         artifacts.append({"tool": call["name"], **result})

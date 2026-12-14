@@ -362,8 +362,37 @@ def test_story_length_contract():
     for text in layers:
         assert "300–600" not in text and "100–300" not in text   # 无硬性字数区间
         assert "梗概" in text                                     # 质量约束：不写压缩梗概
+    # 参考层（L3）同口径：写作期最强信号不得残留字数帽/短章偏置
+    for ref in ("references/chapter-craft.md", "references/structure.md"):
+        t = skills.load("story-craft", ref=ref)
+        assert "300–600" not in t and "100–300" not in t
+    assert "字数不是质量指标" in skills.load("story-craft")      # 不得按时长/章节数反推字数上限
     assert "自然" in workers.STORY_CRITIQUE_PROMPT               # 自检轮查叙事完整性而非字数
     assert canon.CHAPTER_CHARS >= 600                       # canon 注入预算宽裕，不压缩自然长章节
+
+
+def test_story_fulltext_copy_source(db, project):
+    """修订/改编逐字复制源：story-writer/screenwriter 快照携章节全文（canon 是压缩投影）；
+    其他角色仅标题；pipeline_get 全文读豁免 4000 投影截断（截尾会丢章）。"""
+    from backend import config
+    from backend.models import Brief
+    text = "海边叙事铺陈。" * 80   # 800 字/章，超 canon 600 压缩线
+    db.add(Brief(project_id=project.id, status="confirmed",
+                 content_json=jdump({"theme": "海边", "prologue": "一句话故事：男孩与海",
+                                     "chapters": [{"title": "章1", "text": text}]})))
+    db.flush()
+    for role in ("story-writer", "screenwriter"):
+        msgs = workers.build_messages(db, project, role, "S1 故事创作")
+        assert text in msgs[1]["content"], role   # 全文进一次性上下文
+    snap = workers.snapshot(db, project)
+    assert snap["brief"]["chapters"] == ["章1"]   # 默认投影仍仅标题，控上下文预算
+    assert snap["brief"]["prologue"] == "一句话故事：男孩与海"   # 序章基础信息全角色可见
+    assert "序章 · 基础设定" in canon.build_block(db, project)   # canon 简报段注入序章原文
+    long_result = {"story": "x" * 9000}
+    full = workers._result_message("t1", long_result, "pipeline_get")
+    assert len(full["content"]) > config.TOOL_RESULT_CHARS
+    cut = workers._result_message("t2", long_result, "asset_list")
+    assert len(cut["content"]) <= config.TOOL_RESULT_CHARS
 
 
 def test_reviewer_separation():

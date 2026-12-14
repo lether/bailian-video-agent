@@ -5,6 +5,7 @@ import asyncio
 import json
 import logging
 import uuid
+import zipfile
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Optional
@@ -14,13 +15,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from . import config
 from .db import init_db, session_scope
 from .engine import archive
 from .engine.worker import engine
-from .harness import events, loop, pipeline
+from .harness import context, events, guardrails, loop, pipeline, skills
 from .media import ffmpeg
 from .models import (
     Asset, Brief, EditPlan, Event, Ledger, Message, Project, Script, Session, Shot, Storyboard,
@@ -32,12 +33,28 @@ log = logging.getLogger("bv.api")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    global _main_loop
+    _main_loop = asyncio.get_running_loop()
     init_db()
+    recover_stale_sessions()
     if ffmpeg.find_cjk_font() is None:
         log.warning("未找到 CJK 字体：字幕烧录将在合成末段失败，请安装 Noto Sans CJK / 文泉驿")
     await engine.start()
     yield
     await engine.stop()
+
+
+def recover_stale_sessions():
+    """启动恢复：进程重启后 running 会话的 Loop 已不存在，置回 idle 并落系统提示，
+    避免前端永久 busy/手动压缩被 409 拒绝。awaiting_confirmation 闸门可恢复，不动。"""
+    with session_scope() as db:
+        stale = db.scalars(select(Session).where(Session.status == "running")).all()
+        for s in stale:
+            s.status = "idle"
+            db.add(Message(session_id=s.id, role="user", content_json=jdump(
+                {"text": "[系统] 服务重启，上一回合已中断。说「继续」可恢复推进。", "system_event": True})))
+        if stale:
+            log.warning("启动恢复：%d 个中断会话置回 idle", len(stale))
 
 
 app = FastAPI(title="Bailian Video Manage Agent", lifespan=lifespan)
@@ -80,10 +97,12 @@ class UiComposeIn(BaseModel):
 
 class StoryEditIn(BaseModel):
     chapters: list[dict]
+    meta: Optional[dict] = None   # 序章·基础设定（prologue 原文 + logline/style/audio_plan/total_duration/aspect）白名单写
 
 
 # ---------- 后台执行 ----------
 _bg_tasks: set = set()  # 强引用：asyncio 只弱引用任务，不持有会被 GC 静默回收
+_main_loop = None       # 主事件循环：同步端点跑在线程池，需跨线程投递
 
 
 def _spawn(coro_factory):
@@ -94,9 +113,22 @@ def _spawn(coro_factory):
         except Exception:
             log.exception("后台会话执行失败")
 
-    task = asyncio.create_task(runner())
-    _bg_tasks.add(task)
-    task.add_done_callback(_bg_tasks.discard)
+    async def _submit():
+        task = asyncio.create_task(runner())
+        _bg_tasks.add(task)
+        task.add_done_callback(_bg_tasks.discard)
+
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        # 同步端点（线程池）：投递回主循环，保持强引用与异常日志一致
+        if _main_loop is None or not _main_loop.is_running():
+            raise RuntimeError("主事件循环未就绪，无法投递后台任务")
+        asyncio.run_coroutine_threadsafe(_submit(), _main_loop)
+    else:
+        task = asyncio.create_task(runner())
+        _bg_tasks.add(task)
+        task.add_done_callback(_bg_tasks.discard)
 
 
 # ---------- 配置与项目 ----------
@@ -219,7 +251,7 @@ async def post_message(sid: str, text: str = Form(""), files: Optional[list[Uplo
 
 
 @app.post("/api/sessions/{sid}/confirmations")
-def confirm(sid: str, body: ConfirmIn):
+async def confirm(sid: str, body: ConfirmIn):
     with session_scope() as db:
         s = db.get(Session, sid)
         if s is None:
@@ -239,6 +271,131 @@ def get_pending(sid: str):
             raise HTTPException(404, "会话不存在")
         return {"status": s.status,
                 "pending": jload(s.pending_json) if s.pending_json else None}
+
+
+@app.post("/api/sessions/{sid}/stop")
+def stop_session(sid: str):
+    """停止当前回合：运行中→流式/步边界即时中断；待确认→取消闸门；空闲→置暂停防自动唤醒。
+    在途生成任务不取消（平台侧继续完成并归档，取消仅停本地跟踪），停止即暂停，说「继续」恢复。"""
+    with session_scope() as db:
+        s = db.get(Session, sid)
+        if s is None:
+            raise HTTPException(404, "会话不存在")
+        if s.status == "awaiting_confirmation":
+            s.pending_json = ""
+            s.status = "idle"
+            guardrails.set_paused(sid)
+            text = "[已停止] 待确认事项已取消，未执行任何操作。说「继续」可恢复推进。"
+            db.add(Message(session_id=sid, role="assistant", content_json=jdump({"text": text})))
+            events.emit(db, sid, "confirmation_resolved", {"approved": False, "stopped": True})
+            events.emit(db, sid, "message_done", {"text": text, "stopped": True})
+            return {"stopped": True, "note": "待确认事项已取消"}
+        if s.status == "running":
+            guardrails.request_stop(sid)
+            return {"stopping": True, "note": "停止指令已下达：流式读取/步边界即时中断"}
+        guardrails.set_paused(sid)
+        return {"stopped": True, "note": "会话空闲：已置暂停态，自动唤醒不会续跑"}
+
+
+@app.get("/api/sessions/{sid}/context")
+def session_context(sid: str):
+    """上下文用量面板：估算 token/阈值/消息数/摘要，前端指示器与手动压缩的事实源。"""
+    with session_scope() as db:
+        s = db.get(Session, sid)
+        if s is None:
+            raise HTTPException(404, "会话不存在")
+        p = db.get(Project, s.project_id)
+        msgs = context.build(db, s, p)
+        n = db.scalar(select(func.count(Message.id)).where(Message.session_id == sid)) or 0
+        return {"est_tokens": context._est_tokens(msgs), "limit": config.CONTEXT_TOKEN_LIMIT,
+                "messages": n, "window": config.HISTORY_WINDOW,
+                "summary_chars": len(s.ctx_summary or ""), "summary": s.ctx_summary or "",
+                "tokens_used": s.tokens_used, "token_budget": config.SESSION_TOKEN_BUDGET,
+                "status": s.status}
+
+
+@app.post("/api/sessions/{sid}/compact")
+async def compact_context(sid: str):
+    """手动压缩上下文：窗口外旧消息压成五节结构化摘要（全文在消息库可恢复）。运行中拒绝。"""
+    with session_scope() as db:
+        s = db.get(Session, sid)
+        if s is None:
+            raise HTTPException(404, "会话不存在")
+        if s.status == "running":
+            raise HTTPException(409, "回合运行中：步边界会自动压缩，手动压缩请先停止")
+
+    async def job(db):
+        s = db.get(Session, sid)
+        before = s.ctx_summary
+        await context.maybe_compress(db, s, force=True)
+        events.emit(db, sid, "context_compacted", {
+            "summary_chars": len(s.ctx_summary or ""), "manual": True,
+            "noop": s.ctx_summary == before})
+
+    _spawn(job)
+    return {"accepted": True}
+
+
+# ---------- Skills（内置工艺库 + 用户自定义） ----------
+def _skill_out(s: dict) -> dict:
+    return {k: v for k, v in s.items() if k != "path"}
+
+
+@app.get("/api/skills")
+def api_list_skills():
+    return {"skills": [_skill_out(s) for s in skills.list_skills()]}
+
+
+class SkillIn(BaseModel):
+    name: str
+    description: str = ""
+    content: str
+
+
+@app.post("/api/skills")
+def api_create_skill(body: SkillIn):
+    """UI 手写新建自定义 Skill：落 skills/<name>/SKILL.md，下一轮上下文构建即进 System 目录。"""
+    try:
+        return _skill_out(skills.create_skill(body.name, body.description, body.content))
+    except FileExistsError as e:
+        raise HTTPException(409, str(e))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.post("/api/skills/upload")
+async def api_upload_skill(file: UploadFile = File(...)):
+    """上传安装：.md 单文件 / .zip 技能包（含 SKILL.md 与 references 等资源）。"""
+    data = await file.read()
+    try:
+        return _skill_out(skills.install_upload(file.filename or "skill.md", data))
+    except FileExistsError as e:
+        raise HTTPException(409, str(e))
+    except (ValueError, UnicodeDecodeError, zipfile.BadZipFile) as e:
+        raise HTTPException(400, f"技能包无效: {e}")
+
+
+class SkillToggleIn(BaseModel):
+    enabled: bool
+
+
+@app.post("/api/skills/{name}/toggle")
+def api_toggle_skill(name: str, body: SkillToggleIn):
+    try:
+        return _skill_out(skills.set_enabled(name, body.enabled))
+    except KeyError as e:
+        raise HTTPException(404, str(e))
+
+
+@app.delete("/api/skills/{name}")
+def api_delete_skill(name: str):
+    try:
+        skills.delete_skill(name)
+    except KeyError as e:
+        raise HTTPException(404, str(e))
+    except PermissionError as e:
+        raise HTTPException(403, str(e))
+    return {"ok": True}
 
 
 @app.get("/api/sessions/{sid}/events")
@@ -302,17 +459,119 @@ def list_assets(pid: str, kind: Optional[str] = None):
         if kind:
             q = q.where(Asset.kind == kind)
         rows = db.scalars(q.order_by(Asset.created_at.desc())).all()
+        # 精修面板需原生成提示词：经 meta.task_id 关联任务入参，一次预加载避免逐素材查库
+        tasks = {t.id: t for t in db.scalars(select(Task).where(Task.project_id == pid)).all()}
         out = []
         for a in rows:
             meta = jload(a.meta_json, {})
+            t = tasks.get(meta.get("task_id"))
+            tp = jload(t.params_json, {}) if t is not None else {}
             out.append({"asset_id": a.id, "id": a.id, "kind": a.kind, "source": a.source,
                         "description": a.description, "tags": jload(a.tags_json, []),
                         "has_thumb": bool(a.thumb_path),
                         "duration_sec": meta.get("duration_sec"),
                         "width": meta.get("width"), "height": meta.get("height"),
                         "edit_plan_id": meta.get("edit_plan_id"),
+                        "prompt": tp.get("prompt") or (tp.get("input") or {}).get("prompt") or "",
+                        "model": meta.get("model") or (t.model_id if t is not None else None),
+                        "refs": tp.get("refs") or [],
+                        "gen_params": tp.get("parameters") or {},
                         "created_at": a.created_at})
         return out
+
+
+@app.get("/api/models")
+def list_models():
+    """创作器模型/规格/报价清单（图像+视频），前端选择器与预估花费的事实源。"""
+    reg = config.registry()
+    out = []
+    for mid, m in reg["models"].items():
+        if m.get("type") not in ("image", "video"):
+            continue
+        out.append({"id": mid, "type": m["type"],
+                    "price_per_image_cents": m.get("price_per_image_cents"),
+                    "price_per_second_cents": m.get("price_per_second_cents"),
+                    "resolutions": m.get("resolutions"), "durations": m.get("durations")})
+    return {"models": out,
+            "defaults": {"image": reg["defaults"]["image"], "video": reg["defaults"]["video"]}}
+
+
+class AssetEditIn(BaseModel):
+    description: Optional[str] = None
+    tags: Optional[list] = None
+
+
+@app.patch("/api/assets/{aid}")
+def edit_asset(aid: str, body: AssetEditIn):
+    """素材精修·编辑：描述/标签确定性白名单写（与 asset_tag 同口径）。"""
+    with session_scope() as db:
+        a = db.get(Asset, aid)
+        if a is None:
+            raise HTTPException(404, "素材不存在")
+        if body.description is not None:
+            a.description = str(body.description).strip()
+        if body.tags is not None:
+            a.tags_json = jdump([str(t).strip() for t in body.tags if str(t).strip()])
+        return {"ok": True, "asset_id": a.id}
+
+
+class AssetMarkIn(BaseModel):
+    role: str   # character=角色卡 / anchor=场景锚点 / none=取消标记
+
+
+@app.post("/api/assets/{aid}/mark")
+def mark_asset(aid: str, body: AssetMarkIn):
+    """素材精修·设为：角色卡打『角色』标签（canon 角色卡源），锚点入分镜 spec.anchors。"""
+    if body.role not in ("character", "anchor", "none"):
+        raise HTTPException(400, "role 需为 character/anchor/none")
+    with session_scope() as db:
+        a = db.get(Asset, aid)
+        if a is None:
+            raise HTTPException(404, "素材不存在")
+        tags = [t for t in jload(a.tags_json, []) if t not in ("角色", "锚点")]
+        if body.role == "character":
+            tags.append("角色")
+        if body.role == "anchor":
+            tags.append("锚点")
+        a.tags_json = jdump(tags)
+        sb = pipeline.latest_storyboard(db, a.project_id)
+        if sb is not None:
+            spec = jload(sb.spec_json, {})
+            anchors = [x for x in (spec.get("anchors") or []) if x != aid]
+            if body.role == "anchor":
+                anchors.append(aid)
+            spec["anchors"] = anchors
+            sb.spec_json = jdump(spec)
+        return {"ok": True, "asset_id": aid, "role": body.role}
+
+
+@app.delete("/api/assets/{aid}")
+def delete_asset(aid: str):
+    """素材精修·删除：被分镜选片占用拦截（409）；清锚点/refs 引用后删库删文件。"""
+    with session_scope() as db:
+        a = db.get(Asset, aid)
+        if a is None:
+            raise HTTPException(404, "素材不存在")
+        if db.scalars(select(Shot).where(Shot.chosen_asset_id == aid)).first() is not None:
+            raise HTTPException(409, "该素材已被分镜选片占用，请先换片后再删除")
+        sbs = db.scalars(select(Storyboard).where(Storyboard.project_id == a.project_id)).all()
+        for sb in sbs:
+            spec = jload(sb.spec_json, {})
+            if aid in (spec.get("anchors") or []):
+                spec["anchors"] = [x for x in spec["anchors"] if x != aid]
+                sb.spec_json = jdump(spec)
+        for sh in db.scalars(select(Shot).where(Shot.storyboard_id.in_([s.id for s in sbs]))).all():
+            refs = jload(sh.refs_json, [])
+            if aid in refs:
+                sh.refs_json = jdump([x for x in refs if x != aid])
+        for p in (a.path, a.thumb_path):
+            if p:
+                try:
+                    Path(p).unlink(missing_ok=True)
+                except OSError:
+                    pass
+        db.delete(a)
+        return {"ok": True, "asset_id": aid}
 
 
 @app.post("/api/projects/{pid}/assets")
@@ -372,6 +631,26 @@ def list_storyboards(pid: str):
     with session_scope() as db:
         sbs = db.scalars(select(Storyboard).where(Storyboard.project_id == pid)
                          .order_by(Storyboard.version.desc())).all()
+        # 历史镜头 refs_json 可能缺生成时并入的锚点/尾帧：按每镜最新任务的 refs 补齐展示；
+        # 更早的任务未留存 refs id，从参考图 URL 文件名反解（仅限本项目现存资产）
+        from urllib.parse import unquote, urlparse
+        asset_ids = {a.id for a in db.scalars(select(Asset).where(Asset.project_id == pid)).all()}
+        latest_refs: dict = {}
+        for t in db.scalars(select(Task).where(Task.project_id == pid)
+                            .order_by(Task.created_at.desc())).all():
+            if t.shot_id and t.shot_id not in latest_refs:
+                tp = jload(t.params_json, {})
+                refs = list(tp.get("refs") or [])
+                if not refs:
+                    inp = tp.get("input") or {}
+                    urls = list(inp.get("ref_images_url") or [])
+                    if inp.get("img_url"):
+                        urls.append(inp["img_url"])
+                    for u in urls:
+                        aid = unquote(urlparse(u).path).rsplit("/", 1)[-1].rsplit(".", 1)[0]
+                        if aid in asset_ids:
+                            refs.append(aid)
+                latest_refs[t.shot_id] = refs
         out = []
         for sb in sbs:
             shots = db.scalars(select(Shot).where(Shot.storyboard_id == sb.id).order_by(Shot.idx)).all()
@@ -389,7 +668,8 @@ def list_storyboards(pid: str):
                 shot_out.append({"shot_id": s.id, "idx": s.idx, "prompt": s.prompt,
                                  "params": params, "status": s.status,
                                  "chosen_asset_id": s.chosen_asset_id,
-                                 "refs": jload(s.refs_json, []), "optimized": s.optimized,
+                                 "refs": list(dict.fromkeys(jload(s.refs_json, []) + latest_refs.get(s.id, []))),
+                                 "optimized": s.optimized,
                                  "audio_refs": jload(s.audio_refs_json, []),
                                  "prompt_draft": s.prompt_draft, "attempts": s.attempts,
                                  "last_review": jload(s.last_review_json, {})})
@@ -460,6 +740,19 @@ def edit_story(bid: str, body: StoryEditIn):
         if not title or not text:
             raise HTTPException(400, f"第 {i + 1} 章缺少标题或正文")
         chapters.append({"title": title, "text": text})
+    meta = {}
+    if body.meta:
+        for k in ("prologue", "logline", "style", "audio_plan", "aspect"):
+            if k in body.meta:
+                meta[k] = str(body.meta[k] or "").strip()
+        if "total_duration" in body.meta:
+            try:
+                td = float(body.meta["total_duration"])
+            except (TypeError, ValueError):
+                raise HTTPException(400, "total_duration 需为数字")
+            if td <= 0:
+                raise HTTPException(400, "total_duration 需大于 0")
+            meta["total_duration"] = td
     with session_scope() as db:
         b = db.get(Brief, bid)
         if b is None:
@@ -467,6 +760,7 @@ def edit_story(bid: str, body: StoryEditIn):
         c = jload(b.content_json)
         c["chapters"] = chapters
         c["story"] = "\n\n".join(ch["text"] for ch in chapters)
+        c.update(meta)
         b.content_json = jdump(c)
         b.status = "draft"
         return {"brief_id": b.id, "status": b.status, "chapters": len(chapters)}

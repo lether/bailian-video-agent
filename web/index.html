@@ -205,31 +205,40 @@
       <!-- 右栏：与 harness 对话 -->
       <div class="panel chat">
         <div class="chat-head">
+          <span class="spacer"></span>
           <button class="newchat" id="btn-new-session">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M12 9v6M9 12h6" /></svg>
             新对话
           </button>
           <select id="session-select" class="session-select" title="切换会话"></select>
         </div>
-        <div class="assistant-row">
-          <span class="lb">视频助手</span>
-          <span class="assistant"><span class="ic">🎬</span><span id="stage-label">片语 Agent</span></span>
-        </div>
         <div class="chat-body" id="chat-body"></div>
         <div class="chat-input">
-          <textarea id="input" placeholder="输入想法，Agent 会推进产线并把中间产物写入左侧工作区"></textarea>
+          <textarea id="input" rows="1" title="Enter 发送 · Shift+Enter 换行" placeholder="输入想法，Agent 会推进产线并把中间产物写入左侧工作区"></textarea>
           <div class="ci-foot">
             <label class="attach" title="上传附件">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m21 12-8.5 8.5a5 5 0 0 1-7-7L14 5a3.5 3.5 0 0 1 5 5l-8.5 8.5a2 2 0 0 1-3-3L16 7" /></svg>
               <input type="file" id="attach-input" multiple hidden />
             </label>
             <span id="attach-list" class="attach-list"></span>
+            <button class="ctx-pill" id="ctx-pill" title="上下文用量：点击查看与压缩">
+              <span class="ctx-bar"><i id="ctx-fill"></i></span><span id="ctx-text">–</span>
+            </button>
+            <button class="headbtn" id="btn-skills" title="Skills 工艺库：内置工艺 + 自定义上传/启停">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2 2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5"/></svg>
+              Skills
+            </button>
             <span class="spacer"></span>
-            <span class="confirm-mode" id="confirm-mode" title="预算/合成等高风险操作需人工确认">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M8 13V5.5a1.5 1.5 0 0 1 3 0V12m0-6.5v-1a1.5 1.5 0 0 1 3 0V12m0-5.5a1.5 1.5 0 0 1 3 0V12m0-3.5a1.5 1.5 0 0 1 3 0V16a6 6 0 0 1-6 6h-2c-3 0-4.5-1-6-3.5L4 14a1.7 1.7 0 0 1 3-1.5l1 1.5" /></svg>
-              手动确认
-            </span>
+            <button class="stop hidden" id="btn-stop" title="停止生成：即时中断，在途任务继续归档，说「继续」可恢复">■</button>
             <button class="send" id="btn-send" title="发送">↵</button>
+          </div>
+          <div class="ctx-pop hidden" id="ctx-pop">
+            <div class="cp-detail" id="ctx-detail"></div>
+            <details class="cp-sum"><summary>压缩摘要（窗口外旧消息的结构化记忆）</summary><div id="ctx-summary"></div></details>
+            <div class="cp-actions">
+              <button class="gbtn pri" id="btn-compact">⇲ 压缩上下文</button>
+              <span class="cp-hint">旧消息压成五节摘要，全文在消息库可恢复；运行中由步边界自动压缩</span>
+            </div>
           </div>
         </div>
       </div>

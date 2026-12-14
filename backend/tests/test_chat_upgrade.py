@@ -1,0 +1,220 @@
+"""聊天工作台升级回归：停止（流式/步边界/闸门/Worker）/ 上下文用量与手动压缩 / 自定义 Skill 管理。"""
+from __future__ import annotations
+
+import asyncio
+import json
+import zipfile
+from io import BytesIO
+
+import pytest
+from sqlalchemy import select
+
+from backend import config
+from backend.harness import guardrails, loop, skills, workers
+from backend.models import Message, Session, jdump, jload
+from backend.providers import llm
+
+
+def _msgs(db, sid, role=None):
+    q = select(Message).where(Message.session_id == sid)
+    if role:
+        q = q.where(Message.role == role)
+    return db.scalars(q.order_by(Message.id)).all()
+
+
+async def test_stop_interrupts_stream_and_keeps_partial(db, project, session, monkeypatch):
+    """流式读取中点停止：即时中断，已生成部分保留，收尾落库+暂停态防自动唤醒。"""
+    async def fake_chat(messages, tools=None, on_token=None, **kw):
+        await on_token("部分回答")
+        guardrails.request_stop(session.id)      # 模拟用户在流式输出中点停止
+        await on_token("不应出现")
+        return {"text": "完整回答", "tool_calls": [], "usage": {}}
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    await loop.run_turn(db, session.id, "测试停止")
+    text = jload(_msgs(db, session.id, "assistant")[-1].content_json)["text"]
+    assert "部分回答" in text and "已停止" in text and "不应出现" not in text
+    assert session.status == "idle"
+    assert guardrails.is_paused(session.id) and not guardrails.stop_requested(session.id)
+    # 「继续」恢复：暂停态解除，新回合正常完成
+    async def ok_chat(messages, **kw):
+        return {"text": "已恢复", "tool_calls": [], "usage": {}}
+    monkeypatch.setattr(llm, "chat", ok_chat)
+    await loop.run_turn(db, session.id, "继续推进")
+    assert not guardrails.is_paused(session.id)
+    assert jload(_msgs(db, session.id, "assistant")[-1].content_json)["text"] == "已恢复"
+    guardrails.clear_paused(session.id)
+
+
+async def test_stop_blocks_tool_dispatch(db, project, session, monkeypatch):
+    """LLM 返回工具调用后、派发前点停止：工具不得执行（无副作用）。"""
+    async def fake_chat(messages, **kw):
+        guardrails.request_stop(session.id)
+        return {"text": "", "usage": {}, "tool_calls": [
+            {"id": "x1", "name": "estimate_cost", "arguments": "{}"}]}
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    await loop.run_turn(db, session.id, "测试工具前停止")
+    assert not _msgs(db, session.id, "tool")          # 工具未执行
+    assert "已停止" in jload(_msgs(db, session.id, "assistant")[-1].content_json)["text"]
+    assert session.status == "idle"
+    guardrails.clear_paused(session.id)
+
+
+async def test_worker_yields_on_stop(db, project, session, monkeypatch):
+    """Worker 子 Loop 步边界响应停止：不再调 LLM，结构化交回 stopped。"""
+    async def no_chat(messages, **kw):
+        raise AssertionError("停止后 Worker 不得再调 LLM")
+
+    monkeypatch.setattr(llm, "chat", no_chat)
+    guardrails.request_stop(session.id)
+    r = await workers.run_worker(db, session, project, "reviewer", "核查任务")
+    assert r.get("stopped") is True and r["steps"] == 0
+    guardrails.clear_stop(session.id)
+
+
+async def test_stop_rest_three_states(db, project, session):
+    """停止端点：空闲→暂停；待确认→取消闸门落消息；运行中→下停止旗标。"""
+    from fastapi.testclient import TestClient
+    from backend.app import app
+    client = TestClient(app)
+    db.commit()
+    r = client.post(f"/api/sessions/{session.id}/stop").json()
+    assert r["stopped"] is True and guardrails.is_paused(session.id)
+    guardrails.clear_paused(session.id)
+    # 待确认：取消闸门，pending 清空，落停止消息
+    session.status = "awaiting_confirmation"
+    session.pending_json = jdump({"call": {"id": "c", "name": "generate_video", "arguments": "{}"},
+                                  "reason": "amount", "detail": {}})
+    db.commit()
+    r = client.post(f"/api/sessions/{session.id}/stop").json()
+    assert r["stopped"] is True
+    db.expire_all()
+    s = db.get(Session, session.id)
+    assert s.status == "idle" and not s.pending_json
+    assert "已停止" in jload(_msgs(db, session.id, "assistant")[-1].content_json)["text"]
+    guardrails.clear_paused(session.id)
+    # 运行中：旗标下达，由 Loop 收尾
+    session.status = "running"
+    db.commit()
+    r = client.post(f"/api/sessions/{session.id}/stop").json()
+    assert r["stopping"] is True and guardrails.stop_requested(session.id)
+    guardrails.clear_stop(session.id)
+    assert client.post("/api/sessions/nope/stop").status_code == 404
+
+
+async def test_restart_recovers_stale_running(db, project, session):
+    """启动恢复：重启遗留的 running 孤儿态置回 idle + 系统提示；闸门态不受影响。"""
+    from backend.app import recover_stale_sessions
+    session.status = "running"
+    other = Session(project_id=project.id, title="闸门会话", status="awaiting_confirmation")
+    db.add(other)
+    db.commit()
+    recover_stale_sessions()
+    db.expire_all()
+    assert db.get(Session, session.id).status == "idle"
+    assert db.get(Session, other.id).status == "awaiting_confirmation"
+    sys_msgs = [m for m in _msgs(db, session.id, "user") if jload(m.content_json).get("system_event")]
+    assert sys_msgs and "服务重启" in jload(sys_msgs[-1].content_json)["text"]
+
+
+async def test_context_panel_and_manual_compact(db, project, session, monkeypatch):
+    """上下文用量透出 + 手动压缩：窗口外旧消息进五节摘要，运行中拒绝。"""
+    from fastapi.testclient import TestClient
+    from backend.app import app
+    client = TestClient(app)
+    monkeypatch.setattr(config, "HISTORY_WINDOW", 2)
+    for i in range(6):
+        db.add(Message(session_id=session.id, role="user" if i % 2 == 0 else "assistant",
+                       content_json=jdump({"text": f"历史消息 {i}"})))
+    db.commit()
+    c = client.get(f"/api/sessions/{session.id}/context").json()
+    assert c["messages"] == 6 and c["limit"] == config.CONTEXT_TOKEN_LIMIT
+    assert c["est_tokens"] > 0 and c["window"] == 2 and c["summary"] == ""
+
+    async def fake_compact(messages, **kw):
+        assert "结构化摘要" in messages[0]["content"]
+        return {"text": "## 用户目标与要求原文\n测试摘要", "tool_calls": [], "usage": {}}
+
+    monkeypatch.setattr(llm, "chat", fake_compact)
+    assert client.post(f"/api/sessions/{session.id}/compact").json()["accepted"] is True
+    await asyncio.sleep(0.3)   # 后台压缩任务（独立门户线程循环）完成
+    c2 = client.get(f"/api/sessions/{session.id}/context").json()
+    assert "测试摘要" in c2["summary"] and c2["summary_chars"] > 0
+    # 运行中拒绝手动压缩（步边界自动压缩仍在）
+    session.status = "running"
+    db.commit()
+    assert client.post(f"/api/sessions/{session.id}/compact").status_code == 409
+    session.status = "idle"
+    db.commit()
+
+
+@pytest.fixture()
+def tmp_skills(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "SKILLS_DIR", tmp_path)
+    (tmp_path / "builtin-craft").mkdir()
+    (tmp_path / "builtin-craft" / "SKILL.md").write_text(
+        "---\nname: builtin-craft\ndescription: 内置工艺\n---\n正文", encoding="utf-8")
+    return tmp_path
+
+
+async def test_skill_create_toggle_delete(db, session, tmp_skills):
+    """手写新建→进 System 目录→停用不进目录且拒加载→启用恢复→删除；内置受保护。"""
+    s = skills.create_skill("my-style", "我的风格规范", "# 风格\n冷色调")
+    assert s["custom"] is True and s["enabled"] is True
+    assert "my-style" in skills.summary()
+    assert "冷色调" in skills.load("my-style")
+    skills.set_enabled("my-style", False)
+    assert "my-style" not in skills.summary()
+    with pytest.raises(KeyError):
+        skills.load("my-style")
+    skills.set_enabled("my-style", True)
+    skills.delete_skill("my-style")
+    assert not (tmp_skills / "my-style").exists()
+    with pytest.raises(PermissionError):
+        skills.delete_skill("builtin-craft")
+    with pytest.raises(FileExistsError):
+        skills.create_skill("builtin-craft", "", "x")
+    with pytest.raises(ValueError):
+        skills.create_skill("../evil", "", "x")
+
+
+async def test_skill_upload_md_and_zip(tmp_skills):
+    """上传安装：.md 单文件（frontmatter 取名）；.zip 技能包保留 references；穿越拒绝。"""
+    md = "---\nname: uploaded-craft\ndescription: 上传工艺\n---\n# 正文\n要点".encode("utf-8")
+    s = skills.install_upload("whatever.md", md)
+    assert s["name"] == "uploaded-craft" and s["custom"] is True
+    buf = BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("pack/SKILL.md", "---\nname: zip-craft\ndescription: 包工艺\n---\n正文")
+        zf.writestr("pack/references/template.md", "# 模板\n示例")
+    s = skills.install_upload("pack.zip", buf.getvalue())
+    assert s["name"] == "zip-craft"
+    assert "references/template.md" in skills.list_refs("zip-craft")
+    assert "示例" in skills.load("zip-craft", ref="references/template.md")
+    evil = BytesIO()
+    with zipfile.ZipFile(evil, "w") as zf:
+        zf.writestr("../evil/SKILL.md", "x")
+    with pytest.raises(ValueError):
+        skills.install_upload("evil.zip", evil.getvalue())
+    with pytest.raises(ValueError):
+        skills.install_upload("bad.txt", b"x")
+
+
+async def test_skills_rest(db, session, tmp_skills):
+    """Skills REST：清单/新建/上传/启停/删除 + 内置删除 403 / 重名 409。"""
+    from fastapi.testclient import TestClient
+    from backend.app import app
+    client = TestClient(app)
+    rows = client.get("/api/skills").json()["skills"]
+    assert any(s["name"] == "builtin-craft" and not s["custom"] for s in rows)
+    r = client.post("/api/skills", json={"name": "rest-craft", "description": "REST 新建", "content": "正文"})
+    assert r.status_code == 200 and r.json()["custom"] is True
+    assert client.post("/api/skills", json={"name": "rest-craft", "content": "x"}).status_code == 409
+    files = {"file": ("up.md", "---\nname: rest-up\ndescription: 上传\n---\n正文".encode("utf-8"), "text/markdown")}
+    assert client.post("/api/skills/upload", files=files).json()["name"] == "rest-up"
+    assert client.post("/api/skills/rest-up/toggle", json={"enabled": False}).json()["enabled"] is False
+    assert client.post("/api/skills/rest-up/toggle", json={"enabled": True}).json()["enabled"] is True
+    assert client.delete("/api/skills/rest-up").json()["ok"] is True
+    assert client.delete("/api/skills/builtin-craft").status_code == 403
+    assert client.delete("/api/skills/nope").status_code == 404

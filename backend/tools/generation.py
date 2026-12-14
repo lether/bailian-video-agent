@@ -196,7 +196,8 @@ async def generate_video(ctx, args):
     parameters: dict = {"duration": duration, "resolution": resolution, "watermark": False}
     if "audio" in args:
         parameters["audio"] = bool(args["audio"])
-    params = {"input": input_dict, "parameters": parameters, "mode": mode}
+    params = {"input": input_dict, "parameters": parameters, "mode": mode,
+              "prompt": prompt, "refs": sorted(ref_ids)}   # refs/prompt 留存供素材精修面板回显
 
     attempt = shot.attempts if shot else 0
     spec = {"kind": "video", "project": ctx.project.id, "shot": args.get("shot_id"),
@@ -221,6 +222,8 @@ async def generate_video(ctx, args):
     if shot:
         shot.status = "generating"
         shot.attempts = attempt + 1
+        # 回写本镜实际使用的完整参考列表（显式 refs+锚点+衔接尾帧）：分镜/提示词引用列同源，避免只显示建版时的旧绑定
+        shot.refs_json = jdump(list(dict.fromkeys(ref_ids)))
         ctx.db.flush()
     return {"task_id": tasks[0].id, "task_ids": [t.id for t in tasks], "status": tasks[0].status,
             "candidates": candidates, "est_cents": est_total, "est_yuan": round(est_total / 100, 2), "model": model,
@@ -243,7 +246,8 @@ async def generate_image(ctx, args):
     parameters = {"n": n}
     if args.get("size"):
         parameters["size"] = args["size"]
-    params = {"prompt": args["prompt"], "ref_urls": ref_urls, "parameters": parameters}
+    params = {"prompt": args["prompt"], "ref_urls": ref_urls, "parameters": parameters,
+              "refs": sorted(ref_ids)}   # refs 留存供素材精修面板回显参考图
 
     attempt = 0
     spec = {"kind": "image", "project": ctx.project.id,

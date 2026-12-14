@@ -77,6 +77,18 @@ async def test_continuity_block_and_anchor_binding(db, project, session, monkeyp
     assert "[全局风格] 赛博朋克霓虹，冷色调" in params["input"]["prompt"]
     assert params["mode"] == "r2v"
     assert len(params["input"]["ref_images_url"]) == 1
+    # 后补锚点：生成时自动并入并回写 refs_json，分镜/提示词引用列不再只显示建版时的旧绑定
+    anchor2 = Asset(project_id=project.id, kind="image", source="upload", path="/tmp/anchor2.png")
+    db.add(anchor2)
+    db.flush()
+    sb = db.get(Storyboard, sb_id)
+    spec = jload(sb.spec_json)
+    spec["anchors"] = [anchor.id, anchor2.id]
+    sb.spec_json = jdump(spec)
+    db.flush()
+    r3 = await registry.dispatch(db, session, _call("generate_video", {"shot_id": shot_id}, "c4"))
+    assert "task_id" in r3, r3
+    assert jload(db.get(Shot, shot_id).refs_json) == [anchor.id, anchor2.id]
 
 
 async def test_anchor_quality_gate(db, project, session):
@@ -116,6 +128,8 @@ async def test_chain_first_last_frame(db, project, session, monkeypatch, tmp_pat
     frames = db.scalars(select(Asset).where(Asset.source == "frame",
                                             Asset.project_id == project.id)).all()
     assert len(frames) == 1 and jload(frames[0].meta_json)["position"] == "last"
+    # 衔接尾帧回写进本镜 refs：引用列与实际生成所用参考同源
+    assert jload(db.get(Shot, s1).refs_json)[0] == frames[0].id
 
 
 async def test_select_shot_asset_invalidates_review(db, project, session):

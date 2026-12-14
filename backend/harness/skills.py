@@ -1,14 +1,20 @@
 """Skills 体系：三层渐进式披露（对标 Agent Skills 开放标准 / anthropics/skills）。
 L1 frontmatter（name+description，System 常驻，触发判据）→ L2 SKILL.md 正文+资源索引（load_skill 按需）
 → L3 references/templates/assets/scripts 单文件（load_skill ref=相对路径 按需）。
-目录规范：name 与目录名一致；正文保持精瘦，长工艺拆 references/，模板放 templates/ 或 assets/。"""
+目录规范：name 与目录名一致；正文保持精瘦，长工艺拆 references/，模板放 templates/ 或 assets/。
+用户自定义：.user 标记区分内置/上传（仅自定义可删），.disabled 标记停用（不进 System 目录）。"""
 from __future__ import annotations
 
+import re
+import shutil
+import zipfile
+from io import BytesIO
 from pathlib import Path
 
 from .. import config
 
 _RESOURCE_DIRS = ("references", "templates", "assets", "scripts")
+_SKILL_MAX_BYTES = 2 * 1024 * 1024   # 上传上限 2MB：Skill 是工艺知识不是素材库
 
 
 def _frontmatter(text: str) -> dict:
@@ -36,7 +42,9 @@ def _parse(md_path: Path) -> dict:
             if line.strip() and not line.startswith(("#", "---", "name:")):
                 description = line.strip()[:120]
                 break
-    return {"name": name, "description": description, "path": str(md_path)}
+    root = md_path.parent
+    return {"name": name, "description": description, "path": str(md_path),
+            "custom": (root / ".user").exists(), "enabled": not (root / ".disabled").exists()}
 
 
 def list_skills() -> list[dict]:
@@ -46,7 +54,7 @@ def list_skills() -> list[dict]:
 
 
 def summary() -> str:
-    skills = list_skills()
+    skills = [s for s in list_skills() if s["enabled"]]
     if not skills:
         return "（无可用 Skill）"
     return "\n".join(f"- {s['name']}: {s['description']}" for s in skills)
@@ -83,6 +91,8 @@ def list_refs(name: str) -> list[str]:
 
 def load(name: str, ref: str | None = None) -> str:
     root = _skill_dir(name)
+    if (root / ".disabled").exists():
+        raise KeyError(f"Skill 已停用: {name}，请在 Skills 面板启用后再加载")
     if ref:
         target = (root / ref).resolve()
         if not target.is_relative_to(root.resolve()) or not target.is_file():
@@ -100,3 +110,114 @@ def load(name: str, ref: str | None = None) -> str:
         text += ("\n\n## 参考文件（L3 资源，用 load_skill(name=\"" + name
                  + "\", ref=\"相对路径\") 按需加载，不要凭记忆猜内容）\n" + "\n".join(lines))
     return text
+
+
+# ---------- 用户自定义 Skill 管理（上传/新建/启停/删除） ----------
+def _safe_name(name: str) -> str:
+    """目录名 sanitize：字母数字下划线连字符与中文，防路径穿越；name 与目录一致是硬规范。
+    含路径分隔符/.. 的名称显式拒绝，不静默洗名（避免恶意输入被无声改名落地）。"""
+    raw = (name or "").strip()
+    if not raw or "/" in raw or "\\" in raw or ".." in raw:
+        raise ValueError("Skill 名称非法：不得含路径字符（/ \\ ..）")
+    name = re.sub(r"[^\w\u4e00-\u9fff-]+", "-", raw).strip("-.")[:64]
+    if not name or name in (".", ".."):
+        raise ValueError("Skill 名称非法：需含字母/数字/中文")
+    return name
+
+
+def _ensure_free(name: str):
+    if (config.SKILLS_DIR / name).exists():
+        raise FileExistsError(f"Skill 已存在: {name}（同名内置/自定义均不可覆盖，请换名或先删除自定义版）")
+
+
+def create_skill(name: str, description: str, content: str) -> dict:
+    """UI 手写新建：frontmatter 由系统生成，name 与目录一致。"""
+    name = _safe_name(name)
+    _ensure_free(name)
+    if not (content or "").strip():
+        raise ValueError("Skill 正文不能为空")
+    root = config.SKILLS_DIR / name
+    root.mkdir(parents=True)
+    body = content.strip()
+    if not body.startswith("---"):
+        body = f"---\nname: {name}\ndescription: {(description or '').strip()[:200]}\n---\n\n{body}"
+    (root / "SKILL.md").write_text(body, encoding="utf-8")
+    (root / ".user").touch()
+    return _parse(root / "SKILL.md")
+
+
+def install_upload(filename: str, data: bytes) -> dict:
+    """上传安装：.md 单文件（name 取 frontmatter 或文件名）；.zip 包（根或唯一顶层目录含 SKILL.md，
+    资源目录一并保留）。zip 逐条目防穿越，总量限 2MB。"""
+    if len(data) > _SKILL_MAX_BYTES:
+        raise ValueError("文件超过 2MB 上限")
+    ext = Path(filename or "").suffix.lower()
+    if ext == ".md":
+        text = data.decode("utf-8")
+        meta = _frontmatter(text)
+        name = _safe_name(meta.get("name") or Path(filename).stem)
+        _ensure_free(name)
+        root = config.SKILLS_DIR / name
+        root.mkdir(parents=True)
+        if not text.lstrip().startswith("---"):
+            text = f"---\nname: {name}\ndescription: {meta.get('description', '')}\n---\n\n{text}"
+        (root / "SKILL.md").write_text(text, encoding="utf-8")
+        (root / ".user").touch()
+        return _parse(root / "SKILL.md")
+    if ext != ".zip":
+        raise ValueError("仅支持 .md 单文件或 .zip 技能包（根目录含 SKILL.md）")
+    with zipfile.ZipFile(BytesIO(data)) as zf:
+        names = [n for n in zf.namelist() if not n.endswith("/")]
+        if any(n.startswith(("/", "\\")) or ".." in Path(n).parts for n in names):
+            raise ValueError("zip 含非法路径（绝对路径/穿越），已拒绝")
+        if sum(i.file_size for i in zf.infolist()) > _SKILL_MAX_BYTES * 4:
+            raise ValueError("zip 解压后超过 8MB 上限")
+        skills_at_root = [n for n in names if n == "SKILL.md"]
+        tops = {n.split("/")[0] for n in names}
+        prefix = ""
+        if not skills_at_root:
+            if len(tops) != 1:
+                raise ValueError("zip 根目录需含 SKILL.md，或唯一顶层目录内包含 SKILL.md")
+            prefix = next(iter(tops)) + "/"
+            if prefix + "SKILL.md" not in names:
+                raise ValueError("zip 内未找到 SKILL.md")
+        md = zf.read(prefix + "SKILL.md").decode("utf-8")
+        meta = _frontmatter(md)
+        name = _safe_name(meta.get("name") or (prefix.rstrip("/") if prefix else Path(filename).stem))
+        _ensure_free(name)
+        root = config.SKILLS_DIR / name
+        root.mkdir(parents=True)
+        for n in names:
+            if not n.startswith(prefix):
+                continue
+            rel = n[len(prefix):]
+            if not rel or rel == ".user" or rel == ".disabled":
+                continue
+            target = (root / rel).resolve()
+            if not target.is_relative_to(root.resolve()):
+                raise ValueError("zip 含非法路径，已拒绝")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(zf.read(n))
+        if not (root / "SKILL.md").exists():
+            shutil.rmtree(root, ignore_errors=True)
+            raise ValueError("zip 内未找到 SKILL.md")
+        (root / ".user").touch()
+        return _parse(root / "SKILL.md")
+
+
+def delete_skill(name: str):
+    """仅自定义（.user 标记）可删；内置工艺库受保护。"""
+    root = _skill_dir(name)
+    if not (root / ".user").exists():
+        raise PermissionError(f"内置 Skill 不可删除: {name}（可停用）")
+    shutil.rmtree(root)
+
+
+def set_enabled(name: str, enabled: bool):
+    root = _skill_dir(name)
+    marker = root / ".disabled"
+    if enabled:
+        marker.unlink(missing_ok=True)
+    else:
+        marker.touch()
+    return _parse(root / "SKILL.md")

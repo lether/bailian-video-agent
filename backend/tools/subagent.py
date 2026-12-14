@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 
 from .. import config
+from ..harness import guardrails
 from ..providers import llm
 from . import registry
 
@@ -29,6 +30,8 @@ async def spawn_subagent(ctx, args):
     ]
     steps = 0
     for _ in range(config.SUBAGENT_MAX_STEPS):
+        if guardrails.stop_requested(ctx.session.id):
+            return {"summary": "用户已停止本轮：子代理中断。", "steps": steps, "stopped": True}
         resp = await llm.chat(messages, tools=schemas, stream=False)
         steps += 1
         if not resp["tool_calls"]:

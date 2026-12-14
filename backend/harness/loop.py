@@ -10,7 +10,7 @@ from ..models import Message, Project, Session, jdump, jload
 from ..providers import llm
 from . import context, events, progress
 from . import guardrails, pipeline, workers
-from .guardrails import ConfirmationRequired
+from .guardrails import ConfirmationRequired, TurnStopped
 
 log = logging.getLogger("bv.loop")
 
@@ -61,6 +61,7 @@ async def run_turn(db, session_id: str, user_text: str, system_event: bool = Fal
     session.status = "running"
     if not system_event:
         _auto_wakes.pop(session_id, None)  # 真实用户发言重置唤醒计数
+        guardrails.clear_stop(session_id)  # 新发言即新意图：解除上次停止旗标
         guardrails.apply_user_intent(session_id, user_text)  # 暂停/恢复意图确定性生效
     if not pre_saved:
         content = {"text": user_text}
@@ -89,8 +90,8 @@ def schedule_auto_wake(session_id: str, text: str):
                 s = db.get(Session, session_id)
                 if s is None or s.status != "idle":
                     return  # 运行中/待确认：不打断，状态里的任务信息已可见
-                if guardrails.is_paused(session_id):
-                    return  # 用户已要求暂停：不自动续跑，等用户明确恢复
+                if guardrails.is_paused(session_id) or guardrails.stop_requested(session_id):
+                    return  # 用户已要求暂停/停止：不自动续跑，等用户明确恢复
                 if _auto_wakes.get(session_id, 0) >= config.MAX_AUTO_WAKES:
                     return
                 _auto_wakes[session_id] = _auto_wakes.get(session_id, 0) + 1
@@ -165,10 +166,30 @@ async def resume(db, session_id: str, approved: bool):
 async def _continue(db, session, project, messages: list[dict]):
     from ..tools import registry
 
+    partial: list[str] = []  # 流式部分文本：停止时保留已生成内容不丢
+
     async def on_token(t: str):
+        if guardrails.stop_requested(session.id):
+            raise TurnStopped()  # 流式读取中即时中断，不等本次 LLM 调用自然结束
+        partial.append(t)
         events.push(session.id, "agent_token", {"text": t})
 
+    def finalize_stop():
+        guardrails.clear_stop(session.id)
+        guardrails.set_paused(session.id)  # 停止即暂停：防任务终态自动唤醒违背用户意图续跑
+        _interrupts.pop(session.id, None)  # 丢弃排队插话：停止后不再自动续跑
+        session.status = "idle"
+        text = "".join(partial)
+        note = "[已停止] 本轮已按你的要求停止。在途生成任务不受影响（平台侧继续完成并归档），说「继续」可恢复推进。"
+        text = (text + "\n\n" + note) if text else note
+        _save_message(db, session.id, "assistant", {"text": text})
+        events.emit(db, session.id, "message_done", {"text": text, "stopped": True})
+        progress.update(db, project, session)
+
     for _step in range(config.MAX_STEPS):
+        if guardrails.stop_requested(session.id):
+            finalize_stop()
+            return
         if context._est_tokens(messages) > config.CONTEXT_TOKEN_LIMIT:
             # 回合中途压缩（对标 auto-compact）：长工具回合步边界超阈值即压旧消息并重建上下文，
             # 消息已全部落库故重建无损；摘要未变（无旧消息可压）则不重建，防空转
@@ -186,6 +207,9 @@ async def _continue(db, session, project, messages: list[dict]):
         schemas = registry.openai_schemas(names)
         try:
             resp = await llm.chat(messages, tools=schemas, on_token=on_token)
+        except TurnStopped:
+            finalize_stop()
+            return
         except Exception as e:
             log.exception("LLM 调用失败")
             session.status = "idle"
@@ -215,6 +239,9 @@ async def _continue(db, session, project, messages: list[dict]):
                 ],
             })
             for i, call in enumerate(resp["tool_calls"]):
+                if guardrails.stop_requested(session.id):
+                    finalize_stop()  # 工具派发前拦截：停止后不再执行任何新工具
+                    return
                 events.emit(db, session.id, "tool_call", {
                     "id": call["id"], "name": call["name"], "arguments": call["arguments"][:1000],
                 })
@@ -250,6 +277,9 @@ async def _continue(db, session, project, messages: list[dict]):
                 events.emit(db, session.id, "tool_result", {
                     "name": call["name"], "result": result_str[:500],
                 })
+                if isinstance(result, dict) and result.get("stopped"):
+                    finalize_stop()  # Worker 内层响应停止：外层同步收尾
+                    return
         else:
             if _interrupts.pop(session.id, None):
                 # 插话在本轮收尾时到达：不置 idle，重建上下文优先响应

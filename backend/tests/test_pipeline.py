@@ -276,10 +276,116 @@ async def test_ui_story_edit(db, session, project):
     c = jload(b.content_json)
     assert b.status == "draft"
     assert c["chapters"] == chapters and c["story"] == "黄昏的海。\n\n夜幕降临。"
+    # 序章·基础设定 meta 白名单写：prologue 原文 + logline/style/audio_plan/total_duration/aspect
+    r = client.post(f"/api/briefs/{bid}/story", json={
+        "chapters": chapters,
+        "meta": {"prologue": "一句话故事：男孩与海\n风格：绘本暖调", "logline": "男孩与海",
+                 "style": "绘本暖调", "audio_plan": "童声日记独白",
+                 "total_duration": 480, "aspect": "16:9", "evil": "注入不应落库"}})
+    assert r.status_code == 200, r.text
+    db.expire_all()
+    c = jload(db.get(Brief, bid).content_json)
+    assert c["logline"] == "男孩与海" and c["total_duration"] == 480 and "evil" not in c
+    assert c["prologue"] == "一句话故事：男孩与海\n风格：绘本暖调"   # 序章纯文字原文落库
+    assert client.post(f"/api/briefs/{bid}/story",
+                       json={"chapters": chapters,
+                             "meta": {"total_duration": "abc"}}).status_code == 400
     assert client.post(f"/api/briefs/{bid}/story", json={"chapters": []}).status_code == 400
     assert client.post(f"/api/briefs/{bid}/story",
                        json={"chapters": [{"title": "", "text": "x"}]}).status_code == 400
     assert client.post("/api/briefs/nope/story", json={"chapters": chapters}).status_code == 404
+
+
+async def test_assets_list_exposes_prompt(db, session, project):
+    """素材精修面板：列表经 meta.task_id 透出原生成提示词/模型；无任务关联的上传素材 prompt 为空。"""
+    from fastapi.testclient import TestClient
+    from backend.app import app
+    from backend.models import Asset, Task, jdump
+    t = Task(project_id=project.id, idempotency_key="k-asset-prompt", model_id="wanx2.1-t2i-turbo",
+             kind="image", params_json=jdump({"prompt": "雨夜灯塔守望者"}))
+    db.add(t)
+    db.flush()
+    db.add(Asset(id="a-gen", project_id=project.id, kind="image", source="generated",
+                 path="/x.png", description="定妆照",
+                 meta_json=jdump({"task_id": t.id, "model": "wanx2.1-t2i-turbo"})))
+    db.add(Asset(id="a-up", project_id=project.id, kind="image", source="upload", path="/y.png"))
+    db.commit()                                   # REST 另开连接，先提交可见
+    rows = TestClient(app).get(f"/api/projects/{project.id}/assets").json()
+    gen = next(a for a in rows if a["id"] == "a-gen")
+    up = next(a for a in rows if a["id"] == "a-up")
+    assert gen["prompt"] == "雨夜灯塔守望者" and gen["model"] == "wanx2.1-t2i-turbo"
+    assert up["prompt"] == "" and up["model"] is None
+
+
+async def test_asset_detail_workspace_rest(db, session, project):
+    """素材详情工作台：models 清单 / PATCH 描述·标签 / mark 角色·锚点 / DELETE 选片占用拦截与引用清理。"""
+    from fastapi.testclient import TestClient
+    from backend.app import app
+    from backend.models import Asset, Storyboard, Shot, jdump, jload
+    client = TestClient(app)
+    ms = client.get("/api/models").json()
+    assert any(m["type"] == "image" for m in ms["models"]) and ms["defaults"]["image"]
+    assert all(m["type"] in ("image", "video") for m in ms["models"])
+    db.add(Asset(id="a-ed", project_id=project.id, kind="image", source="generated",
+                 path="/nonexistent.png", description="旧描述"))
+    sb = Storyboard(project_id=project.id, version=1, status="draft", spec_json=jdump({"anchors": []}))
+    db.add(sb)
+    db.flush()
+    sh = Shot(storyboard_id=sb.id, idx=0, prompt="镜", refs_json=jdump(["a-ed"]),
+              status="done", chosen_asset_id="a-other")
+    db.add(sh)
+    db.commit()
+    assert client.patch("/api/assets/a-ed", json={"description": "新描述", "tags": ["场景", " "]}).status_code == 200
+    db.expire_all()
+    a = db.get(Asset, "a-ed")
+    assert a.description == "新描述" and jload(a.tags_json) == ["场景"]
+    assert client.post("/api/assets/a-ed/mark", json={"role": "anchor"}).status_code == 200
+    db.expire_all()
+    assert "a-ed" in jload(db.get(Storyboard, sb.id).spec_json)["anchors"]
+    assert "锚点" in jload(db.get(Asset, "a-ed").tags_json)
+    assert client.post("/api/assets/a-ed/mark", json={"role": "bad"}).status_code == 400
+    # 选片占用拦截：chosen 指向它时 409；换片后可删且清 anchors/refs
+    sh.chosen_asset_id = "a-ed"
+    db.commit()
+    assert client.delete("/api/assets/a-ed").status_code == 409
+    sh.chosen_asset_id = "a-other"
+    db.commit()
+    assert client.delete("/api/assets/a-ed").status_code == 200
+    db.expire_all()
+    assert db.get(Asset, "a-ed") is None
+    assert jload(db.get(Storyboard, sb.id).spec_json)["anchors"] == []
+    assert jload(db.get(Shot, sh.id).refs_json) == []
+    assert client.delete("/api/assets/a-ed").status_code == 404
+
+
+async def test_storyboard_refs_merge_latest_task(db, session, project):
+    """历史镜头 refs_json 只有建版旧绑定：分镜列表按每镜最新任务 refs 补齐（锚点/尾帧），去重保序。"""
+    from fastapi.testclient import TestClient
+    from backend.app import app
+    from backend.models import Asset, Storyboard, Shot, Task, jdump
+    sb = Storyboard(project_id=project.id, version=1, status="confirmed", spec_json=jdump({}))
+    db.add(sb)
+    db.flush()
+    sh = Shot(storyboard_id=sb.id, idx=0, prompt="镜", refs_json=jdump(["a-old"]), status="done")
+    db.add(sh)
+    db.flush()
+    db.add(Task(project_id=project.id, idempotency_key="k-refs-old", model_id="m", kind="video",
+                shot_id=sh.id, created_at=100.0, params_json=jdump({"refs": ["a-old"]})))
+    db.add(Task(project_id=project.id, idempotency_key="k-refs-new", model_id="m", kind="video",
+                shot_id=sh.id, created_at=200.0,
+                params_json=jdump({"refs": ["a-frame", "a-old", "a-anchor"]})))
+    # 更早形态：任务未留存 refs id，仅参考图 URL（file:// 含资产 id）→ 反解补齐
+    db.add(Asset(id="a-url", project_id=project.id, kind="image", source="upload", path="/tmp/a-url.png"))
+    sh2 = Shot(storyboard_id=sb.id, idx=1, prompt="镜二", refs_json=jdump([]), status="done")
+    db.add(sh2)
+    db.flush()
+    db.add(Task(project_id=project.id, idempotency_key="k-refs-url", model_id="m", kind="video",
+                shot_id=sh2.id, created_at=300.0,
+                params_json=jdump({"input": {"ref_images_url": ["file:///data/assets/x/a-url.png"]}})))
+    db.commit()
+    rows = TestClient(app).get(f"/api/projects/{project.id}/storyboards").json()
+    assert rows[0]["shots"][0]["refs"] == ["a-old", "a-frame", "a-anchor"]
+    assert rows[0]["shots"][1]["refs"] == ["a-url"]
 
 
 async def test_subtitles_plan_and_compose(db, session, project, monkeypatch, fake_provider):

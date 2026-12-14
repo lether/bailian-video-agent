@@ -35,15 +35,9 @@ svg { display: block }
 
 .app { display: grid; grid-template-rows: 56px 1fr; height: 100vh }
 
-/* ===== 顶栏 ===== */
-.topbar { display: flex; align-items: center; gap: 12px; padding: 0 16px }
-.home { width: 32px; height: 32px; border-radius: 8px; display: flex; align-items: center; justify-content: center; color: var(--sub); cursor: pointer }
-.home:hover { background: var(--gray-bg) }
-.pname-select {
-  font-weight: 700; font-size: 15px; border: none; background: transparent; color: var(--ink);
-  max-width: 220px; cursor: pointer; font-family: inherit; padding: 4px 2px; border-radius: 6px;
-}
-.pname-select:hover { background: var(--gray-bg) }
+/* ===== 顶栏：三栏栅格，页签组真居中，预算/新建靠右 ===== */
+.topbar { display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 12px; padding: 0 16px }
+.top-right { display: flex; align-items: center; gap: 12px; justify-self: end }
 
 .tabgroup { display: flex; gap: 2px; background: var(--gray-bg); border-radius: 999px; padding: 3px }
 .tab {

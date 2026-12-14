@@ -9,14 +9,9 @@
 <body>
   <div class="app">
 
-    <!-- 顶栏 -->
+    <!-- 顶栏（项目切换入口已按用户裁定删除：自动选定上次项目） -->
     <div class="topbar">
-      <span class="home" id="btn-home" title="切换项目">
-        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-          <path d="M3 10.5 12 3l9 7.5" /><path d="M5 9.5V21h14V9.5" />
-        </svg>
-      </span>
-      <select id="project-select" class="pname-select" title="切换项目"></select>
+      <span class="top-left"></span>
       <div class="tabgroup" id="tabgroup">
         <button class="tab on" data-view="story">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" /><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" /></svg>
@@ -47,14 +42,15 @@
           剪辑<span class="badge hidden" id="badge-timeline"></span>
         </button>
       </div>
-      <span class="spacer"></span>
-      <span class="saved" id="budget-pill" title="项目预算 / 已花费">
-        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M4 12.5 9.5 18 20 6" /></svg>
-        <span id="budget-text">本地已保存</span>
-      </span>
-      <button class="icobtn" id="btn-new-project" title="创建新项目">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12h14" /></svg>
-      </button>
+      <div class="top-right">
+        <span class="saved" id="budget-pill" title="项目预算 / 已花费">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M4 12.5 9.5 18 20 6" /></svg>
+          <span id="budget-text">本地已保存</span>
+        </span>
+        <button class="icobtn" id="btn-new-project" title="创建新项目">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12h14" /></svg>
+        </button>
+      </div>
     </div>
 
     <div class="body">

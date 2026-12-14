@@ -3025,12 +3025,9 @@ function closePreview() {
   $("#preview-body").innerHTML = "";
 }
 
-/* ---------- 项目 / 会话 ---------- */
+/* ---------- 项目 / 会话（项目切换 UI 已删：自动选定上次项目，新建项目仍可用） ---------- */
 async function loadProjects(selectPid) {
   const projects = await api("/api/projects");
-  const sel = $("#project-select");
-  // 重名项目靠镜头数/成片数区分
-  sel.innerHTML = projects.map((p) => `<option value="${p.project_id}">${esc(p.name)}${p.shots ? ` · ${p.shots}镜` : ""}${p.composed ? ` · ${p.composed}成片` : ""}</option>`).join("");
   if (!projects.length) {
     const p = await jpost("/api/projects", { name: "我的创作项目", budget_cents: 2000 });
     return loadProjects(p.project_id);
@@ -3043,7 +3040,6 @@ async function loadProjects(selectPid) {
 async function selectProject(pid) {
   state.pid = pid;
   localStorage.setItem("bv_pid", pid);
-  $("#project-select").value = pid;
   const sessions = await api(`/api/projects/${pid}/sessions`);
   const sel = $("#session-select");
   sel.innerHTML = sessions.map((s) => `<option value="${s.session_id}">${esc(s.title)}</option>`).join("");
@@ -3133,9 +3129,7 @@ async function init() {
   $("#btn-new-project").onclick = newProject;
   $("#budget-pill").onclick = openLedger;
   $("#budget-pill").title = "点击查看花费账本";
-  $("#btn-home").onclick = () => $("#project-select").focus();
   $("#btn-new-session").onclick = newSession;
-  $("#project-select").onchange = (e) => selectProject(e.target.value);
   $("#session-select").onchange = (e) => switchSession(e.target.value);
   $("#attach-input").onchange = (e) => {
     // 追加而非覆盖：多次选择文件不丢已选附件

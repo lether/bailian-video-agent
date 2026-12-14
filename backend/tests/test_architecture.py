@@ -131,6 +131,52 @@ async def test_compaction_noop_when_nothing_old(db, session, monkeypatch):
     assert not calls and not session.ctx_summary
 
 
+async def test_compaction_shrinks_context_and_no_churn(db, project, session, monkeypatch):
+    """压缩水位线：已压历史移出发送窗口（上下文真实变小），且压完不每轮重复压缩空转。"""
+    async def fake_chat(messages, **kw):
+        return {"text": "## 用户目标与要求原文\n海边日落长视频", "tool_calls": [], "usage": {}}
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    n = config.HISTORY_WINDOW + 40                     # ≤2倍窗口：旧实现压缩后仍全量发送（用户报的 bug）
+    for i in range(n):
+        db.add(Message(session_id=session.id, role="user" if i % 2 == 0 else "assistant",
+                       content_json=jdump({"text": f"消息{i}" + "长" * 300})))
+    db.flush()
+    before = context._est_tokens(context.build(db, session, project))
+    info = await context.maybe_compress(db, session, force=True)   # 手动压缩场景
+    assert info and info["compressed"] == 40
+    assert session.ctx_upto > 0
+    msgs = context.build(db, session, project)
+    after = context._est_tokens(msgs)
+    assert before - after > 3000                       # 40 条长消息移出窗口，上下文真实变小
+    assert not any(str(m.get("content", "")).startswith("消息0长") for m in msgs)  # 已压历史不在发送窗口
+    assert any(str(m.get("content", "")).startswith(f"消息{n - 1}") for m in msgs)  # 近期窗口逐字保留
+    # 在场历史已回窗口内：再次触发（非 force）不得再调模型重复计费
+    calls = []
+
+    async def fail_chat(messages, **kw):
+        calls.append(1)
+        return {"text": "x", "tool_calls": [], "usage": {}}
+
+    monkeypatch.setattr(llm, "chat", fail_chat)
+    assert await context.maybe_compress(db, session) is None
+    assert not calls
+
+
+async def test_usage_cache_tracking(db, project, session, monkeypatch):
+    """缓存命中可观测：usage.prompt_tokens_details.cached_tokens 累计进会话，面板事实源。"""
+    async def fake_chat(messages, **kw):
+        return {"text": "好的", "tool_calls": [], "usage": {
+            "total_tokens": 100, "prompt_tokens": 80,
+            "prompt_tokens_details": {"cached_tokens": 60}}}
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    await loop.run_turn(db, session.id, "你好")
+    assert session.tokens_used >= 100
+    assert session.input_tokens >= 80
+    assert session.cached_tokens >= 60
+
+
 async def test_midturn_compaction_rebuilds(db, project, session, monkeypatch):
     """长工具回合中途超阈值：步边界自动压缩并重建上下文，摘要进入 LLM 视野并发事件。"""
     monkeypatch.setattr(config, "CONTEXT_TOKEN_LIMIT", 1)   # 强制超阈值

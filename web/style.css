@@ -474,6 +474,9 @@ textarea.sp-in { display: block; resize: none; overflow: hidden; min-height: 1.9
 .trace .worker { margin: 4px 0; border: 1px dashed var(--line); border-radius: 7px; background: #fafaf7 }
 .trace .worker summary { padding: 4px 8px; font-weight: 600; color: var(--sub) }
 .trace .worker .steps { padding: 2px 10px 6px; border-top: 1px dashed var(--line) }
+.trace .wstream { white-space: pre-wrap; word-break: break-word; color: var(--sub); line-height: 1.6; padding: 3px 0 }
+.trace .wstream.live::after { content: "▍"; color: var(--ink); animation: wblink 1s steps(2) infinite }
+@keyframes wblink { 50% { opacity: 0 } }
 .gate { border: 1px solid var(--line); border-radius: 10px; background: #fff; padding: 11px 13px; margin-top: 6px; box-shadow: 0 1px 3px rgba(0,0,0,.06) }
 .gate .gt { display: flex; align-items: center; gap: 7px; font-size: 12.5px; font-weight: 700; margin-bottom: 6px }
 .gate .gt::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--lime) }
@@ -497,6 +500,7 @@ textarea.sp-in { display: block; resize: none; overflow: hidden; min-height: 1.9
 .send:disabled { background: var(--faint); cursor: not-allowed }
 .stop { width: 34px; height: 34px; border-radius: 50%; border: none; background: #d64545; color: #fff; display: flex; align-items: center; justify-content: center; font-size: 11px; flex: none; animation: stop-pulse 1.6s infinite }
 .stop:hover { background: #b93a3a }
+.stop:disabled { background: #9a9a94; animation: none; cursor: default }
 @keyframes stop-pulse { 50% { box-shadow: 0 0 0 4px rgba(214,69,69,.18) } }
 
 /* 输入框内底栏：上下文胶囊 + Skills 入口（对标现代 harness composer 布局） */

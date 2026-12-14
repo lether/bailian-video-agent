@@ -9,7 +9,7 @@ from sqlalchemy import select
 
 from backend.harness import canon, guardrails, loop, workers
 from backend.harness.guardrails import ConfirmationRequired
-from backend.models import Asset, Ledger, Message, Shot, Storyboard, jdump, jload
+from backend.models import Asset, Event, Ledger, Message, Shot, Storyboard, jdump, jload
 from backend.providers import llm
 from backend.tools import registry
 
@@ -172,6 +172,49 @@ async def test_worker_pause_yield(db, project, session, monkeypatch):
         assert "暂停" in r["summary"]
     finally:
         guardrails.clear_paused(session.id)
+
+
+async def test_worker_streams_tokens(db, project, session, monkeypatch):
+    """Worker 流式改造：on_token 透传且 worker_token 事件实时推送（非流式时代前端长时间无反馈）。"""
+    from backend.harness import events
+
+    pushed = []
+    orig_push = events.push
+    monkeypatch.setattr(events, "push", lambda sid, t, p: (pushed.append((t, p)), orig_push(sid, t, p))[1])
+
+    async def fake_chat(messages, **kw):
+        assert kw.get("stream") is not False, "Worker 不得回退非流式"
+        on_token = kw.get("on_token")
+        assert callable(on_token), "Worker 必须透传 on_token 才能实时上屏"
+        await on_token("创作中…")
+        return {"text": "创作中…交接完成", "tool_calls": [], "usage": {}}
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    r = await workers.run_worker(db, session, project, "story-writer", "S1 写故事")
+    assert r["summary"] == "创作中…交接完成"
+    toks = [p for t, p in pushed if t == "worker_token"]
+    assert toks and toks[0] == {"role": "story-writer", "text": "创作中…"}
+
+
+async def test_worker_stop_mid_stream(db, project, session, monkeypatch):
+    """停止即时生效：流内 token 回调检查停止旗标，不等本次长 LLM 调用自然结束。"""
+    async def fake_chat(messages, **kw):
+        on_token = kw["on_token"]
+        await on_token("部分正文")
+        guardrails.request_stop(session.id)  # 模拟用户流式期间点停止
+        await on_token("后续正文")           # 下一个 token 即中断，非流式时代要等几十秒
+        raise AssertionError("停止后流应已中断，不应走到调用返回")
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    try:
+        r = await workers.run_worker(db, session, project, "screenwriter", "S2 写剧本")
+        assert r["stopped"] is True
+        assert "停止" in r["summary"]
+        evs = db.scalars(select(Event).where(Event.session_id == session.id,
+                                             Event.type == "worker_done")).all()
+        assert jload(evs[-1].payload_json)["stopped"] is True
+    finally:
+        guardrails.clear_stop(session.id)
 
 
 async def test_ledger_worker_role(db, project, session, fake_provider):

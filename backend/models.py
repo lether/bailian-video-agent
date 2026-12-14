@@ -62,8 +62,11 @@ class Session(Base):
     title: Mapped[str] = mapped_column(String(200), default="新会话")
     status: Mapped[str] = mapped_column(String(30), default="idle")  # idle/running/awaiting_confirmation
     ctx_summary: Mapped[str] = mapped_column(Text, default="")
+    ctx_upto: Mapped[int] = mapped_column(Integer, default=0)  # 压缩水位线：≤此 Message.id 的历史已进摘要，不再进发送窗口
     pending_json: Mapped[str] = mapped_column(Text, default="")  # 挂起中的工具调用（闸口）
     tokens_used: Mapped[int] = mapped_column(Integer, default=0)  # 会话累计 token（监控用）
+    input_tokens: Mapped[int] = mapped_column(Integer, default=0)  # 累计输入 token（含缓存命中部分）
+    cached_tokens: Mapped[int] = mapped_column(Integer, default=0)  # 累计缓存命中 token（平台隐式缓存，命中部分按折扣计费）
     created_at: Mapped[float] = mapped_column(Float, default=_now)
 
 

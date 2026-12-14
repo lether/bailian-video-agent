@@ -8,7 +8,8 @@ from __future__ import annotations
 import json
 
 from .. import config
-from ..harness import guardrails
+from ..harness import context, events, guardrails
+from ..harness.guardrails import TurnStopped
 from ..providers import llm
 from . import registry
 
@@ -29,12 +30,30 @@ async def spawn_subagent(ctx, args):
         {"role": "user", "content": task},
     ]
     steps = 0
+    events.emit(ctx.db, ctx.session.id, "worker_start", {
+        "role": "subagent", "task": task[:200], "resumed": False, "readonly": True})
+
+    async def on_token(t: str):
+        if guardrails.stop_requested(ctx.session.id):
+            raise TurnStopped()  # 流内即时中断：不等本次长 LLM 调用自然结束
+        events.push(ctx.session.id, "worker_token", {"role": "subagent", "text": t})
+
     for _ in range(config.SUBAGENT_MAX_STEPS):
         if guardrails.stop_requested(ctx.session.id):
+            events.emit(ctx.db, ctx.session.id, "worker_done",
+                        {"role": "subagent", "steps": steps, "stopped": True})
             return {"summary": "用户已停止本轮：子代理中断。", "steps": steps, "stopped": True}
-        resp = await llm.chat(messages, tools=schemas, stream=False)
+        try:
+            resp = await llm.chat(messages, tools=schemas, on_token=on_token)
+        except TurnStopped:
+            events.emit(ctx.db, ctx.session.id, "worker_done",
+                        {"role": "subagent", "steps": steps, "stopped": True})
+            return {"summary": "用户已停止本轮：子代理中断。", "steps": steps, "stopped": True}
         steps += 1
+        context.track_usage(ctx.session, resp.get("usage"))
         if not resp["tool_calls"]:
+            events.emit(ctx.db, ctx.session.id, "worker_done", {
+                "role": "subagent", "steps": steps, "summary": resp["text"][:300]})
             return {"summary": resp["text"], "steps": steps}
         messages.append({
             "role": "assistant", "content": resp["text"] or "",
@@ -52,6 +71,12 @@ async def spawn_subagent(ctx, args):
             result = {"error": str(e)}
         messages.append({"role": "tool", "tool_call_id": call["id"],
                          "content": json.dumps(result, ensure_ascii=False)[:4000]})
+        events.push(ctx.session.id, "worker_step", {
+            "role": "subagent", "step": steps, "tool": call["name"],
+            "ok": not (isinstance(result, dict) and result.get("error")),
+        })
+    events.emit(ctx.db, ctx.session.id, "worker_done",
+                {"role": "subagent", "steps": steps, "steps_exhausted": True})
     return {"summary": "子代理步数耗尽，未产出最终结论；请拆小任务后重试。", "steps": steps}
 
 

@@ -20,8 +20,8 @@ from sqlalchemy import select
 from .. import config
 from ..models import TERMINAL, Asset, Shot, Task, jdump, jload
 from ..providers import llm
-from . import canon, events, guardrails, pipeline, skills
-from .guardrails import ConfirmationRequired
+from . import canon, context, events, guardrails, pipeline, skills
+from .guardrails import ConfirmationRequired, TurnStopped
 
 log = logging.getLogger("bv.workers")
 
@@ -290,9 +290,25 @@ async def run_worker(db, session, project, role: str, task: str, state: dict | N
             events.emit(db, session.id, "worker_done", {"role": role, "steps": steps, "paused": True})
             return {"role": role, "summary": summary, "steps": steps,
                     "artifacts": artifacts[-20:], "paused": True}
-        resp = await llm.chat(messages, tools=schemas, model=model, stream=False)
+        async def on_token(t: str):
+            # 流内即时让位：停止/插话暂停不等本次长 LLM 调用自然结束（非流式时代停止要等几十秒）
+            if guardrails.stop_requested(session.id) or guardrails.is_paused(session.id):
+                raise TurnStopped()
+            events.push(session.id, "worker_token", {"role": role, "text": t})
+
+        try:
+            resp = await llm.chat(messages, tools=schemas, model=model, on_token=on_token)
+        except TurnStopped:
+            stopped = guardrails.stop_requested(session.id)
+            summary = ("用户已停止本轮：Worker 中断推进，未提交新生成任务。" if stopped else
+                       "用户已要求暂停：Worker 停止推进，未提交新生成任务。等用户恢复后由 Supervisor 重新派发。")
+            events.emit(db, session.id, "worker_done", {
+                "role": role, "steps": steps, "stopped": stopped, "paused": not stopped})
+            out = {"role": role, "summary": summary, "steps": steps, "artifacts": artifacts[-20:]}
+            out["stopped" if stopped else "paused"] = True
+            return out
         steps += 1
-        session.tokens_used += int((resp.get("usage") or {}).get("total_tokens") or 0)
+        context.track_usage(session, resp.get("usage"))
         if not resp["tool_calls"]:
             events.emit(db, session.id, "worker_done", {
                 "role": role, "steps": steps, "summary": resp["text"][:300]})

@@ -48,6 +48,9 @@ _MIGRATIONS = [
     ("shots", "prompt_draft", "TEXT"),
     ("projects", "canon_json", "TEXT DEFAULT '{}'"),
     ("shots", "audio_refs_json", "TEXT DEFAULT '[]'"),
+    ("sessions", "ctx_upto", "INTEGER DEFAULT 0"),
+    ("sessions", "input_tokens", "INTEGER DEFAULT 0"),
+    ("sessions", "cached_tokens", "INTEGER DEFAULT 0"),
 ]
 
 

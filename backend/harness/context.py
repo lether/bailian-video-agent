@@ -1,8 +1,11 @@
-"""上下文管理：稳定前缀 + 尾部状态注入 + 滞回窗口 + 可恢复截断。
+"""上下文管理：稳定前缀 + 尾部状态注入 + 滞回窗口 + 可恢复截断 + 压缩水位线。
 压缩阈值随主推理模型注册窗口推导（config.CONTEXT_TOKEN_LIMIT，长上下文模型少压缩多保真）。
 
 KV-cache 友好（对标 Manus）：System 前缀只含不变内容；易变的注册表/进度档案
 以尾部注入消息靠近最新输入（recitation）；历史窗口起点按整段跳变，两次跳变间前缀 append-only。
+重传历史是无状态 API 的必需，省钱靠平台隐式缓存（命中部分按折扣计费，track_usage 统计可见）。
+压缩水位线（对标 Claude Code compact 的「替换」语义）：已压进摘要的旧历史不再进发送窗口，
+压缩后上下文真实变小；触发器按在场（水位线后）历史判定，防每轮重复压缩空转计费。
 素材永不以 base64/长 URL 进上下文，一律 asset_id + 描述。
 """
 from __future__ import annotations
@@ -98,9 +101,10 @@ def _registry_block(db, project) -> str:
     return "\n".join(lines)
 
 
-def _history_messages(db, session_id: str) -> list[dict]:
+def _history_messages(db, session_id: str, after_id: int = 0) -> list[dict]:
     rows = db.scalars(
-        select(Message).where(Message.session_id == session_id).order_by(Message.id)
+        select(Message).where(Message.session_id == session_id, Message.id > after_id)
+        .order_by(Message.id)
     ).all()
     out: list[dict] = []
     for m in rows:
@@ -156,7 +160,7 @@ def build(db, session, project) -> list[dict]:
     msgs = [{"role": "system", "content": system}]
     if session.ctx_summary:
         msgs.append({"role": "system", "content": "# 早前会话摘要（结构化压缩，全文在消息库可恢复）\n" + session.ctx_summary})
-    history = _history_messages(db, session.id)
+    history = _history_messages(db, session.id, after_id=session.ctx_upto or 0)
     msgs += _sanitize_window(history[_window_start(len(history)):])
     # 易变状态放尾部（recitation）：注册表 + 故事圣经 + 进度档案，不破坏前缀缓存
     state_block = _registry_block(db, project)
@@ -185,6 +189,15 @@ def _est_tokens(msgs: list[dict]) -> int:
     return total
 
 
+def track_usage(session, usage: dict | None):
+    """累计会话用量与缓存命中：重传历史命中平台隐式缓存的部分按折扣计费，命中率可观测。"""
+    usage = usage or {}
+    session.tokens_used += int(usage.get("total_tokens") or 0)
+    session.input_tokens += int(usage.get("prompt_tokens") or 0)
+    details = usage.get("prompt_tokens_details") or {}
+    session.cached_tokens += int(details.get("cached_tokens") or 0)
+
+
 # 结构化压缩提示词（对标 Claude auto-compact）：分区摘要防长任务遗忘会话级事实
 COMPACT_PROMPT = """把以下创作会话历史压缩为结构化摘要，严格按五节输出，总长1200字内：
 ## 用户目标与要求原文（关键句逐字引用，禁止转述改写）
@@ -197,20 +210,24 @@ COMPACT_PROMPT = """把以下创作会话历史压缩为结构化摘要，严格
 
 
 async def maybe_compress(db, session, force: bool = False):
-    """结构化滚动压缩（对标 Claude auto-compact）：消息条数或估算 token 超阈值时，
-    把窗口外旧消息压成五节摘要写回 ctx_summary；最近 HISTORY_WINDOW 条逐字保留，
-    全文在消息库可恢复。force=True 供回合中途步边界触发。"""
+    """结构化滚动压缩（对标 Claude Code compact 的替换语义）：在场（水位线后）消息
+    条数或估算 token 超阈值时，把旧消息压成五节摘要写回 ctx_summary，并推进水位线
+    ctx_upto——被压缩的历史从此不再进发送窗口（上下文真实变小）；最近 HISTORY_WINDOW 条
+    逐字保留，全文在消息库可恢复。触发器按在场历史判定，压完回到窗口内即停，不每轮空转。
+    返回 {"compressed": N, "summary_chars": M}；无可压旧消息时返回 None（空操作不调模型）。"""
     from ..providers import llm
 
+    upto = session.ctx_upto or 0
     rows = db.scalars(
-        select(Message).where(Message.session_id == session.id).order_by(Message.id)
+        select(Message).where(Message.session_id == session.id, Message.id > upto)
+        .order_by(Message.id)
     ).all()
-    history = _history_messages(db, session.id)
+    history = _history_messages(db, session.id, after_id=upto)
     if not force and len(rows) <= config.HISTORY_WINDOW * 2 and _est_tokens(history) <= config.CONTEXT_TOKEN_LIMIT:
-        return
+        return None
     old = rows[:-config.HISTORY_WINDOW]
     if not old:
-        return  # 近期窗口内无旧消息可压：空操作，不重建不计费
+        return None  # 近期窗口内无旧消息可压：空操作，不重建不计费
     parts = []
     for m in old:
         c = jload(m.content_json)
@@ -227,5 +244,8 @@ async def maybe_compress(db, session, force: bool = False):
                                      if session.ctx_summary else "") + "# 会话历史\n" + transcript}],
         model=config.default_model("reasoning"), stream=False,   # 压缩低频但关键，用推理档保质量
     )
+    track_usage(session, resp.get("usage"))
     session.ctx_summary = resp["text"][:2000]
+    session.ctx_upto = old[-1].id  # 水位线推进：已压缩历史移出发送窗口，摘要替代它们
     db.flush()
+    return {"compressed": len(old), "summary_chars": len(session.ctx_summary)}

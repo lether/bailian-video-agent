@@ -192,13 +192,12 @@ async def _continue(db, session, project, messages: list[dict]):
             return
         if context._est_tokens(messages) > config.CONTEXT_TOKEN_LIMIT:
             # 回合中途压缩（对标 auto-compact）：长工具回合步边界超阈值即压旧消息并重建上下文，
-            # 消息已全部落库故重建无损；摘要未变（无旧消息可压）则不重建，防空转
-            before = session.ctx_summary
-            await context.maybe_compress(db, session, force=True)
-            if session.ctx_summary != before:
+            # 消息已全部落库故重建无损；水位线推进后旧历史移出窗口；无可压旧消息则不重建，防空转
+            info = await context.maybe_compress(db, session, force=True)
+            if info:
                 messages = context.build(db, session, project)
                 events.emit(db, session.id, "context_compacted",
-                            {"summary_chars": len(session.ctx_summary)})
+                            {"summary_chars": info["summary_chars"], "compressed": info["compressed"]})
         if _interrupts.pop(session.id, None):
             # 用户插话：重建上下文（含最新落库消息），优先响应最新指令
             messages = context.build(db, session, project)
@@ -218,9 +217,8 @@ async def _continue(db, session, project, messages: list[dict]):
             progress.update(db, project, session)
             return
 
-        # token 监控：累计会话用量，超预算线告警
-        usage = resp.get("usage") or {}
-        session.tokens_used += int(usage.get("total_tokens") or 0)
+        # token 监控：累计会话用量与缓存命中，超预算线告警
+        context.track_usage(session, resp.get("usage"))
         if session.tokens_used > config.SESSION_TOKEN_BUDGET:
             events.push(session.id, "token_budget_warning", {
                 "tokens_used": session.tokens_used, "budget": config.SESSION_TOKEN_BUDGET,

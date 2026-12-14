@@ -325,10 +325,14 @@ def session_context(sid: str):
         p = db.get(Project, s.project_id)
         msgs = context.build(db, s, p)
         n = db.scalar(select(func.count(Message.id)).where(Message.session_id == sid)) or 0
+        compressed = db.scalar(select(func.count(Message.id)).where(
+            Message.session_id == sid, Message.id <= (s.ctx_upto or 0))) or 0
         return {"est_tokens": context._est_tokens(msgs), "limit": config.CONTEXT_TOKEN_LIMIT,
-                "messages": n, "window": config.HISTORY_WINDOW,
+                "messages": n, "active": n - compressed, "compressed": compressed,
+                "window": config.HISTORY_WINDOW,
                 "summary_chars": len(s.ctx_summary or ""), "summary": s.ctx_summary or "",
                 "tokens_used": s.tokens_used, "token_budget": config.SESSION_TOKEN_BUDGET,
+                "input_tokens": s.input_tokens, "cached_tokens": s.cached_tokens,
                 "status": s.status}
 
 
@@ -344,11 +348,11 @@ async def compact_context(sid: str):
 
     async def job(db):
         s = db.get(Session, sid)
-        before = s.ctx_summary
-        await context.maybe_compress(db, s, force=True)
+        info = await context.maybe_compress(db, s, force=True)
         events.emit(db, sid, "context_compacted", {
             "summary_chars": len(s.ctx_summary or ""), "manual": True,
-            "noop": s.ctx_summary == before})
+            "compressed": (info or {}).get("compressed", 0),
+            "noop": info is None})
 
     _spawn(job)
     return {"accepted": True}

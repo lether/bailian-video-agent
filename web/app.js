@@ -358,7 +358,7 @@ const ARTIFACT_TOOLS = new Set([
 /* Worker 轨迹：dispatch_worker 内层子 Loop 的嵌套投影（worker_start/step/done） */
 const WORKER_NAMES = {
   "story-writer": "故事创作", screenwriter: "编剧", "asset-manager": "资产管理", storyboarder: "分镜师",
-  "gen-supervisor": "生成督导", reviewer: "审查官", editor: "剪辑师",
+  "gen-supervisor": "生成督导", reviewer: "审查官", editor: "剪辑师", subagent: "子代理",
 };
 const workerName = (role) => `${WORKER_NAMES[role] || role} Worker`;
 function workerBlock(d) {
@@ -385,6 +385,17 @@ function workerStep(role, html, cls = "") {
   d.innerHTML = html;
   el.querySelector(".steps").appendChild(d);
   scrollBottom();
+}
+/* Worker 流式正文：当前活段累积纯文本（交接摘要/过程说明），工具步/完成时定段 */
+function workerLive(role) {
+  const el = state.workerEls[role];
+  if (!el) return null;
+  return el.querySelector(".wstream.live");
+}
+function workerSeal(role) {
+  const live = workerLive(role);
+  if (live) live.classList.remove("live");
+  return live;
 }
 
 function connectSSE() {
@@ -434,18 +445,35 @@ function connectSSE() {
   es.addEventListener("context_compacted", (e) => {
     const d = JSON.parse(e.data);
     refreshCtx();
-    toast(d.noop ? "上下文无需压缩" : `上下文已压缩：摘要 ${d.summary_chars} 字${d.manual ? "" : "（自动）"}`, "ok");
+    toast(d.noop ? "上下文无需压缩" : `上下文已压缩：${d.compressed ? d.compressed + " 条历史移出窗口 → " : ""}摘要 ${d.summary_chars} 字${d.manual ? "" : "（自动）"}`, "ok");
   });
   es.addEventListener("worker_start", (e) => workerBlock(JSON.parse(e.data)));
+  es.addEventListener("worker_token", (e) => {
+    const d = JSON.parse(e.data);
+    const el = state.workerEls[d.role];
+    if (!el) return;
+    let live = workerLive(d.role);
+    if (!live) {
+      live = document.createElement("div");
+      live.className = "wstream live";
+      el.querySelector(".steps").appendChild(live);
+    }
+    live.textContent += (d.text || "");
+    scrollBottom();
+  });
   es.addEventListener("worker_step", (e) => {
     const d = JSON.parse(e.data);
+    workerSeal(d.role);  // 工具步前的流式正文定段，后续 token 另起新段
     workerStep(d.role, `🔧 ${esc(d.tool)} <span>第 ${d.step} 步</span>`, d.ok ? "ok" : "err");
   });
   es.addEventListener("worker_done", (e) => {
     const d = JSON.parse(e.data);
-    const note = d.paused ? "⏸ 用户暂停，已让位" : d.steps_exhausted ? "⚠ 步数耗尽" : "✔ 交接";
-    workerStep(d.role, `${note}（${d.steps} 步）${d.summary ? "：" + esc(d.summary) : ""}`,
-      d.paused || d.steps_exhausted ? "err" : "ok");
+    const live = workerSeal(d.role);
+    const streamed = !!(live && live.textContent.trim());
+    const note = d.stopped ? "⏹ 已停止" : d.paused ? "⏸ 用户暂停，已让位" : d.steps_exhausted ? "⚠ 步数耗尽" : "✔ 交接";
+    // 流式正文已全量上屏时不重复拼摘要，只补交接状态行
+    workerStep(d.role, `${note}（${d.steps} 步）${!streamed && d.summary ? "：" + esc(d.summary) : ""}`,
+      d.stopped || d.paused || d.steps_exhausted ? "err" : "ok");
     const el = state.workerEls[d.role];
     if (el) { el.open = false; delete state.workerEls[d.role]; }
     scheduleRefresh();
@@ -526,7 +554,14 @@ function sendAgent(text) {
 /* ---------- 停止生成 / 发送区状态 ---------- */
 function updateSendUi() {
   // 运行中或有闸门时亮停止钮；发送钮常驻（运行中发送=插话）
-  $("#btn-stop").classList.toggle("hidden", !state.busy && !state.gateEl);
+  const stop = $("#btn-stop");
+  stop.classList.toggle("hidden", !state.busy && !state.gateEl);
+  if (!state.busy) {
+    // 回合结束（含停止收尾 message_done）：停止钮从「停止中…」恢复可用
+    stop.disabled = false;
+    stop.textContent = "■";
+    stop.title = "停止生成：即时中断，在途任务继续归档，说「继续」可恢复";
+  }
   $("#btn-send").title = state.busy ? "插话：Agent 步边界优先响应" : "发送";
 }
 async function stopTurn() {
@@ -534,7 +569,12 @@ async function stopTurn() {
   try {
     const r = await jpost(`/api/sessions/${state.sid}/stop`, {});
     if (r.stopping) {
-      toast("停止指令已下达：流式/步边界即时中断", "ok");
+      // 即时反馈：流内中断毫秒级生效，message_done 到达前按钮先置「停止中」防重复点击
+      const b = $("#btn-stop");
+      b.disabled = true;
+      b.textContent = "…";
+      b.title = "停止中：正在中断当前生成";
+      toast("停止指令已下达：正在中断当前生成", "ok");
     } else {
       state.busy = false;
       if (state.gateEl) { state.gateEl.remove(); state.gateEl = null; }
@@ -559,8 +599,10 @@ async function refreshCtx() {
     $("#ctx-pill").title = `上下文约 ${c.est_tokens} / ${c.limit} tokens（${pct}%），点击查看与压缩`;
     $("#ctx-detail").innerHTML =
       `估算 <b>${c.est_tokens}</b> / ${c.limit} tokens（${pct}%）<br>` +
-      `消息 ${c.messages} 条 · 逐字窗口 ${c.window} 条 · 摘要 ${c.summary_chars} 字<br>` +
-      `会话累计 ${c.tokens_used} tokens`;
+      `在场 ${c.active ?? c.messages} 条 · 已压缩 ${c.compressed || 0} 条 → 摘要 ${c.summary_chars} 字<br>` +
+      `会话累计 ${c.tokens_used} tokens · 缓存命中 ${c.cached_tokens || 0}/${c.input_tokens || 0}` +
+      (c.input_tokens ? `（${Math.round((c.cached_tokens / c.input_tokens) * 100)}%）` : "") +
+      `<br><span style="color:var(--dim)">重传历史是无状态 API 的必需；命中平台缓存的部分按折扣计费，压缩后旧历史不再重传</span>`;
     $("#ctx-summary").textContent = c.summary || "（暂无摘要：超阈值自动或手动压缩后生成）";
     $("#btn-compact").disabled = c.status === "running";
     $("#btn-compact").title = c.status === "running" ? "回合运行中：步边界会自动压缩，手动压缩请先停止" : "";

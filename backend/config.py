@@ -58,10 +58,10 @@ def registry() -> dict:
     return _registry
 
 
-# 压缩阈值随主推理模型注册窗口推导（40% 安全系数：_est_tokens 按字符/2 估混合文本，
-# 纯中文约 1 字/token 会低估至 2 倍，需留余量）；换大窗口模型只改 models.yaml，环境变量可覆盖
+# 压缩阈值随主推理模型注册窗口推导（用户裁定：长窗口模型有效注意力约半窗，超 50% 即自动压缩；
+# _est_tokens 为 CJK 感知保守估算，阈值语义≈真实 token 占比）；换大窗口模型只改 models.yaml，环境变量可覆盖
 CONTEXT_TOKEN_LIMIT = int(os.getenv("BV_CONTEXT_TOKEN_LIMIT") or int(
-    registry()["models"].get(registry()["defaults"]["reasoning"], {}).get("context_window", 131072) * 0.4))
+    registry()["models"].get(registry()["defaults"]["reasoning"], {}).get("context_window", 131072) * 0.5))
 
 
 def get_model(model_id: str) -> dict:

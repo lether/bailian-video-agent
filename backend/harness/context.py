@@ -11,6 +11,7 @@ KV-cache 友好（对标 Manus）：System 前缀只含不变内容；易变的�
 from __future__ import annotations
 
 import json
+import re
 
 from sqlalchemy import select
 
@@ -175,17 +176,27 @@ def build(db, session, project) -> list[dict]:
     return msgs
 
 
+# CJK 统一表意文字/中文标点/全角符号：约 1 字/token；其余字符约 4 字符/token
+_CJK_RE = re.compile(r"[\u2e80-\u9fff\u3000-\u303f\uff00-\uffef]")
+
+
+def _est_str(s: str) -> int:
+    cjk = len(_CJK_RE.findall(s))
+    return cjk + (len(s) - cjk) // 4
+
+
 def _est_tokens(msgs: list[dict]) -> int:
-    """粗估 token：中文约 1 字/1 token，混合文本按字符数/2 保守估算。"""
+    """保守 token 估算（CJK 约 1 字/token，其余约 4 字符/token）：阈值语义≈真实 token 占比。
+    旧版按字符/2 粗估会把纯中文低估至 2 倍，名义 50% 阈值实际早已超窗。"""
     total = 0
     for m in msgs:
         c = m.get("content")
         if isinstance(c, str):
-            total += len(c) // 2
+            total += _est_str(c)
         elif isinstance(c, list):
-            total += sum(len(p.get("text", "")) // 2 for p in c if isinstance(p, dict))
+            total += sum(_est_str(p.get("text", "")) for p in c if isinstance(p, dict))
         for tc in m.get("tool_calls") or []:
-            total += len(json.dumps(tc, ensure_ascii=False)) // 2
+            total += _est_str(json.dumps(tc, ensure_ascii=False))
     return total
 
 

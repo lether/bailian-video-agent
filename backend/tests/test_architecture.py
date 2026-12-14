@@ -74,15 +74,23 @@ async def test_tool_result_restorable(db, project, session):
 # ---- 结构化上下文压缩（对标 Claude auto-compact） ----
 
 def test_context_limit_model_aware():
-    """压缩阈值随主推理模型注册窗口推导（40% 安全系数），不再写死 24K；
+    """压缩阈值随主推理模型注册窗口推导（用户裁定：有效注意力约半窗，超 50% 即压缩）；
     换大窗口模型只改 models.yaml，环境变量可覆盖。"""
     import os
     reg = config.registry()
     window = reg["models"][reg["defaults"]["reasoning"]]["context_window"]
     if not os.getenv("BV_CONTEXT_TOKEN_LIMIT"):
-        assert config.CONTEXT_TOKEN_LIMIT == int(window * 0.4)
+        assert config.CONTEXT_TOKEN_LIMIT == int(window * 0.5)
     assert config.CONTEXT_TOKEN_LIMIT > 24000               # 长上下文模型少压缩多保真
     assert config.CONTEXT_TOKEN_LIMIT <= window             # 留足输出与估算误差余量
+
+
+def test_est_tokens_cjk_aware():
+    """估算器 CJK 感知：纯中文不再低估至 2 倍（名义 50% 阈值实际早已超窗的根因）。"""
+    cn = context._est_tokens([{"role": "user", "content": "中" * 1000}])
+    assert cn >= 900                                        # 中文约 1 字/token（旧版仅估 500）
+    en = context._est_tokens([{"role": "user", "content": "a" * 4000}])
+    assert en <= 1200                                       # 英文约 4 字符/token
 
 
 async def test_structured_compaction(db, project, session, monkeypatch):

@@ -202,6 +202,14 @@ async def edit_plan_create(ctx, args):
         au = ctx.db.get(Asset, audio["bgm_asset_id"])
         if au is None or au.project_id != ctx.project.id or au.kind != "audio":
             return {"error": "配乐素材不存在或不是本项目音频"}
+        # BGM 片段化参数轻量校验（与 UI 保存同口径，执行层另有兜底钳制）
+        for k, hi in (("bgm_start_sec", None), ("bgm_in_sec", None), ("bgm_volume", 2),
+                      ("bgm_fade_in_sec", 5), ("bgm_fade_out_sec", 5)):
+            v = audio.get(k)
+            if v is not None and (v < 0 or (hi is not None and v > hi)):
+                return {"error": f"audio.{k} 非法: {v}"}
+        if audio.get("bgm_out_sec") is not None and audio["bgm_out_sec"] <= (audio.get("bgm_in_sec") or 0):
+            return {"error": "audio.bgm_out_sec 必须大于入点"}
     # 逐镜 probe 实测时长 + trim 后有效时长（与 UI 保存/执行层同一口径）
     trims = args.get("trims", [])
     by_idx = {s.idx: s for s in shots}

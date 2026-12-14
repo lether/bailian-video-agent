@@ -154,8 +154,9 @@ async def _concat_xfade(normed: list[Path], out: str | Path, fade: float, audio_
     await run(*args)
 
 
-async def _norm_clip(clip: dict, out: Path, resolution: str, color_eq: str):
-    """剪辑归一：trim → 分辨率/帧率/像素格式 → 统一调色；无音轨补静音保证 concat 兼容。"""
+async def _norm_clip(clip: dict, out: Path, resolution: str, color_eq: str, fast: bool = False):
+    """剪辑归一：trim → 分辨率/帧率/像素格式 → 统一调色；无音轨补静音保证 concat 兼容。
+    fast=预览档：ultrafast+crf28 快速低清，仅供合成前预览。"""
     info = await probe_info(clip["path"])
     h = {"480P": 480, "720P": 720, "1080P": 1080}.get(resolution, 720)
     vf = f"scale=-2:{h},fps=30,format=yuv420p" + (f",{color_eq}" if color_eq else "")
@@ -166,7 +167,7 @@ async def _norm_clip(clip: dict, out: Path, resolution: str, color_eq: str):
     if silent:
         args += ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100"]
     args += ["-map", "0:v", "-map", "1:a" if silent else "0:a", "-vf", vf,
-             "-c:v", "libx264", "-preset", "fast", "-crf", "20",
+             "-c:v", "libx264", "-preset", "ultrafast" if fast else "fast", "-crf", "28" if fast else "20",
              "-c:a", "aac", "-ar", "44100", "-ac", "2"]
     if silent:
         args += ["-shortest"]
@@ -177,11 +178,14 @@ async def _norm_clip(clip: dict, out: Path, resolution: str, color_eq: str):
 async def concat_plan(clips: list[dict], seams: list[dict], out: str | Path,
                       resolution: str = "720P", color_eq: str = "",
                       bgm_path: str | None = None, jcut_sec: float = 0.0,
-                      work_dir: str | Path | None = None):
+                      bgm_opts: dict | None = None,
+                      work_dir: str | Path | None = None, fast: bool = False):
     """执行剪辑计划：每镜 trim+统一调色；逐缝转场（cut/match 硬切、xfade 叠化）；
     声音保留各镜音轨，xfade 缝音频 acrossfade 提前 jcut_sec（J-cut 声音先铺），BGM 混音响度归一。
 
     clips: [{path, in_sec, out_sec}] 按镜头序；seams: [{after_idx, transition, fade_sec}]。
+    bgm_opts: {start, in, out, loop, volume, fade_in, fade_out} —— BGM 片段化：
+    起点偏移/素材内入出点/循环铺满剩余片长/独立音量/淡入淡出。
     连续硬切缝先 concat 成组，组间 xfade（offset 逐组累计）。
     """
     work = Path(work_dir or Path(out).parent)
@@ -189,7 +193,7 @@ async def concat_plan(clips: list[dict], seams: list[dict], out: str | Path,
     normed = []
     for i, c in enumerate(clips):
         n = work / f"plan_{i}.mp4"
-        await _norm_clip(c, n, resolution, color_eq)
+        await _norm_clip(c, n, resolution, color_eq, fast=fast)
         normed.append(n)
     durs = [await probe_duration(p) for p in normed]
     fades = [0.0] * (len(normed) - 1)
@@ -246,14 +250,51 @@ async def concat_plan(clips: list[dict], seams: list[dict], out: str | Path,
     video_dur = sum(durs) - sum(fades)
     fc.append(f"[amix0]apad=whole_dur={video_dur:.3f}[apad]")
     if bgm_path:
-        inputs += ["-i", str(bgm_path)]
-        fc.append(f"[apad][{len(normed)}:a]amix=inputs=2:duration=longest:dropout_transition=0,"
-                  f"loudnorm=I=-16:TP=-1.5:LRA=11[aout]")
+        bo = bgm_opts or {}
+        start = max(0.0, float(bo.get("start") or 0))
+        b_in = max(0.0, float(bo.get("in") or 0))
+        b_out = bo.get("out")
+        loop = bool(bo.get("loop"))
+        vol = float(bo.get("volume") if bo.get("volume") is not None else 1)
+        vol = min(2.0, max(0.0, vol))
+        fi = max(0.0, float(bo.get("fade_in") or 0))
+        fo = max(0.0, float(bo.get("fade_out") or 0))
+        remain = video_dur - start
+        if remain > 0.05:
+            # 循环用输入级 -stream_loop（无缝），再 atrim 到剩余片长；非循环截到片尾
+            if loop:
+                inputs += ["-stream_loop", "-1", "-i", str(bgm_path)]
+            else:
+                inputs += ["-i", str(bgm_path)]
+            bi = len(normed)
+            src_dur = await probe_duration(bgm_path) or 0
+            end = float(b_out) if b_out else (src_dur or None)
+            seg = f"[{bi}:a]atrim=start={b_in:.3f}" + (f":end={end:.3f}" if end else "") + ",asetpts=PTS-STARTPTS"
+            if loop:
+                seg += f",atrim=end={remain:.3f},asetpts=PTS-STARTPTS"
+                play = remain
+            else:
+                play = min((end - b_in) if end else remain, remain)
+            fi, fo = min(fi, play / 2), min(fo, play / 2)
+            if fi > 0:
+                seg += f",afade=t=in:st=0:d={fi:.3f}"
+            if fo > 0:
+                seg += f",afade=t=out:st={max(0.0, play - fo):.3f}:d={fo:.3f}"
+            if vol != 1:
+                seg += f",volume={vol:.3f}"
+            if start > 0:
+                seg += f",adelay={int(round(start * 1000))}:all=1"
+            fc.append(seg + "[bgm]")
+            # duration=first：以片长为准，BGM 超尾截断、不足留白（循环已铺满）
+            fc.append(f"[apad][bgm]amix=inputs=2:duration=first:dropout_transition=0,"
+                      f"loudnorm=I=-16:TP=-1.5:LRA=11[aout]")
+        else:
+            fc.append("[apad]loudnorm=I=-16:TP=-1.5:LRA=11[aout]")
     else:
         fc.append("[apad]loudnorm=I=-16:TP=-1.5:LRA=11[aout]")
     args = [*inputs, "-filter_complex", ";".join(fc), "-map", "[vout]", "-map", "[aout]",
-            "-c:v", "libx264", "-preset", "fast", "-crf", "20", "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-shortest", str(out)]
+            "-c:v", "libx264", "-preset", "ultrafast" if fast else "fast", "-crf", "28" if fast else "20",
+            "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(out)]
     await run(*args)
     for p in normed:
         p.unlink(missing_ok=True)
@@ -278,7 +319,7 @@ def find_cjk_font() -> str | None:
 
 
 async def burn_subtitles(src: str | Path, subs: list[dict], out: str | Path,
-                         fontfile: str | None = None) -> str:
+                         fontfile: str | None = None, fast: bool = False) -> str:
     """在成片时间线上烧录字幕：白字黑边底部居中，enable 控制每条区间。
 
     subs: [{start_sec, end_sec, text}]；text 走 textfile 避免 filtergraph 转义地狱。
@@ -303,8 +344,8 @@ async def burn_subtitles(src: str | Path, subs: list[dict], out: str | Path,
                 f"borderw=2:bordercolor=black@0.6:x=(w-text_w)/2:y=h-th-{size}:"
                 f"enable='between(t,{float(s['start_sec']):.3f},{float(s['end_sec']):.3f})'")
         await run("-i", str(src), "-vf", ",".join(filters),
-                  "-c:v", "libx264", "-preset", "fast", "-crf", "20", "-pix_fmt", "yuv420p",
-                  "-c:a", "copy", str(out))
+                  "-c:v", "libx264", "-preset", "ultrafast" if fast else "fast", "-crf", "28" if fast else "20",
+                  "-pix_fmt", "yuv420p", "-c:a", "copy", str(out))
     finally:
         for tf in texts:
             tf.unlink(missing_ok=True)

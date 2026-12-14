@@ -479,7 +479,10 @@ async def test_ui_timeline_edit_and_compose(db, session, project, monkeypatch, f
             "seams": [{"after_idx": 0, "transition": "xfade", "fade_sec": 0.5},
                       {"after_idx": 1, "transition": "cut"}],
             "subtitles": [{"start_sec": 0, "end_sec": 3, "text": "你好，世界"}],
-            "bgm_asset_id": bgm.id}
+            "bgm_asset_id": bgm.id,
+            # BGM 片段化：起点偏移/入出点/循环/音量/淡化（素材时长 probe=4.0）
+            "bgm_start_sec": 1.0, "bgm_in_sec": 0.5, "bgm_out_sec": 3.0,
+            "bgm_loop": True, "bgm_volume": 0.8, "bgm_fade_in_sec": 1.0, "bgm_fade_out_sec": 1.5}
     # 校验：order 非排列 / trim 越界 → 400
     assert client.post(f"/api/projects/{pid}/edit-plan",
                        json={**body, "order": [0, 0, 1]}).status_code == 400
@@ -487,6 +490,11 @@ async def test_ui_timeline_edit_and_compose(db, session, project, monkeypatch, f
                        json={**body, "trims": [{"shot_idx": 2, "in_sec": 0, "out_sec": 99}]}).status_code == 400
     assert client.post(f"/api/projects/{pid}/edit-plan",
                        json={**body, "subtitles": [{"start_sec": 0, "end_sec": 99, "text": "x"}]}).status_code == 400
+    # BGM 片段化校验：起点超片长/出点≤入点/出点超素材时长/音量越界 → 400
+    assert client.post(f"/api/projects/{pid}/edit-plan", json={**body, "bgm_start_sec": 99}).status_code == 400
+    assert client.post(f"/api/projects/{pid}/edit-plan", json={**body, "bgm_out_sec": 0.3}).status_code == 400
+    assert client.post(f"/api/projects/{pid}/edit-plan", json={**body, "bgm_out_sec": 99}).status_code == 400
+    assert client.post(f"/api/projects/{pid}/edit-plan", json={**body, "bgm_volume": 3}).status_code == 400
     # 正常保存 + 合成
     r = client.post(f"/api/projects/{pid}/edit-plan", json=body)
     assert r.status_code == 200, r.text
@@ -501,6 +509,9 @@ async def test_ui_timeline_edit_and_compose(db, session, project, monkeypatch, f
     assert captured["seams"][0]["fade_sec"] == 0.5
     assert captured["subs"][0]["text"] == "你好，世界"
     assert captured["kw"]["bgm_path"] == "/tmp/fake_bgm.mp3"
+    # BGM 片段化参数透传到执行层
+    assert captured["kw"]["bgm_opts"] == {"start": 1.0, "in": 0.5, "out": 3.0, "loop": True,
+                                          "volume": 0.8, "fade_in": 1.0, "fade_out": 1.5}
     assert captured["kw"]["resolution"] == "720P"
     # 未过检 → 409；用户确认 force → 放行
     db.expire_all()
@@ -512,6 +523,63 @@ async def test_ui_timeline_edit_and_compose(db, session, project, monkeypatch, f
     assert r.json()["detail"]["blocked_shots"] == [0]
     r = client.post(f"/api/edit-plans/{plan_id}/compose", json={"force": True})
     assert r.status_code == 200, r.text
+
+
+async def test_ui_preview_compose(db, session, project, monkeypatch, fake_provider):
+    """合成前预览：快速低清不入库、不受核查闸门；定稿入库后预览文件清理。"""
+    from pathlib import Path
+    from fastapi.testclient import TestClient
+    from backend.app import app
+
+    bid = await _brief(db, session)
+    await _script(db, session, bid)
+    sb = await _sb(db, session)
+    await _reviewed_shots(db, sb)
+    # 一镜未过检：预览不受闸，定稿仍被拦
+    shot0 = db.get(Shot, sb["shots"][0]["shot_id"])
+    shot0.last_review_json = jdump({"pass": False})
+    db.commit()
+    captured = {}
+
+    async def fake_concat_plan(clips, seams, out, **kw):
+        captured.update(kw=kw, out=str(out))
+        Path(out).parent.mkdir(parents=True, exist_ok=True)
+        Path(out).write_bytes(b"preview" if kw.get("fast") else b"composed")
+        return str(out)
+
+    async def fake_probe(path):
+        return {"duration_sec": 10.0}
+
+    monkeypatch.setattr(ffmpeg, "concat_plan", fake_concat_plan)
+    monkeypatch.setattr(ffmpeg, "probe_info", fake_probe)
+    client = TestClient(app)
+    pid = project.id
+    r = client.post(f"/api/projects/{pid}/edit-plan",
+                    json={"storyboard_id": sb["storyboard_id"], "order": [0, 1, 2],
+                          "seams": [{"after_idx": 0, "transition": "cut"}, {"after_idx": 1, "transition": "cut"}]})
+    assert r.status_code == 200, r.text
+    plan_id = r.json()["edit_plan_id"]
+    n_assets = len(client.get(f"/api/projects/{pid}/assets").json())
+    r = client.post(f"/api/edit-plans/{plan_id}/compose", json={"preview": True})
+    assert r.status_code == 200, r.text
+    d = r.json()
+    assert d["preview"] is True
+    assert d["preview_url"] == f"/api/edit-plans/{plan_id}/preview"
+    assert captured["kw"]["fast"] is True and captured["kw"]["resolution"] == "480P"
+    # 不入库不计版本；预览文件可拉流
+    assert len(client.get(f"/api/projects/{pid}/assets").json()) == n_assets
+    assert client.get(d["preview_url"]).status_code == 200
+    preview_path = Path(captured["out"])
+    assert preview_path.exists()
+    # 定稿仍受核查闸门；force 放行后预览文件被清理
+    assert client.post(f"/api/edit-plans/{plan_id}/compose", json={}).status_code == 409
+    r = client.post(f"/api/edit-plans/{plan_id}/compose", json={"force": True})
+    assert r.status_code == 200, r.text
+    assert not preview_path.exists()
+    assert client.get(d["preview_url"]).status_code == 404
+    # 项目选择器元数据：镜头数/成片数
+    row = next(p for p in client.get("/api/projects").json() if p["project_id"] == pid)
+    assert row["shots"] == 3 and row["composed"] == 1
 
 
 # ---- ffmpeg concat_plan 集成（真实二进制，离线零计费） ----

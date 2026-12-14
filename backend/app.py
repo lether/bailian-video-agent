@@ -21,8 +21,9 @@ from . import config
 from .db import init_db, session_scope
 from .engine import archive
 from .engine.worker import engine
-from .harness import context, events, guardrails, loop, pipeline, skills
+from .harness import canon, context, events, guardrails, loop, pipeline, skills
 from .media import ffmpeg
+from .providers import llm
 from .models import (
     Asset, Brief, EditPlan, Event, Ledger, Message, Project, Script, Session, Shot, Storyboard,
     Task, jdump, jload,
@@ -87,12 +88,20 @@ class UiEditPlanIn(BaseModel):
     seams: list[dict] = []
     subtitles: list[dict] = []
     bgm_asset_id: Optional[str] = None
+    bgm_start_sec: Optional[float] = None   # BGM 在成片时间线上的起点偏移
+    bgm_in_sec: Optional[float] = None      # BGM 素材内入点
+    bgm_out_sec: Optional[float] = None     # BGM 素材内出点（缺省=素材全长）
+    bgm_loop: Optional[bool] = None         # 循环铺满剩余片长
+    bgm_volume: Optional[float] = None      # 独立音量增益 [0, 2]
+    bgm_fade_in_sec: Optional[float] = None
+    bgm_fade_out_sec: Optional[float] = None
     color_preset: Optional[str] = None   # Agent 计划调色透传（UI 不暴露编辑，保存不得静默丢弃）
     jcut_sec: Optional[float] = None     # Agent 计划 J-cut 透传
 
 
 class UiComposeIn(BaseModel):
     force: bool = False
+    preview: bool = False
 
 
 class StoryEditIn(BaseModel):
@@ -141,8 +150,17 @@ def get_config():
 def list_projects():
     with session_scope() as db:
         rows = db.scalars(select(Project).order_by(Project.created_at)).all()
-        return [{"project_id": p.id, "name": p.name, "budget_cents": p.budget_cents,
-                 "spent_cents": p.spent_cents} for p in rows]
+        out = []
+        for p in rows:
+            # 选择器元数据：重名项目靠镜头数/成片数区分
+            sb = db.scalars(select(Storyboard).where(Storyboard.project_id == p.id)
+                            .order_by(Storyboard.version.desc(), Storyboard.created_at.desc())).first()
+            shots = db.scalar(select(func.count(Shot.id)).where(Shot.storyboard_id == sb.id)) if sb else 0
+            composed = db.scalar(select(func.count(Asset.id)).where(
+                Asset.project_id == p.id, Asset.source == "composed"))
+            out.append({"project_id": p.id, "name": p.name, "budget_cents": p.budget_cents,
+                        "spent_cents": p.spent_cents, "shots": shots or 0, "composed": composed or 0})
+        return out
 
 
 @app.post("/api/projects")
@@ -766,6 +784,72 @@ def edit_story(bid: str, body: StoryEditIn):
         return {"brief_id": b.id, "status": b.status, "chapters": len(chapters)}
 
 
+class ChapterReviseIn(BaseModel):
+    instruction: str
+    title: str = ""
+    text: str = ""
+    history: list[dict] = []   # 本章内联对话过往提案 [{instruction,title,text}]，保多轮连贯
+
+
+_REVISE_SYS = """你是故事改稿编剧。只重写用户指定的当前章节，其余章节与基础设定一律不动。
+硬约束：
+- 角色姓名/外观/身份与已确认决策以故事圣经（canon）逐字块为准，禁止转述改写；
+- 与上一章结尾、下一章开头自然衔接（邻章摘录已提供），不得制造矛盾；
+- 长度按叙事需要自然展开，不设字数硬限，不注水不删关键情节；
+- 保留本章核心事件与情绪弧光，只按修改诉求调整。
+严格输出 JSON（不要 markdown 围栏）：{"title": "章节标题", "text": "修改后章节正文全文", "note": "一句话改动说明"}"""
+
+
+@app.post("/api/briefs/{bid}/chapters/{idx}/revise")
+async def revise_chapter(bid: str, idx: int, body: ChapterReviseIn):
+    """章节内联对话改稿：聚焦 LLM 单章重写（canon 防偏移），只返回提案不写库；
+    前端应用后走 /story 保存白名单，回草稿重新确认的流程不变。"""
+    if not body.instruction.strip():
+        raise HTTPException(400, "修改诉求不能为空")
+    with session_scope() as db:
+        b = db.get(Brief, bid)
+        if b is None:
+            raise HTTPException(404, "故事不存在")
+        p = db.get(Project, b.project_id)
+        c = jload(b.content_json)
+        chs = c.get("chapters") or []
+        if idx < 0 or idx >= len(chs):
+            raise HTTPException(404, f"章节不存在: 第{idx + 1}章")
+        canon_block = canon.build_block(db, p)
+        prev_txt = (chs[idx - 1].get("text") or "")[-300:] if idx > 0 else ""
+        next_txt = (chs[idx + 1].get("text") or "")[:300] if idx + 1 < len(chs) else ""
+        titles = " / ".join(f"{i + 1}.{ch.get('title', '')}" for i, ch in enumerate(chs))
+    cur_title = body.title.strip() or chs[idx].get("title", "")
+    cur_text = body.text.strip() or chs[idx].get("text", "")
+    messages = [{"role": "system", "content": _REVISE_SYS}]
+    for h in (body.history or [])[-4:]:
+        messages.append({"role": "user", "content": f"过往修改诉求：{h.get('instruction', '')}"})
+        messages.append({"role": "assistant", "content": f"过往提案标题：{h.get('title', '')}\n过往提案正文：{(h.get('text') or '')[:4000]}"})
+    messages.append({"role": "user", "content": "\n\n".join(x for x in [
+        canon_block,
+        f"# 基础设定\n{c.get('prologue') or ''}",
+        f"# 全书章节（共{len(chs)}章）\n{titles}",
+        f"# 上一章结尾摘录\n{prev_txt}" if prev_txt else "",
+        f"# 下一章开头摘录\n{next_txt}" if next_txt else "",
+        f"# 当前章（第{idx + 1}章，只改这一章）\n标题：{cur_title}\n正文：{cur_text}",
+        f"# 本次修改诉求\n{body.instruction.strip()}",
+    ] if x)})
+    resp = await llm.chat(messages, model=config.default_model("reasoning"), stream=False)
+    raw = (resp.get("text") or "").strip()
+    if raw.startswith("```"):
+        raw = raw.strip("`")
+        if raw.lstrip().lower().startswith("json"):
+            raw = raw.lstrip()[4:]
+    try:
+        out = json.loads(raw[raw.index("{"):raw.rindex("}") + 1])
+        title, text = str(out["title"]).strip(), str(out["text"]).strip()
+        if not title or not text:
+            raise ValueError("empty")
+    except (ValueError, KeyError, TypeError):
+        raise HTTPException(502, "AI 未返回有效改稿提案（需 JSON），请重试或换种说法")
+    return {"title": title, "text": text, "note": str(out.get("note") or "").strip()}
+
+
 @app.post("/api/briefs/{bid}/confirm")
 def confirm_brief(bid: str):
     """UI 便捷确认闸口（与 Agent 内 brief_confirm 等效）。"""
@@ -775,6 +859,120 @@ def confirm_brief(bid: str):
             raise HTTPException(404, "简报不存在")
         b.status = "confirmed"
         return {"ok": True, "brief_id": bid, "status": b.status}
+
+
+# 剧本内联编辑白名单：只允许改文字字段，时长/其余结构键保留原值（下游分镜/预算依赖）
+_BEAT_TEXT_FIELDS = ("scene", "action", "speaker", "emotion", "dialogue_or_narration", "shot_hints")
+
+
+class ScriptBeatsIn(BaseModel):
+    beats: list[dict]
+
+
+@app.post("/api/scripts/{script_id}/beats")
+def save_script_beats(script_id: str, body: ScriptBeatsIn):
+    """直接改剧本：按场序合并文字白名单字段（不增删场、不改时长），保存后回草稿需重新确认。"""
+    with session_scope() as db:
+        s = db.get(Script, script_id)
+        if s is None:
+            raise HTTPException(404, "剧本不存在")
+        c = jload(s.content_json)
+        old = c.get("beats") or []
+        if len(body.beats) != len(old):
+            raise HTTPException(400, "场数不一致：内联编辑不增删场次，增删请走对话 Agent")
+        merged = []
+        for i, (ob, nb) in enumerate(zip(old, body.beats)):
+            mb = dict(ob)
+            for k in _BEAT_TEXT_FIELDS:
+                if k in nb:
+                    v = nb[k]
+                    mb[k] = v if isinstance(v, str) else ("" if v is None else str(v))
+                    if isinstance(mb[k], str):
+                        mb[k] = mb[k].strip()
+            if not (mb.get("action") or mb.get("dialogue_or_narration")):
+                raise HTTPException(400, f"第 {i + 1} 场动作与台词不能同时为空")
+            merged.append(mb)
+        c["beats"] = merged
+        c["total_duration_sec"] = sum(b.get("duration_sec", 0) for b in merged)
+        s.content_json = jdump(c)
+        s.status = "draft"
+        return {"script_id": s.id, "status": s.status, "beats": len(merged)}
+
+
+class BeatReviseIn(BaseModel):
+    instruction: str
+    beat: dict = {}
+    history: list[dict] = []   # 本场内联对话过往提案 [{instruction,beat}]，保多轮连贯
+
+
+_BEAT_REVISE_SYS = """你是剧本改稿编剧。只重写用户指定的当前场次，其余场次与资产清单一律不动。
+硬约束：
+- 角色姓名/外观/身份与已确认决策以故事圣经（canon）逐字块为准，禁止转述改写；
+- 与上一场结尾、下一场开头自然衔接（邻场摘录已提供），不得制造矛盾；
+- 本场时长预算（duration_sec）不变，台词量与时长匹配，不注水不删关键情节；
+- 保留本场核心事件与情绪弧光，只按修改诉求调整；剧本格式：动作段/角色名/情绪提示/台词/镜头提示。
+严格输出 JSON（不要 markdown 围栏）：{"beat": {"scene": "场景名", "action": "动作描述", "speaker": "角色名或旁白（无台词留空）", "emotion": "情绪提示（可空）", "dialogue_or_narration": "台词/旁白（可空）", "shot_hints": "镜头提示（可空）"}, "note": "一句话改动说明"}"""
+
+
+def _beat_excerpt(b: dict) -> str:
+    parts = [f"场景：{b.get('scene') or ''}"]
+    if b.get("action"):
+        parts.append(f"动作：{b['action']}")
+    if b.get("dialogue_or_narration"):
+        parts.append(f"{b.get('speaker') or '台词'}：{b['dialogue_or_narration']}")
+    return "\n".join(parts)
+
+
+@app.post("/api/scripts/{script_id}/beats/{idx}/revise")
+async def revise_beat(script_id: str, idx: int, body: BeatReviseIn):
+    """场次内联对话改稿：聚焦 LLM 单场重写（canon 防偏移），只返回提案不写库；
+    前端应用后走 /beats 保存白名单，回草稿重新确认的流程不变。"""
+    if not body.instruction.strip():
+        raise HTTPException(400, "修改诉求不能为空")
+    with session_scope() as db:
+        s = db.get(Script, script_id)
+        if s is None:
+            raise HTTPException(404, "剧本不存在")
+        p = db.get(Project, s.project_id)
+        c = jload(s.content_json)
+        beats = c.get("beats") or []
+        if idx < 0 or idx >= len(beats):
+            raise HTTPException(404, f"场次不存在: 第{idx + 1}场")
+        canon_block = canon.build_block(db, p)
+        prev_txt = _beat_excerpt(beats[idx - 1])[-300:] if idx > 0 else ""
+        next_txt = _beat_excerpt(beats[idx + 1])[:300] if idx + 1 < len(beats) else ""
+        scenes = " / ".join(f"{i + 1}.{b.get('scene') or ''}" for i, b in enumerate(beats))
+    cur = dict(beats[idx])
+    for k in _BEAT_TEXT_FIELDS:   # 前端工作副本优先（含未保存编辑）
+        if k in body.beat and isinstance(body.beat[k], str):
+            cur[k] = body.beat[k]
+    messages = [{"role": "system", "content": _BEAT_REVISE_SYS}]
+    for h in (body.history or [])[-4:]:
+        messages.append({"role": "user", "content": f"过往修改诉求：{h.get('instruction', '')}"})
+        messages.append({"role": "assistant", "content": f"过往提案：{_beat_excerpt(h.get('beat') or {})[:2000]}"})
+    messages.append({"role": "user", "content": "\n\n".join(x for x in [
+        canon_block,
+        f"# 全剧场次（共{len(beats)}场）\n{scenes}",
+        f"# 上一场摘录\n{prev_txt}" if prev_txt else "",
+        f"# 下一场摘录\n{next_txt}" if next_txt else "",
+        f"# 当前场（第{idx + 1}场，只改这一场，时长 {cur.get('duration_sec', '?')} 秒不变）\n{_beat_excerpt(cur)}\n情绪：{cur.get('emotion') or ''}\n镜头提示：{cur.get('shot_hints') or ''}",
+        f"# 本次修改诉求\n{body.instruction.strip()}",
+    ] if x)})
+    resp = await llm.chat(messages, model=config.default_model("reasoning"), stream=False)
+    raw = (resp.get("text") or "").strip()
+    if raw.startswith("```"):
+        raw = raw.strip("`")
+        if raw.lstrip().lower().startswith("json"):
+            raw = raw.lstrip()[4:]
+    try:
+        out = json.loads(raw[raw.index("{"):raw.rindex("}") + 1])
+        nb = out["beat"]
+        if not isinstance(nb, dict) or not (str(nb.get("action") or "").strip() or str(nb.get("dialogue_or_narration") or "").strip()):
+            raise ValueError("empty")
+    except (ValueError, KeyError, TypeError):
+        raise HTTPException(502, "AI 未返回有效改稿提案（需 JSON），请重试或换种说法")
+    beat_out = {k: str(nb.get(k) or "").strip() for k in _BEAT_TEXT_FIELDS}
+    return {"beat": beat_out, "note": str(out.get("note") or "").strip()}
 
 
 @app.post("/api/scripts/{script_id}/confirm")
@@ -802,6 +1000,33 @@ def restore_shot_draft(shot_id: str):
         shot.prompt, shot.prompt_draft = shot.prompt_draft, None
         shot.optimized = False
         return {"ok": True, "shot_id": shot_id, "prompt": shot.prompt, "optimized": False}
+
+
+class ShotPromptIn(BaseModel):
+    prompt: str
+
+
+@app.post("/api/shots/{shot_id}/prompt")
+def save_shot_prompt(shot_id: str, body: ShotPromptIn):
+    """分镜视觉描述/提示词直改（就地白名单写）：改后优化闭环失效需重新 prompt_optimize，
+    旧优化草稿作废（防提示词页回退旧稿），旧核查作废；已生成产物保留（用户可自行重生成），生成中的镜头拒改。"""
+    text = body.prompt.strip()
+    if not text:
+        raise HTTPException(400, "视觉描述不能为空")
+    with session_scope() as db:
+        shot = db.get(Shot, shot_id)
+        if shot is None:
+            raise HTTPException(404, "镜头不存在")
+        if shot.status == "generating":
+            raise HTTPException(409, "该镜正在生成，完成后再改描述")
+        changed = text != shot.prompt
+        if changed:
+            shot.prompt = text
+            shot.prompt_draft = None
+            shot.optimized = False
+            shot.last_review_json = jdump({})
+        return {"shot_id": shot.id, "changed": changed,
+                "optimized": shot.optimized, "status": shot.status}
 
 
 class UiSelectIn(BaseModel):
@@ -895,10 +1120,10 @@ async def save_ui_edit_plan(pid: str, body: UiEditPlanIn):
             if sm.get("fade_sec", 0) > min(left, right):
                 raise HTTPException(400, f"缝 {pos + 1} 叠化 {sm['fade_sec']}s 超过相邻片段时长"
                                          f"（左 {left:.2f}s / 右 {right:.2f}s），请缩短叠化或加长片段")
+        total = sum(eff.values())
+        total -= sum(sm.get("fade_sec", 0) for sm in body.seams if sm["transition"] == "xfade")
         if body.subtitles:
             from .tools.pipeline import validate_subtitles
-            total = sum(eff.values())
-            total -= sum(sm.get("fade_sec", 0) for sm in body.seams if sm["transition"] == "xfade")
             err = validate_subtitles(body.subtitles, total)
             if err:
                 raise HTTPException(400, err)
@@ -908,6 +1133,39 @@ async def save_ui_edit_plan(pid: str, body: UiEditPlanIn):
             if au is None or au.project_id != pid or au.kind != "audio":
                 raise HTTPException(400, "配乐素材不存在或不是本项目音频")
             audio["bgm_asset_id"] = body.bgm_asset_id
+            # BGM 片段化编辑：起点偏移/入出点/循环铺满/音量/淡入淡出（白名单数值校验）
+            src_dur = jload(au.meta_json, {}).get("duration_sec") or await ffmpeg.probe_duration(au.path) or 0
+            start, b_in = body.bgm_start_sec or 0, body.bgm_in_sec or 0
+            if start < 0 or b_in < 0:
+                raise HTTPException(400, "配乐起点/入点不能为负")
+            if start >= total:
+                raise HTTPException(400, f"配乐起点 {start}s 超出成片时长 {total:.1f}s")
+            if body.bgm_out_sec is not None:
+                if not b_in < body.bgm_out_sec:
+                    raise HTTPException(400, "配乐出点必须大于入点")
+                if src_dur and body.bgm_out_sec > src_dur + 0.05:
+                    raise HTTPException(400, f"配乐出点超过素材时长 {src_dur:.2f}s")
+                audio["bgm_out_sec"] = body.bgm_out_sec
+            if src_dur and b_in >= src_dur:
+                raise HTTPException(400, f"配乐入点超过素材时长 {src_dur:.2f}s")
+            vol = 1 if body.bgm_volume is None else body.bgm_volume
+            if not 0 <= vol <= 2:
+                raise HTTPException(400, "配乐音量需 ∈ [0, 2]")
+            for k, v in (("bgm_fade_in_sec", body.bgm_fade_in_sec), ("bgm_fade_out_sec", body.bgm_fade_out_sec)):
+                if v is not None and not 0 <= v <= 5:
+                    raise HTTPException(400, f"{k} 需 ∈ [0, 5]")
+            if start:
+                audio["bgm_start_sec"] = start
+            if b_in:
+                audio["bgm_in_sec"] = b_in
+            if body.bgm_loop:
+                audio["bgm_loop"] = True
+            if vol != 1:
+                audio["bgm_volume"] = vol
+            if body.bgm_fade_in_sec:
+                audio["bgm_fade_in_sec"] = body.bgm_fade_in_sec
+            if body.bgm_fade_out_sec:
+                audio["bgm_fade_out_sec"] = body.bgm_fade_out_sec
         # 调色/J-cut 透传：UI 不暴露编辑，但 Agent 计划的设计不得被保存静默抹掉
         from .tools.pipeline import COLOR_PRESETS
         preset = body.color_preset or "neutral"
@@ -929,7 +1187,8 @@ async def save_ui_edit_plan(pid: str, body: UiEditPlanIn):
 
 @app.post("/api/edit-plans/{plan_id}/compose")
 async def ui_compose(plan_id: str, body: UiComposeIn):
-    """剪辑一键合成（本地 ffmpeg 零计费）；未过检镜头 409，用户确认后 force 重试。"""
+    """剪辑一键合成（本地 ffmpeg 零计费）；未过检镜头 409，用户确认后 force 重试。
+    preview=true 为合成前预览：快速低清不入库，不受核查闸门。"""
     from .tools.compose import compose_video
     from .tools.registry import ToolContext
     with session_scope() as db:
@@ -941,17 +1200,33 @@ async def ui_compose(plan_id: str, body: UiComposeIn):
         try:
             r = await compose_video(ctx, {"storyboard_id": plan.storyboard_id,
                                           "edit_plan_id": plan_id, "force": body.force,
+                                          "preview": body.preview,
                                           "description": "剪辑手动合成"})
         except Exception as e:
             log.exception("剪辑合成失败")
             raise HTTPException(500, f"合成失败: {e}")
         if r.get("error"):
             raise HTTPException(409, r)
+        if r.get("preview"):
+            return r
         # 广播到项目全部会话：在旧会话操作剪辑台也能收到产物事件
         for sess in db.scalars(select(Session).where(Session.project_id == project.id)).all():
             events.emit(db, sess.id, "asset_created",
                         {"asset_id": r["asset_id"], "source": "composed"})
         return r
+
+
+@app.get("/api/edit-plans/{plan_id}/preview")
+def ui_compose_preview_file(plan_id: str):
+    """合成前预览产物（低清临时文件，定稿入库后自动清理）。"""
+    with session_scope() as db:
+        plan = db.get(EditPlan, plan_id)
+        if plan is None:
+            raise HTTPException(404, "剪辑计划不存在")
+        path = config.ASSETS_DIR / plan.project_id / f"preview_{plan.id}.mp4"
+    if not path.exists():
+        raise HTTPException(404, "预览不存在或已清理，请重新预览")
+    return FileResponse(path, media_type="video/mp4", headers={"Cache-Control": "no-store"})
 
 
 # ---------- 前端静态托管（零构建，放在所有 API 路由之后） ----------

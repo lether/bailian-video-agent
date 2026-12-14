@@ -15,6 +15,7 @@ from .pipeline import COLOR_PRESETS
 
 
 async def compose_video(ctx, args):
+    preview = bool(args.get("preview"))
     sb = ctx.db.get(Storyboard, args["storyboard_id"])
     if sb is None or sb.project_id != ctx.project.id:
         return {"error": f"分镜不存在: {args['storyboard_id']}"}
@@ -35,9 +36,9 @@ async def compose_video(ctx, args):
     if missing:
         return {"error": f"以下镜头尚无可用产物，请先生成: {missing}"}
 
-    # 核查闸门：未通过 review 的镜头不得混入成片（force 需用户确认豁免）
+    # 核查闸门：未通过 review 的镜头不得混入成片（force 需用户确认豁免）；预览是草稿展示不受闸
     unreviewed = [s.idx for s in shots if jload(s.last_review_json, {}).get("pass") is not True]
-    if unreviewed and not ctx.confirm_override:
+    if unreviewed and not ctx.confirm_override and not preview:
         if args.get("force"):
             raise ConfirmationRequired("review_override", {
                 "unreviewed_shots": unreviewed,
@@ -59,8 +60,12 @@ async def compose_video(ctx, args):
         plan = ctx.db.get(EditPlan, args["edit_plan_id"])
         if plan is None or plan.project_id != ctx.project.id or plan.storyboard_id != sb.id:
             return {"error": f"剪辑计划不存在或不属于本分镜: {args['edit_plan_id']}"}
+    if preview and plan is None:
+        return {"error": "预览需先保存剪辑计划（edit_plan_id）"}
 
-    out = config.ASSETS_DIR / ctx.project.id / f"composed_{uuid.uuid4().hex}.mp4"
+    # 预览：固定路径覆盖写入（不入库不计版本），480P+ultrafast 快速低清
+    out = (config.ASSETS_DIR / ctx.project.id / f"preview_{plan.id}.mp4" if preview
+           else config.ASSETS_DIR / ctx.project.id / f"composed_{uuid.uuid4().hex}.mp4")
     plan_note = ""
     if plan is not None:
         # 剪辑计划执行：order 重排 / 逐缝转场 / 每镜 trim / 统一调色 / J-cut + BGM / 字幕烧录
@@ -76,20 +81,27 @@ async def compose_video(ctx, args):
                        "out_sec": trims.get(s.idx, {}).get("out_sec")} for s, a in picked]
         audio = pc.get("audio") or {}
         bgm = None
+        bgm_opts = None
         if audio.get("bgm_asset_id"):
             au = ctx.db.get(Asset, audio["bgm_asset_id"])
             bgm = au.path if au is not None else None
+            # BGM 片段化参数透传（起点/入出点/循环/音量/淡化），缺省保持旧行为
+            bgm_opts = {"start": audio.get("bgm_start_sec", 0), "in": audio.get("bgm_in_sec", 0),
+                        "out": audio.get("bgm_out_sec"), "loop": audio.get("bgm_loop", False),
+                        "volume": audio.get("bgm_volume", 1),
+                        "fade_in": audio.get("bgm_fade_in_sec", 0), "fade_out": audio.get("bgm_fade_out_sec", 0)}
         preset = (pc.get("color") or {}).get("preset", "neutral")
         await ffmpeg.concat_plan(
             plan_clips, pc.get("seams", []), out,
-            resolution=args.get("resolution", "720P"),
+            resolution="480P" if preview else args.get("resolution", "720P"),
             color_eq=COLOR_PRESETS.get(preset, ""),
-            bgm_path=bgm, jcut_sec=float(audio.get("jcut_sec", 0)))
+            bgm_path=bgm, jcut_sec=float(audio.get("jcut_sec", 0)), bgm_opts=bgm_opts,
+            fast=preview)
         subs = pc.get("subtitles") or []
         if subs:
             # 字幕在成片时间线上烧录（跨缝区间也成立），二次 pass 替换产物
             tmp = out.with_name(out.stem + "_subs.mp4")
-            await ffmpeg.burn_subtitles(out, subs, tmp)
+            await ffmpeg.burn_subtitles(out, subs, tmp, fast=preview)
             tmp.replace(out)
         plan_note = (f"已执行剪辑计划："
                      + (f"重排 {len(order)} 镜、" if order else "")
@@ -97,12 +109,17 @@ async def compose_video(ctx, args):
                      f"裁剪 {len(trims)} 镜、调色 {preset}"
                      + (f"、字幕 {len(subs)} 条" if subs else "")
                      + ("、J-cut 声音先铺" if audio.get("jcut_sec") else "")
-                     + ("、BGM 混音" if bgm else "") + "。")
+                     + ("、BGM 混音" if bgm else "")
+                     + ("（循环铺满）" if bgm and audio.get("bgm_loop") else "") + "。")
     else:
         fade = max(0.0, min(float(args.get("crossfade_sec", 0)), 1.0))
         await ffmpeg.concat(clips, out, audio_path=audio_path,
                             resolution=args.get("resolution", "720P"), fade=fade)
         plan_note = "接缝已叠化处理，配乐已响度归一。" if fade > 0 else ""
+    if preview:
+        # 预览不入库、不改分镜状态、不发产物事件；前端直接播 preview_url
+        return {"preview": True, "preview_url": f"/api/edit-plans/{plan.id}/preview",
+                "shots": len(clips), "note": "预览已生成（快速低清，不入库）。" + plan_note}
     try:
         info = await ffmpeg.probe_info(out)
     except Exception:
@@ -115,6 +132,9 @@ async def compose_video(ctx, args):
     )
     sb.status = "done"
     ctx.db.flush()
+    if plan is not None:
+        # 定稿入库后预览已完成使命，清掉低清临时文件
+        out.with_name(f"preview_{plan.id}.mp4").unlink(missing_ok=True)
     return {"asset_id": asset.id, "path": str(out), "shots": len(clips),
             "edit_plan_id": plan.id if plan else None,
             "note": "成片已入库，可在素材面板播放/下载。" + plan_note}

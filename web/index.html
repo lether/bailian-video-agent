@@ -68,11 +68,16 @@
           <div class="story-wrap">
             <aside class="story-toc slim hidden" id="prompt-toc"></aside>
             <div class="board-main">
-              <div class="pw-head">
-                <span>片段</span><span>时间</span><span>提示词描述</span><span>引用素材</span>
-                <span class="h-aref">引用音频</span><span class="h-pv">预览</span>
+              <div class="sb-hscroll" id="pw-hscroll">
+                <div class="sb-inner pw-inner">
+                  <div class="pw-head">
+                    <span>片段</span><span>时间</span><span>提示词描述</span><span>引用素材</span>
+                    <span class="h-aref">引用音频</span><span class="h-pv">预览</span>
+                  </div>
+                  <div class="pw-scroll" id="prompt-list"></div>
+                </div>
               </div>
-              <div class="pw-scroll" id="prompt-list"></div>
+              <div class="sb-hbar" id="pw-hbar" data-for="pw-hscroll" title="横拉条：拖动/点槽左右滚动提示词表"><i></i></div>
             </div>
           </div>
         </div>
@@ -115,10 +120,15 @@
           <div class="story-wrap">
             <aside class="story-toc slim hidden" id="board-toc"></aside>
             <div class="board-main">
-              <div class="sb-head">
-                <span>片段</span><span>时间</span><span>视觉描述</span><span>引用</span>
+              <div class="sb-hscroll" id="sb-hscroll">
+                <div class="sb-inner">
+                  <div class="sb-head">
+                    <span>片段</span><span>时间</span><span>视觉描述</span><span>引用</span>
+                  </div>
+                  <div class="sb-scroll" id="board-body"></div>
+                </div>
               </div>
-              <div class="sb-scroll" id="board-body"></div>
+              <div class="sb-hbar" id="sb-hbar" data-for="sb-hscroll" title="横拉条：拖动/点槽左右滚动分镜表"><i id="sb-hthumb"></i></div>
             </div>
           </div>
         </div>
@@ -142,11 +152,9 @@
         <div class="view" id="v-timeline">
           <div class="tl-wrap">
             <div class="tl-left">
-              <div class="seg"><span class="on">片段</span></div>
               <div class="tl-binhead">素材</div>
               <div class="tl-kindrow">
                 <button class="tl-kind on" data-kind="video" title="视频"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="6" width="13" height="12" rx="2" /><path d="M15 10l7-4v12l-7-4" /></svg></button>
-                <button class="tl-kind" data-kind="image" title="图片"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="16" rx="2" /><circle cx="9" cy="10" r="1.6" /><path d="M21 16l-5-5-9 9" /></svg></button>
                 <button class="tl-kind" data-kind="audio" title="音频"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18V6l10-2v12" /><circle cx="6.5" cy="18" r="2.5" /><circle cx="16.5" cy="16" r="2.5" /></svg></button>
               </div>
               <div id="tl-left-body"></div>
@@ -176,6 +184,7 @@
                   <button class="gbtn icobtn" id="tl-zoomin" title="放大 (+)">＋</button>
                   <button class="gbtn" id="tl-zoomfit" title="适配窗口 (0)">适配</button>
                 </span>
+                <button class="gbtn" id="tl-previewbtn" title="按当前时间线快速合成低清预览，不入库、不消耗生成额度">▶ 预览</button>
                 <button class="gbtn pri" id="tl-compose" title="拖动片段排序 · 拉边缘剪切 · 缝上选转场 · 双击T1加字幕 · 拖音频到A1">🎬 合成成品</button>
               </div>
               <div class="tl-tracks" id="tl-tracks">

@@ -218,3 +218,124 @@ async def test_skills_rest(db, session, tmp_skills):
     assert client.delete("/api/skills/rest-up").json()["ok"] is True
     assert client.delete("/api/skills/builtin-craft").status_code == 403
     assert client.delete("/api/skills/nope").status_code == 404
+
+
+async def test_chapter_revise_proposal_only(db, project, monkeypatch):
+    """章节内联改稿：只返提案不写库；围栏 JSON 容错；非法入参/坏输出报错。"""
+    from fastapi.testclient import TestClient
+    from backend.app import app
+    from backend.models import Brief
+    client = TestClient(app)
+    b = Brief(project_id=project.id, status="confirmed", content_json=jdump({
+        "prologue": "一句话故事：测试",
+        "chapters": [{"title": "第一章 启程", "text": "旧正文一"},
+                     {"title": "第二章 风暴", "text": "旧正文二"}],
+    }))
+    db.add(b)
+    db.commit()
+
+    async def fake_revise(messages, **kw):
+        sys = messages[0]["content"]
+        assert "只重写用户指定的当前章节" in sys
+        user = messages[-1]["content"]
+        assert "旧正文一" in user and "结尾改开放式" in user
+        assert "旧正文二" in user            # 邻章摘录入上下文
+        return {"text": '```json\n{"title": "第一章 启程", "text": "新正文一", "note": "结尾改开放"}\n```',
+                "tool_calls": [], "usage": {}}
+
+    monkeypatch.setattr(llm, "chat", fake_revise)
+    r = client.post(f"/api/briefs/{b.id}/chapters/0/revise",
+                    json={"instruction": "结尾改开放式", "title": "第一章 启程", "text": "旧正文一"})
+    assert r.status_code == 200
+    out = r.json()
+    assert out["text"] == "新正文一" and out["note"] == "结尾改开放"
+    db.expire_all()
+    c = jload(db.get(Brief, b.id).content_json)
+    assert c["chapters"][0]["text"] == "旧正文一"          # 提案制：未应用前不落库
+    assert db.get(Brief, b.id).status == "confirmed"
+    # 入参与输出边界
+    assert client.post(f"/api/briefs/{b.id}/chapters/0/revise", json={"instruction": " "}).status_code == 400
+    assert client.post(f"/api/briefs/{b.id}/chapters/9/revise", json={"instruction": "x"}).status_code == 404
+
+    async def bad_revise(messages, **kw):
+        return {"text": "不是 JSON", "tool_calls": [], "usage": {}}
+
+    monkeypatch.setattr(llm, "chat", bad_revise)
+    assert client.post(f"/api/briefs/{b.id}/chapters/0/revise", json={"instruction": "x"}).status_code == 502
+
+
+async def test_script_beats_save_and_revise(db, project, monkeypatch):
+    """剧本内联编辑：白名单合并不改时长/结构键；单场改稿只返提案不写库。"""
+    from fastapi.testclient import TestClient
+    from backend.app import app
+    from backend.models import Script
+    client = TestClient(app)
+    sc = Script(project_id=project.id, brief_id="", status="confirmed", content_json=jdump({
+        "beats": [{"scene": "礁石口", "action": "旧动作一", "dialogue_or_narration": "旧台词一",
+                   "speaker": "川川", "duration_sec": 12, "emotion_curve": [0.2, 0.8]},
+                  {"scene": "暗流", "action": "旧动作二", "duration_sec": 10}],
+        "manifest": {"characters": ["川川"]}, "total_duration_sec": 22,
+    }))
+    db.add(sc)
+    db.commit()
+    # 保存：只改文字，时长/未知结构键/manifest 保留；回草稿
+    r = client.post(f"/api/scripts/{sc.id}/beats", json={"beats": [
+        {"scene": "礁石口·黄昏", "action": "新动作一", "dialogue_or_narration": "新台词一",
+         "speaker": "川川", "duration_sec": 999},
+        {"scene": "暗流", "action": "新动作二"},
+    ]})
+    assert r.status_code == 200 and r.json()["status"] == "draft"
+    db.expire_all()
+    c = jload(db.get(Script, sc.id).content_json)
+    assert c["beats"][0]["action"] == "新动作一" and c["beats"][0]["scene"] == "礁石口·黄昏"
+    assert c["beats"][0]["duration_sec"] == 12                 # 时长不可经此端点改
+    assert c["beats"][0]["emotion_curve"] == [0.2, 0.8]        # 非白名单键保留
+    assert c["manifest"] == {"characters": ["川川"]} and c["total_duration_sec"] == 22
+    assert client.post(f"/api/scripts/{sc.id}/beats", json={"beats": []}).status_code == 400
+
+    async def fake_revise(messages, **kw):
+        assert "只重写用户指定的当前场次" in messages[0]["content"]
+        user = messages[-1]["content"]
+        assert "新动作一" in user and "台词更口语化" in user and "新动作二" in user   # 邻场摘录入上下文
+        return {"text": '{"beat": {"scene": "礁石口·黄昏", "action": "改后动作", "speaker": "川川", "dialogue_or_narration": "改后台词"}, "note": "口语化"}',
+                "tool_calls": [], "usage": {}}
+
+    monkeypatch.setattr(llm, "chat", fake_revise)
+    r = client.post(f"/api/scripts/{sc.id}/beats/0/revise",
+                    json={"instruction": "台词更口语化", "beat": {"action": "新动作一"}})
+    assert r.status_code == 200
+    out = r.json()
+    assert out["beat"]["dialogue_or_narration"] == "改后台词" and out["note"] == "口语化"
+    assert out["beat"]["shot_hints"] == ""                     # 白名单字段齐全
+    db.expire_all()
+    assert jload(db.get(Script, sc.id).content_json)["beats"][0]["action"] == "新动作一"  # 提案不落库
+    assert client.post(f"/api/scripts/{sc.id}/beats/0/revise", json={"instruction": " "}).status_code == 400
+    assert client.post(f"/api/scripts/{sc.id}/beats/9/revise", json={"instruction": "x"}).status_code == 404
+
+
+async def test_shot_prompt_direct_edit(db, project):
+    """分镜视觉描述/提示词直改：改后优化/核查失效、旧优化草稿作废、产物保留；生成中拒改；空描述 400。"""
+    from fastapi.testclient import TestClient
+    from backend.app import app
+    from backend.models import Shot, Storyboard
+    client = TestClient(app)
+    sb = Storyboard(project_id=project.id, version=1, spec_json=jdump({"title": "测试"}))
+    db.add(sb)
+    db.flush()
+    sh = Shot(storyboard_id=sb.id, idx=0, prompt="旧描述", status="done", optimized=True,
+              prompt_draft="优化前草稿", chosen_asset_id="a1", last_review_json=jdump({"pass": True}))
+    gen = Shot(storyboard_id=sb.id, idx=1, prompt="生成中", status="generating")
+    db.add_all([sh, gen])
+    db.commit()
+    r = client.post(f"/api/shots/{sh.id}/prompt", json={"prompt": "新描述：川川抬头"})
+    assert r.status_code == 200 and r.json()["changed"] is True
+    db.expire_all()
+    sh = db.get(Shot, sh.id)
+    assert sh.prompt == "新描述：川川抬头"
+    assert sh.optimized is False and jload(sh.last_review_json) == {}   # 优化闭环/旧核查失效
+    assert sh.prompt_draft is None                                      # 旧优化草稿作废，防提示词页回退旧稿
+    assert sh.status == "done" and sh.chosen_asset_id == "a1"           # 产物保留
+    assert client.post(f"/api/shots/{sh.id}/prompt", json={"prompt": "新描述：川川抬头"}).json()["changed"] is False
+    assert client.post(f"/api/shots/{sh.id}/prompt", json={"prompt": "  "}).status_code == 400
+    assert client.post(f"/api/shots/{gen.id}/prompt", json={"prompt": "x"}).status_code == 409
+    assert client.post("/api/shots/nope/prompt", json={"prompt": "x"}).status_code == 404

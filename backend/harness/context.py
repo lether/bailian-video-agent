@@ -223,8 +223,9 @@ COMPACT_PROMPT = """把以下创作会话历史压缩为结构化摘要，严格
 async def maybe_compress(db, session, force: bool = False):
     """结构化滚动压缩（对标 Claude Code compact 的替换语义）：在场（水位线后）消息
     条数或估算 token 超阈值时，把旧消息压成五节摘要写回 ctx_summary，并推进水位线
-    ctx_upto——被压缩的历史从此不再进发送窗口（上下文真实变小）；最近 HISTORY_WINDOW 条
-    逐字保留，全文在消息库可恢复。触发器按在场历史判定，压完回到窗口内即停，不每轮空转。
+    ctx_upto——被压缩的历史从此不再进发送窗口（上下文真实变小）；保留段按条数+token
+    双约束从尾部收缩（大工具结果会话条数少也能压），全文在消息库可恢复。
+    触发器按在场历史判定，压完回到窗口内即停，不每轮空转。
     返回 {"compressed": N, "summary_chars": M}；无可压旧消息时返回 None（空操作不调模型）。"""
     from ..providers import llm
 
@@ -234,9 +235,23 @@ async def maybe_compress(db, session, force: bool = False):
         .order_by(Message.id)
     ).all()
     history = _history_messages(db, session.id, after_id=upto)
-    if not force and len(rows) <= config.HISTORY_WINDOW * 2 and _est_tokens(history) <= config.CONTEXT_TOKEN_LIMIT:
+    # 旧版遗留分裂态自愈：有摘要但水位线为 0（旧代码只写摘要不推水位线）——不等超阈值，
+    # 下次压缩主动对齐水位线，消除「摘要+全量历史重复发送」的浪费
+    legacy_split = bool(session.ctx_summary) and upto == 0
+    if not force and not legacy_split and len(rows) <= config.HISTORY_WINDOW * 2 and _est_tokens(history) <= config.CONTEXT_TOKEN_LIMIT:
         return None
-    old = rows[:-config.HISTORY_WINDOW]
+    # 保留段双约束：条数≤HISTORY_WINDOW 且估算≤CONTEXT_KEEP_TOKENS（从尾部累加收缩）。
+    # 条数少但内容巨大（大工具结果/旧版遗留会话）时也能压到线下，不钉死 120 条地板
+    acc = 0
+    cut = len(rows)
+    for j in range(len(rows) - 1, -1, -1):
+        acc += _est_tokens([history[j]])
+        if acc > config.CONTEXT_KEEP_TOKENS:
+            break
+        cut = j
+    start = max(cut, len(rows) - config.HISTORY_WINDOW)
+    start = min(start, max(0, len(rows) - min(8, config.HISTORY_WINDOW)))  # 至少留最近几条保连续性，不把当前任务也压掉
+    old = rows[:start]
     if not old:
         return None  # 近期窗口内无旧消息可压：空操作，不重建不计费
     parts = []

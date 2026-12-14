@@ -62,6 +62,9 @@ def registry() -> dict:
 # _est_tokens 为 CJK 感知保守估算，阈值语义≈真实 token 占比）；换大窗口模型只改 models.yaml，环境变量可覆盖
 CONTEXT_TOKEN_LIMIT = int(os.getenv("BV_CONTEXT_TOKEN_LIMIT") or int(
     registry()["models"].get(registry()["defaults"]["reasoning"], {}).get("context_window", 131072) * 0.5))
+# 压缩后逐字保留段的 token 预算（阈值的一半）：保留段按预算从尾部收缩，不钉死消息条数——
+# 大工具结果/遗留会话即使条数少也能压到线下（修复「超阈值但无旧消息可压」的红色死锁）
+CONTEXT_KEEP_TOKENS = CONTEXT_TOKEN_LIMIT // 2
 
 
 def get_model(model_id: str) -> dict:

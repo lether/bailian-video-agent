@@ -171,6 +171,44 @@ async def test_compaction_shrinks_context_and_no_churn(db, project, session, mon
     assert not calls
 
 
+async def test_compaction_token_aware_retention(db, project, session, monkeypatch):
+    """条数少但内容巨大（大工具结果/遗留会话）：保留段按 token 预算收缩，超阈值必能压到线下。"""
+    async def fake_chat(messages, **kw):
+        return {"text": "## 用户目标与要求原文\n海边日落长视频", "tool_calls": [], "usage": {}}
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    n = 80                                               # 远低于 120 条地板，旧逻辑会判「无旧消息可压」
+    for i in range(n):
+        db.add(Message(session_id=session.id, role="user" if i % 2 == 0 else "assistant",
+                       content_json=jdump({"text": f"消息{i}" + "长" * 2000})))
+    db.flush()
+    assert context._est_tokens(context.build(db, session, project)) > config.CONTEXT_TOKEN_LIMIT
+    info = await context.maybe_compress(db, session, force=True)
+    assert info and info["compressed"] > 0               # 不再空转
+    assert session.ctx_upto > 0
+    after = context._est_tokens(context.build(db, session, project))
+    assert after < config.CONTEXT_TOKEN_LIMIT            # 压后必回线下（红色消退）
+    assert any(str(m.get("content", "")).startswith(f"消息{n - 1}")
+               for m in context.build(db, session, project))  # 最近消息仍在场
+
+
+async def test_compaction_heals_legacy_split(db, project, session, monkeypatch):
+    """旧版遗留分裂态（有摘要、水位线0）：未超阈值也主动压一次对齐水位线，不等手动。"""
+    async def fake_chat(messages, **kw):
+        return {"text": "## 用户目标与要求原文\n合并后的新摘要", "tool_calls": [], "usage": {}}
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    session.ctx_summary = "旧版遗留摘要"                    # 旧代码只写摘要不推水位线
+    for i in range(130):                                   # >120 有旧可压；条数/估算均未超自动阈值
+        db.add(Message(session_id=session.id, role="user" if i % 2 == 0 else "assistant",
+                       content_json=jdump({"text": f"消息{i}"})))
+    db.flush()
+    info = await context.maybe_compress(db, session)       # 非 force：靠 legacy_split 触发
+    assert info and info["compressed"] == 10
+    assert session.ctx_upto > 0                            # 水位线推进，分裂态消除
+    assert session.ctx_summary != "旧版遗留摘要"           # 摘要合并更新
+
+
 async def test_usage_cache_tracking(db, project, session, monkeypatch):
     """缓存命中可观测：usage.prompt_tokens_details.cached_tokens 累计进会话，面板事实源。"""
     async def fake_chat(messages, **kw):

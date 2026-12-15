@@ -219,8 +219,6 @@ async def test_worker_stop_mid_stream(db, project, session, monkeypatch):
 
 async def test_ledger_worker_role(db, project, session, fake_provider):
     """计费归属：Worker 派发的生成任务 Ledger 记录 worker_role。"""
-    project.policy_json = jdump({"auto_mode": True})  # 豁免大额闸口，聚焦归属断言
-    db.flush()
     r = await registry.dispatch(db, session, {
         "id": "g1", "name": "generate_video",
         "arguments": json.dumps({"prompt": "海边日落测试", "duration": 4}),

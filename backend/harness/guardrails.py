@@ -1,5 +1,7 @@
-"""守护栏：预算闸门 / 确认闸口 / 重试与步数上限。
+"""守护栏：预算闸门 / 闸口挂起异常 / 用户暂停与停止态。
 
+预算闸门仅在项目显式设置 budget_cents 时生效：产品不设预算上限、无单笔大额确认（花费只记录），
+现仅作为脚本零扣费测试的保险（启动迁移会清掉旧值）。
 预算口径：已花费(spent) + 在途任务预估(committed) + 本次预估 > 预算 → 挂起等确认。
 任务失败进入终态后其预估自动释放（只统计非终态任务）。
 """
@@ -9,8 +11,7 @@ import re
 
 from sqlalchemy import select
 
-from .. import config
-from ..models import TERMINAL, Task, jload
+from ..models import TERMINAL, Task
 
 # ---- 用户插话暂停态（进程内）----
 # 暂停类指令确定性禁止新生成（不依赖模型自觉）；恢复类指令或闸口确认解除。
@@ -88,17 +89,4 @@ def check_budget(db, project, est_cents: int):
             "committed_cents": committed,
             "this_est_cents": est_cents,
             "message": "本次生成将使项目累计花费超出预算，需要用户确认。",
-        })
-
-
-def check_amount_gate(db, project, est_cents: int):
-    """大额单笔确认闸口（auto_mode 可豁免；预算闸口不可豁免）。"""
-    policy = jload(project.policy_json)
-    if policy.get("auto_mode"):
-        return
-    if est_cents >= config.CONFIRM_THRESHOLD_CENTS:
-        raise ConfirmationRequired("amount", {
-            "this_est_cents": est_cents,
-            "threshold_cents": config.CONFIRM_THRESHOLD_CENTS,
-            "message": "单笔预估花费达到确认阈值，需要用户确认。",
         })

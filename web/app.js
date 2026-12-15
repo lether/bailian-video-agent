@@ -302,7 +302,6 @@ async function renderHistory() {
 /* ---------- 确认闸门卡片 ---------- */
 const GATE_TITLES = {
   budget: "需要你确认：预算超限", review_override: "需要你确认：强制合成",
-  cost: "需要你确认：生成花费",
 };
 function renderGate(info) {
   if (state.gateEl) state.gateEl.remove();
@@ -740,7 +739,7 @@ async function refreshWorkspace() {
   state.tasks = tasks; state.policy = ov.policy || {};
   // 逐视图隔离：单个视图渲染抛错不得中断其余视图更新
   const failed = [];
-  const views = [["预算", () => renderBudget(ov)], ["故事", renderStory], ["剧本", renderScript],
+  const views = [["花费", () => renderBudget(ov)], ["故事", renderStory], ["剧本", renderScript],
     ["提示词", renderPrompts], ["素材", renderAssets], ["分镜", renderBoard],
     ["媒体", renderMedia], ["剪辑", renderTimeline], ["角标", updateBadges]];
   for (const [name, fn] of views) {
@@ -753,10 +752,8 @@ async function refreshWorkspace() {
 }
 
 function renderBudget(ov) {
-  $("#budget-text").textContent = ov.budget_cents
-    ? `${yuan(ov.spent_cents)} / ${yuan(ov.budget_cents)}`
-    : `已花费 ${yuan(ov.spent_cents)} · 不限预算`;
-  $("#budget-pill").classList.toggle("over", !!ov.budget_cents && ov.spent_cents > ov.budget_cents);
+  // 只记录花费：项目不设预算上限，顶栏只显示已花费金额
+  $("#budget-text").textContent = `已花费 ${yuan(ov.spent_cents)}`;
 }
 function updateBadges() {
   const set = (id, n) => {
@@ -3199,7 +3196,7 @@ function openTaskError(tid) {
   </div>`;
   $("#preview-modal").classList.remove("hidden");
 }
-/* 花费账本抽屉（预算胶囊入口） */
+/* 花费账本抽屉（顶栏花费入口） */
 async function openLedger() {
   try {
     const l = await api(`/api/projects/${state.pid}/ledger`);
@@ -3212,7 +3209,7 @@ async function openLedger() {
       <td>${esc(JSON.stringify(e.spec || {}).slice(0, 60))}</td>
       <td>${yuan(e.est_cents)}</td><td>${yuan(e.actual_cents)}</td></tr>`).join("");
     $("#preview-body").innerHTML = `<div class="ledger">
-      <div class="sum">已花费 <b>${yuan(l.spent_cents)}</b>${l.budget_cents ? ` / 预算 ${yuan(l.budget_cents)}` : " · 不限预算"} · ${entries.length} 笔</div>
+      <div class="sum">已花费 <b>${yuan(l.spent_cents)}</b> · ${entries.length} 笔</div>
       ${rows ? `<table><thead><tr><th>时间</th><th>模型</th><th>规格</th><th>预估</th><th>结算（按预估）</th></tr></thead><tbody>${rows}</tbody></table>`
         : `<div class="hint">暂无花费记录</div>`}
     </div>`;
@@ -3230,7 +3227,7 @@ function closePreview() {
 async function loadProjects(selectPid) {
   const projects = await api("/api/projects");
   if (!projects.length) {
-    const p = await jpost("/api/projects", { name: "我的创作项目", budget_cents: 2000 });
+    const p = await jpost("/api/projects", { name: "我的创作项目" });
     return loadProjects(p.project_id);
   }
   // 记忆上次项目：刷新页面直接回到上次工作台
@@ -3261,14 +3258,7 @@ async function switchSession(sid) {
 async function newProject() {
   const name = prompt("项目名称：", "新项目");
   if (!name) return;
-  const budgetYuan = prompt("预算（元，留空不限）：", "20");
-  let budget_cents = null;
-  if (budgetYuan && budgetYuan.trim()) {
-    const bv = parseFloat(budgetYuan);
-    if (!isFinite(bv) || bv < 0) { toast("预算需为非负数字", "err"); return; }
-    budget_cents = Math.round(bv * 100);
-  }
-  const p = await jpost("/api/projects", { name, budget_cents });
+  const p = await jpost("/api/projects", { name });
   await loadProjects(p.project_id);
   toast("项目已创建", "ok");
 }
@@ -3323,7 +3313,7 @@ async function init() {
   updateSendUi();
   $("#btn-new-project").onclick = newProject;
   $("#budget-pill").onclick = openLedger;
-  $("#budget-pill").title = "点击查看花费账本";
+  $("#budget-pill").title = "已花费（点击查看花费账本）";
   $("#btn-new-session").onclick = newSession;
   $("#session-select").onchange = (e) => switchSession(e.target.value);
   $("#attach-input").onchange = (e) => {

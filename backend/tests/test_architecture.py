@@ -40,6 +40,16 @@ async def test_registry_shows_full_ids(db, project, session):
     assert f"{a.id[:8]}(" not in block                      # 不再是截断前缀
 
 
+async def test_registry_budget_only_when_set(db, project):
+    """产品不设预算上限：未设预算的项目，注入状态里不出现「预算」（避免智能体向用户提预算）。"""
+    block = context._registry_block(db, project)
+    assert "预算" not in block
+    assert "已花费" in block
+    project.budget_cents = 100   # 脚本显式设预算（零扣费保险）时仍对智能体可见
+    db.flush()
+    assert "预算: 1.00元" in context._registry_block(db, project)
+
+
 def test_sse_data_is_payload():
     """真实运行回归：SSE data 包信封会使前端直读字段全为 undefined（满屏 undefined 气泡）。"""
     raw = events.sse_format({"id": None, "type": "agent_token", "payload": {"text": "你好"}})

@@ -47,7 +47,7 @@ class Project(Base):
     __tablename__ = "projects"
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
     name: Mapped[str] = mapped_column(String(200))
-    budget_cents: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)  # None=不设预算
+    budget_cents: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)  # 预算上限（分）：产品界面已不设置（只记录花费），仅脚本/接口显式传入时预算闸门生效
     spent_cents: Mapped[int] = mapped_column(Integer, default=0)
     policy_json: Mapped[str] = mapped_column(Text, default="{}")  # {"auto_mode": bool}
     progress_md: Mapped[str] = mapped_column(Text, default="")  # 项目级进度档案（跨会话续跑）

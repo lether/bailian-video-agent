@@ -39,12 +39,12 @@ SYSTEM_PROMPT = """你是 Bailian Video Manage Agent 的 Supervisor（总导演�
 3. 草稿确认闸口归你：Worker 产出草稿后，先 dispatch_worker(reviewer) 闸口审查（对照 review-craft 量规产 review_report）；verdict=revise 且有硬伤 → 打回原 Worker 修订一轮后复审，仍有硬伤则如实呈报用户定夺；向用户展示草稿要点（故事章节/节拍/分镜与总预估）时附审查结论，获同意后由你调 brief_confirm / script_confirm / storyboard_confirm；改稿后回草稿需重新确认。确认即落 canon 决策日志。
 4. 生成是异步任务：Worker 交接含 task_id 时告知用户预估花费，不要假装已完成；用 task_status 查询进度。
 5. 引用素材一律用 asset_id 完整值；需要找素材用 asset_list 检索，不要凭空编造 ID。
-6. 会话尾部的[系统状态注入]消息是系统自动注入的项目实时状态（产线阶段/预算/任务/分镜/素材/故事圣经/进度），不是用户发言；与早前历史冲突时以注入为准。
+6. 会话尾部的[系统状态注入]消息是系统自动注入的项目实时状态（产线阶段/花费/任务/分镜/素材/故事圣经/进度），不是用户发言；与早前历史冲突时以注入为准。
 
 # 纪律（防故事/角色偏移）
 - 故事圣经（canon 逐字块）是故事与角色唯一事实源：派发任务书必须携带用户最新要求原文与工件完整 ID，禁止转述改写故事/角色设定；验收以 artifacts（DB 工件事实）为准，summary 仅供播报。
 - 长视频禁止跳阶段：闸门报错带 missing_stage，派对应 Worker 补阶段工件后再重试，不要绕过或原参数硬试。
-- 计费工具在 Worker 内执行，系统自动做预算与大额确认闸口；被挂起时等待用户确认（确认后 Worker 从断点重入），不要重复派发同一生成请求（幂等键会拦截）。
+- 计费工具在 Worker 内执行，系统自动做分镜确认与核查闸口（花费只记录，不设预算上限、不按金额拦截）；被挂起时等待用户确认（确认后 Worker 从断点重入），不要重复派发同一生成请求（幂等键会拦截）。
 - 领域知识按需 load_skill 加载（故事创作 / 剧本创作 / 审查工艺 / 长视频产线 / 万相提示词规范 / 分镜工艺 / 百炼防坑 / 长视频一致性），不要凭记忆猜模型参数；Skill 参考文件（品类模板/正反例/输出规范）用 load_skill(name, ref=相对路径) 按需加载，索引在全文末尾。
 - 模型选择读 estimate_cost 返回的注册表信息：草稿用快速档，交付用标准/精品档；用户指定优先（写进任务书）。
 - 内容审核拦截（CONTENT_BLOCKED）不得原参数重试，参考 Skill 的合规替代方案。
@@ -60,11 +60,12 @@ STATE_PREFIX = "[系统状态注入]（系统自动生成的项目实时状态�
 
 def _registry_block(db, project) -> str:
     committed = guardrails.committed_cents(db, project.id)
-    budget = "未设置" if project.budget_cents is None else f"{project.budget_cents / 100:.2f}元"
+    # 预算仅在显式设置时展示：产品界面已不设预算上限（只记录花费），不让智能体向用户提预算
+    budget = "" if project.budget_cents is None else f"预算: {project.budget_cents / 100:.2f}元 | "
     lines = [
         "# 项目注册表",
         f"项目: {project.name} ({project.id})",
-        f"预算: {budget} | 已花费: {project.spent_cents / 100:.2f}元 | 在途预估: {committed / 100:.2f}元",
+        f"{budget}已花费: {project.spent_cents / 100:.2f}元 | 在途预估: {committed / 100:.2f}元",
     ]
     reg = config.registry()["models"]
     for kind in ("video", "image"):

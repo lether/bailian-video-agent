@@ -1,7 +1,7 @@
 """生成与任务工具：estimate_cost / generate_video / generate_image / task_status / task_cancel。
 
 计费工具铁律：
-- 先过闸口（预算 → 大额确认 → 分镜确认），再落任务
+- 先过闸口（预算 → 分镜确认），再落任务
 - 幂等键拦截重复提交（防重复扣费）；失败终态后才允许新 attempt
 """
 from __future__ import annotations
@@ -176,7 +176,6 @@ async def generate_video(ctx, args):
     est_total = est * candidates
     if not ctx.confirm_override:
         guardrails.check_budget(ctx.db, ctx.project, est_total)
-        guardrails.check_amount_gate(ctx.db, ctx.project, est_total)
         if shot is not None:
             policy = jload(ctx.project.policy_json)
             if sb.status == "draft" and not policy.get("auto_mode"):
@@ -240,7 +239,6 @@ async def generate_image(ctx, args):
     est = config.estimate_image_cost_cents(model, n)
     if not ctx.confirm_override:
         guardrails.check_budget(ctx.db, ctx.project, est)
-        guardrails.check_amount_gate(ctx.db, ctx.project, est)
     ref_ids = args.get("refs", [])
     ref_urls = await _resolve_refs(ctx, ref_ids, model)
     parameters = {"n": n}
@@ -292,7 +290,7 @@ async def task_cancel(ctx, args):
 
 
 registry.register(
-    "estimate_cost", "生成前成本预估（读模型注册表单价），返回分项/总额/预算状态与可用模型清单。",
+    "estimate_cost", "生成前成本预估（读模型注册表单价），返回分项/总额/已花费与可用模型清单。",
     {"type": "object", "properties": {
         "items": {"type": "array", "items": {"type": "object", "properties": {
             "kind": {"type": "string", "enum": ["video", "image"]},
@@ -304,7 +302,7 @@ registry.register(
 )
 registry.register(
     "generate_video", "提交视频生成异步任务（计费）。shot_id 基于分镜；或 prompt 直接生成。mode: t2v/i2v(首帧)/r2v(参考)。"
-    "chain_from_shot_id 用上游镜头尾帧作本镜首帧（首尾帧咬合）；candidates 批量候选供选片。系统自动做预算/确认闸口与幂等拦截。",
+    "chain_from_shot_id 用上游镜头尾帧作本镜首帧（首尾帧咬合）；candidates 批量候选供选片。系统自动做分镜确认闸口与幂等拦截；花费只记录、不按金额拦截。",
     {"type": "object", "properties": {
         "shot_id": {"type": "string"}, "prompt": {"type": "string"},
         "mode": {"type": "string", "enum": ["t2v", "i2v", "r2v"]},

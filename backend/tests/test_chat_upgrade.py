@@ -85,7 +85,7 @@ async def test_stop_rest_three_states(db, project, session):
     # 待确认：取消闸门，pending 清空，落停止消息
     session.status = "awaiting_confirmation"
     session.pending_json = jdump({"call": {"id": "c", "name": "generate_video", "arguments": "{}"},
-                                  "reason": "amount", "detail": {}})
+                                  "reason": "storyboard", "detail": {}})
     db.commit()
     r = client.post(f"/api/sessions/{session.id}/stop").json()
     assert r["stopped"] is True

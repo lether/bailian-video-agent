@@ -40,7 +40,6 @@ AUTO_WAKE = os.getenv("BV_AUTO_WAKE", "1").lower() not in ("0", "false", "no")  
 MAX_AUTO_WAKES = int(os.getenv("BV_MAX_AUTO_WAKES", "12"))  # 连续自动唤醒上限（防失控，用户发言后重置）
 SESSION_TOKEN_BUDGET = int(os.getenv("BV_SESSION_TOKEN_BUDGET", "1000000"))  # 会话累计 token 告警线
 SUBAGENT_MAX_STEPS = int(os.getenv("BV_SUBAGENT_MAX_STEPS", "8"))  # 子代理步数上限
-CONFIRM_THRESHOLD_CENTS = int(os.getenv("BV_CONFIRM_THRESHOLD_CENTS", "500"))  # 单笔确认闸口
 MAX_AUTO_RETRY = 2                                        # 单分镜自动重试上限
 MAX_CANDIDATES = 3                                        # 单次生成批量候选上限（选片用）
 SUBMIT_RETRY = 5                                          # 提交退避重试上限

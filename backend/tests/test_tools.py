@@ -1,12 +1,13 @@
-"""工具层测试：幂等拦截 / 预算闸门 / 分镜确认闸口 / 改稿保留产物。"""
+"""工具层测试：幂等拦截 / 预算闸门（仅显式设预算时生效）/ 花费只记录不拦截 / 分镜确认闸口 / 改稿保留产物。"""
 from __future__ import annotations
 
 import json
 
 import pytest
 
+from backend.db import init_db, session_scope
 from backend.harness.guardrails import ConfirmationRequired
-from backend.models import Shot, Storyboard
+from backend.models import Project, Shot, Storyboard
 from backend.tools import registry
 
 
@@ -30,6 +31,31 @@ async def test_budget_gate_suspends(db, session, project):
         await registry.dispatch(db, session, _call(
             "generate_video", {"prompt": "超预算测试", "duration": 5, "resolution": "720P"}))
     assert ei.value.reason == "budget"
+
+
+def test_init_db_clears_legacy_budget(db, project):
+    """产品已取消预算上限（只记录花费）：旧版界面写入的预算在启动时清掉，不留看不见的闸门。"""
+    project.budget_cents = 2000
+    db.commit()
+    init_db()
+    with session_scope() as s:
+        assert s.get(Project, project.id).budget_cents is None
+
+
+async def test_spend_recorded_never_blocks(db, session, project):
+    """只记录花费：已花费金额再高也不拦截生成。"""
+    project.spent_cents = 1_000_000   # 1 万元
+    db.flush()
+    r = await registry.dispatch(db, session, _call(
+        "generate_video", {"prompt": "花费只记录不拦截", "duration": 2, "resolution": "480P"}))
+    assert "task_id" in r, r
+
+
+async def test_large_generation_never_asks_confirm(db, session, project):
+    """单笔大额确认闸口已取消：单笔预估再高也直接入队，不弹确认（花费只记录）。"""
+    r = await registry.dispatch(db, session, _call(
+        "generate_video", {"prompt": "单笔大额生成不弹确认", "duration": 10, "resolution": "720P"}))
+    assert "task_id" in r and r["est_cents"] >= 500, r
 
 
 async def test_storyboard_gate_and_confirm(db, session, project):

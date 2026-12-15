@@ -17,7 +17,7 @@ description: 一句话到长视频的九阶段产线地图：工件 schema、阶
 | S3 资产准备 | generate_image + asset_tag | 据剧本 manifest 产定妆照/场景锚点/道具图；草稿档验构图→精品档定稿 | 锚点预检（见下） |
 | S4 分镜 | storyboard_create | 据剧本 beats 切镜（小说素材核对 canon 章节主线覆盖）；每镜 beat_idx/shot_size/camera/seam_to_next；style/characters 全片一次；anchors 绑定设定图 | storyboard_confirm |
 | S5 提示词优化 | prompt_optimize | 逐镜 refine（自检清单见 wan-video-prompting）；草稿自动留存 | optimized=True 才许生成 |
-| S6 逐镜生成 | generate_video | 测试镜先行（480P/快速档）；关键镜 candidates=2-3；chain 接缝传 chain_from_shot_id | 预算/大额闸口 |
+| S6 逐镜生成 | generate_video | 测试镜先行（480P/快速档）；关键镜 candidates=2-3；chain 接缝传 chain_from_shot_id | 分镜确认闸口 |
 | S7 核查选片 | review_video / select_shot_asset / review_continuity | 身份比对+首中尾帧（裁决归 reviewer，生成/审查分离）；逐缝裁决表见 long-video-consistency | 核查闸门 |
 | S8 剪辑 | edit_plan_create → compose_video(edit_plan_id) | seams/trims/color/audio（见下） | 核查闸门+计划必备 |
 | S9 交付 | review_video(成片) | reviewer 终检节奏/接缝/色调/声音 → 交付+花费结算 | — |

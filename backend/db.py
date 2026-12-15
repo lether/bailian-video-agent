@@ -61,6 +61,8 @@ def _migrate():
             cols = [r[1] for r in conn.execute(text(f"PRAGMA table_info({table})"))]
             if col not in cols:
                 conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}"))
+        # 产品已取消预算上限（只记录花费）：清掉旧版界面写入的预算，避免留下看不见的闸门
+        conn.execute(text("UPDATE projects SET budget_cents = NULL WHERE budget_cents IS NOT NULL"))
         conn.commit()
 
 

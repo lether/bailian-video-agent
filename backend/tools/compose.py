@@ -22,12 +22,23 @@ async def compose_video(ctx, args):
     shots = ctx.db.scalars(select(Shot).where(Shot.storyboard_id == sb.id).order_by(Shot.idx)).all()
     if not shots:
         return {"error": "分镜为空"}
+    plan = None
+    if args.get("edit_plan_id"):
+        plan = ctx.db.get(EditPlan, args["edit_plan_id"])
+        if plan is None or plan.project_id != ctx.project.id or plan.storyboard_id != sb.id:
+            return {"error": f"剪辑计划不存在或不属于本分镜: {args['edit_plan_id']}"}
+    if preview and plan is None:
+        return {"error": "预览需先保存剪辑计划（edit_plan_id）"}
+
+    by_idx = {s.idx: s for s in shots}
+    # 入片镜头：剪辑计划 order 可为子集（剪辑台移出的镜头不参与合成/核查）；无计划 = 全部镜头
+    order = (jload(plan.content_json).get("order") if plan is not None else None) or list(by_idx)
+    if not order or len(set(order)) != len(order) or not set(order) <= set(by_idx):
+        return {"error": f"order 必须是镜头 idx 的非空子集: {order}"}
     clips, missing, picked = [], [], []
-    for s in shots:
-        if not s.chosen_asset_id:
-            missing.append(s.idx)
-            continue
-        a = ctx.db.get(Asset, s.chosen_asset_id)
+    for idx in order:
+        s = by_idx[idx]
+        a = ctx.db.get(Asset, s.chosen_asset_id) if s.chosen_asset_id else None
         if a is None or a.kind != "video":
             missing.append(s.idx)
             continue
@@ -36,8 +47,8 @@ async def compose_video(ctx, args):
     if missing:
         return {"error": f"以下镜头尚无可用产物，请先生成: {missing}"}
 
-    # 核查闸门：未通过 review 的镜头不得混入成片（force 需用户确认豁免）；预览是草稿展示不受闸
-    unreviewed = [s.idx for s in shots if jload(s.last_review_json, {}).get("pass") is not True]
+    # 核查闸门：未通过 review 的入片镜头不得混入成片（force 需用户确认豁免）；预览是草稿展示不受闸
+    unreviewed = [s.idx for s, _ in picked if jload(s.last_review_json, {}).get("pass") is not True]
     if unreviewed and not ctx.confirm_override and not preview:
         if args.get("force"):
             raise ConfirmationRequired("review_override", {
@@ -55,14 +66,6 @@ async def compose_video(ctx, args):
             return {"error": "配乐素材不存在或不是音频"}
         audio_path = au.path
 
-    plan = None
-    if args.get("edit_plan_id"):
-        plan = ctx.db.get(EditPlan, args["edit_plan_id"])
-        if plan is None or plan.project_id != ctx.project.id or plan.storyboard_id != sb.id:
-            return {"error": f"剪辑计划不存在或不属于本分镜: {args['edit_plan_id']}"}
-    if preview and plan is None:
-        return {"error": "预览需先保存剪辑计划（edit_plan_id）"}
-
     # 预览：固定路径覆盖写入（不入库不计版本），480P+ultrafast 快速低清
     out = (config.ASSETS_DIR / ctx.project.id / f"preview_{plan.id}.mp4" if preview
            else config.ASSETS_DIR / ctx.project.id / f"composed_{uuid.uuid4().hex}.mp4")
@@ -70,24 +73,29 @@ async def compose_video(ctx, args):
     if plan is not None:
         # 剪辑计划执行：order 重排 / 逐缝转场 / 每镜 trim / 统一调色 / J-cut + BGM / 字幕烧录
         pc = jload(plan.content_json)
-        order = pc.get("order")
-        if order:
-            by_idx = {s.idx: (s, a) for s, a in picked}
-            if sorted(order) != sorted(by_idx):
-                return {"error": f"order 必须是全部镜头 idx 的排列: {order}"}
-            picked = [by_idx[i] for i in order]
         trims = {t["shot_idx"]: t for t in pc.get("trims", [])}
         plan_clips = [{"path": a.path, "in_sec": trims.get(s.idx, {}).get("in_sec", 0),
                        "out_sec": trims.get(s.idx, {}).get("out_sec")} for s, a in picked]
         audio = pc.get("audio") or {}
         bgm = None
         bgm_opts = None
-        if audio.get("bgm_asset_id"):
+        # 多轨配乐：每条解析为素材路径（已删除的素材跳过），交执行层叠加混音
+        bgm_tracks = []
+        for tr in audio.get("bgm_tracks") or []:
+            au = ctx.db.get(Asset, tr.get("asset_id")) if tr.get("asset_id") else None
+            if au is None:
+                continue
+            bgm_tracks.append({"path": au.path, "start": tr.get("start_sec", 0), "end": tr.get("end_sec"),
+                               "in": tr.get("in_sec", 0), "out": tr.get("out_sec"),
+                               "loop": tr.get("loop", False), "volume": tr.get("volume", 1),
+                               "fade_in": tr.get("fade_in_sec", 0), "fade_out": tr.get("fade_out_sec", 0)})
+        if not bgm_tracks and audio.get("bgm_asset_id"):
             au = ctx.db.get(Asset, audio["bgm_asset_id"])
             bgm = au.path if au is not None else None
-            # BGM 片段化参数透传（起点/入出点/循环/音量/淡化），缺省保持旧行为
-            bgm_opts = {"start": audio.get("bgm_start_sec", 0), "in": audio.get("bgm_in_sec", 0),
-                        "out": audio.get("bgm_out_sec"), "loop": audio.get("bgm_loop", False),
+            # BGM 片段化参数透传（成片时间线起止/素材入出点/循环/音量/淡化），缺省保持旧行为
+            bgm_opts = {"start": audio.get("bgm_start_sec", 0), "end": audio.get("bgm_end_sec"),
+                        "in": audio.get("bgm_in_sec", 0), "out": audio.get("bgm_out_sec"),
+                        "loop": audio.get("bgm_loop", False),
                         "volume": audio.get("bgm_volume", 1),
                         "fade_in": audio.get("bgm_fade_in_sec", 0), "fade_out": audio.get("bgm_fade_out_sec", 0)}
         preset = (pc.get("color") or {}).get("preset", "neutral")
@@ -96,21 +104,23 @@ async def compose_video(ctx, args):
             resolution="480P" if preview else args.get("resolution", "720P"),
             color_eq=COLOR_PRESETS.get(preset, ""),
             bgm_path=bgm, jcut_sec=float(audio.get("jcut_sec", 0)), bgm_opts=bgm_opts,
-            fast=preview)
+            fast=preview, bgm_tracks=bgm_tracks or None)
         subs = pc.get("subtitles") or []
         if subs:
             # 字幕在成片时间线上烧录（跨缝区间也成立），二次 pass 替换产物
             tmp = out.with_name(out.stem + "_subs.mp4")
             await ffmpeg.burn_subtitles(out, subs, tmp, fast=preview)
             tmp.replace(out)
+        n_bgm = len(bgm_tracks) or (1 if bgm else 0)
+        looped = bgm_tracks and any(t["loop"] for t in bgm_tracks) or (bgm and audio.get("bgm_loop"))
         plan_note = (f"已执行剪辑计划："
-                     + (f"重排 {len(order)} 镜、" if order else "")
+                     + f"拼接 {len(picked)} 个片段、"
                      + f"逐缝转场 {len(pc.get('seams', []))} 缝、"
                      f"裁剪 {len(trims)} 镜、调色 {preset}"
                      + (f"、字幕 {len(subs)} 条" if subs else "")
                      + ("、J-cut 声音先铺" if audio.get("jcut_sec") else "")
-                     + ("、BGM 混音" if bgm else "")
-                     + ("（循环铺满）" if bgm and audio.get("bgm_loop") else "") + "。")
+                     + ("、BGM 混音" + (f" ×{n_bgm}" if n_bgm > 1 else "") if n_bgm else "")
+                     + ("（循环铺满）" if looped else "") + "。")
     else:
         fade = max(0.0, min(float(args.get("crossfade_sec", 0)), 1.0))
         await ffmpeg.concat(clips, out, audio_path=audio_path,

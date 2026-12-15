@@ -175,17 +175,28 @@ async def _norm_clip(clip: dict, out: Path, resolution: str, color_eq: str, fast
     await run(*args)
 
 
+# 剪辑计划转场样式（seams[].effect）→ xfade transition 名；叠化为缺省，cut 不在此列
+XFADE_EFFECTS = {
+    "fade": "fade", "fadeblack": "fadeblack", "fadewhite": "fadewhite",
+    "wipeleft": "wipeleft", "wiperight": "wiperight", "wipeup": "wipeup", "wipedown": "wipedown",
+    "slideleft": "slideleft", "slideright": "slideright", "slideup": "slideup", "slidedown": "slidedown",
+    "circleopen": "circleopen", "zoomin": "zoomin",
+}
+
+
 async def concat_plan(clips: list[dict], seams: list[dict], out: str | Path,
                       resolution: str = "720P", color_eq: str = "",
                       bgm_path: str | None = None, jcut_sec: float = 0.0,
                       bgm_opts: dict | None = None,
-                      work_dir: str | Path | None = None, fast: bool = False):
-    """执行剪辑计划：每镜 trim+统一调色；逐缝转场（cut/match 硬切、xfade 叠化）；
-    声音保留各镜音轨，xfade 缝音频 acrossfade 提前 jcut_sec（J-cut 声音先铺），BGM 混音响度归一。
+                      work_dir: str | Path | None = None, fast: bool = False,
+                      bgm_tracks: list[dict] | None = None):
+    """执行剪辑计划：每镜 trim+统一调色；逐缝转场（cut 硬切、xfade 叠化类转场，样式见 effect）；
+    声音保留各镜音轨，转场缝音频 acrossfade 提前 jcut_sec（J-cut 声音先铺），BGM 混音响度归一。
 
-    clips: [{path, in_sec, out_sec}] 按镜头序；seams: [{after_idx, transition, fade_sec}]。
-    bgm_opts: {start, in, out, loop, volume, fade_in, fade_out} —— BGM 片段化：
-    起点偏移/素材内入出点/循环铺满剩余片长/独立音量/淡入淡出。
+    clips: [{path, in_sec, out_sec}] 按镜头序；seams: [{after_idx, transition, fade_sec, effect}]。
+    bgm_opts: {start, end, in, out, loop, volume, fade_in, fade_out} —— 单条 BGM 片段化：
+    成片时间线上的起止（end 缺省铺到片尾）/素材内入出点/循环铺满/独立音量/淡入淡出。
+    bgm_tracks: [{path, ...同 bgm_opts}] 多条配乐叠加混音（优先于 bgm_path）。
     连续硬切缝先 concat 成组，组间 xfade（offset 逐组累计）。
     """
     work = Path(work_dir or Path(out).parent)
@@ -197,9 +208,11 @@ async def concat_plan(clips: list[dict], seams: list[dict], out: str | Path,
         normed.append(n)
     durs = [await probe_duration(p) for p in normed]
     fades = [0.0] * (len(normed) - 1)
+    fxs = ["fade"] * (len(normed) - 1)       # 每缝转场样式（xfade transition 名），缺省叠化
     for s in seams:
         if s.get("transition") == "xfade":
             fades[int(s["after_idx"])] = float(s.get("fade_sec", 0))
+            fxs[int(s["after_idx"])] = XFADE_EFFECTS.get(s.get("effect"), "fade")   # 未知样式回退叠化
     # 执行层兜底：叠化不得超过相邻两片段较短者（否则 xfade offset 为负直接失败），
     # 留 0.05s 余量防等长边界；片段过短无法叠化时退化为硬切
     for i, f in enumerate(fades):
@@ -237,9 +250,10 @@ async def concat_plan(clips: list[dict], seams: list[dict], out: str | Path,
         prev, offset = vlabels[0], 0.0
         for r in range(1, len(runs)):
             fade = fades[runs[r][0] - 1]
+            fx = fxs[runs[r][0] - 1]
             offset += sum(durs[i] for i in runs[r - 1]) - fade
             lab = f"[vx{r}]" if r < len(runs) - 1 else "[vout]"
-            fc.append(f"{prev}{vlabels[r]}xfade=transition=fade:duration={fade:.3f}:offset={offset:.3f}{lab}")
+            fc.append(f"{prev}{vlabels[r]}xfade=transition={fx}:duration={fade:.3f}:offset={offset:.3f}{lab}")
             prev = lab
         aprev = alabels[0]
         for r in range(1, len(runs)):
@@ -248,50 +262,72 @@ async def concat_plan(clips: list[dict], seams: list[dict], out: str | Path,
             fc.append(f"{aprev}{alabels[r]}acrossfade=d={d:.3f}:c1=tri:c2=tri{lab}")
             aprev = lab
     video_dur = sum(durs) - sum(fades)
-    fc.append(f"[amix0]apad=whole_dur={video_dur:.3f}[apad]")
-    if bgm_path:
-        bo = bgm_opts or {}
-        start = max(0.0, float(bo.get("start") or 0))
-        b_in = max(0.0, float(bo.get("in") or 0))
-        b_out = bo.get("out")
-        loop = bool(bo.get("loop"))
-        vol = float(bo.get("volume") if bo.get("volume") is not None else 1)
-        vol = min(2.0, max(0.0, vol))
-        fi = max(0.0, float(bo.get("fade_in") or 0))
-        fo = max(0.0, float(bo.get("fade_out") or 0))
-        remain = video_dur - start
-        if remain > 0.05:
-            # 循环用输入级 -stream_loop（无缝），再 atrim 到剩余片长；非循环截到片尾
+    # 全部镜头无音轨且无配乐时是纯数字静音：单遍 loudnorm 测得 -inf 响度会输出 NaN 直接失败。
+    # 混入约 -100dB 的白噪声作底（远低于可闻阈），只为让响度可测
+    fc.append(f"[amix0]apad=whole_dur={video_dur:.3f}[apad];"
+              "anoisesrc=c=white:a=0.00001:r=44100,aformat=sample_fmts=fltp:channel_layouts=stereo[dnoise];"
+              "[apad][dnoise]amix=inputs=2:duration=first:normalize=0[afloor]")
+    bgms = list(bgm_tracks) if bgm_tracks else ([{"path": bgm_path, **(bgm_opts or {})}] if bgm_path else [])
+    if bgms:
+        # amix 关闭自动归一，改为各路固定 0.5 增益：原声与每条配乐各占一半，
+        # 不随配乐路数变化（多条配乐叠加时原声不会被压低）
+        fc.append("[afloor]volume=0.5[avoc]")
+        bgm_labels = []
+        for bo in bgms:
+            if not bo.get("path"):
+                continue
+            start = max(0.0, float(bo.get("start") or 0))
+            b_in = max(0.0, float(bo.get("in") or 0))
+            b_out = bo.get("out")
+            loop = bool(bo.get("loop"))
+            vol = float(bo.get("volume") if bo.get("volume") is not None else 1)
+            vol = min(2.0, max(0.0, vol))
+            fi = max(0.0, float(bo.get("fade_in") or 0))
+            fo = max(0.0, float(bo.get("fade_out") or 0))
+            full = video_dur - start                # 配乐流需覆盖到片尾
+            remain = full
+            if bo.get("end") is not None:
+                # 配乐块终点早于片尾：BGM 只铺到该点（缩短配乐播放时长）
+                remain = min(remain, float(bo["end"]) - start)
+            if remain <= 0.05:
+                continue                            # 块已越出片尾：这条配乐不出声
+            # 循环用输入级 -stream_loop（无缝），再 atrim 到块长；非循环截到素材出点/块尾
             if loop:
-                inputs += ["-stream_loop", "-1", "-i", str(bgm_path)]
+                inputs += ["-stream_loop", "-1", "-i", str(bo["path"])]
             else:
-                inputs += ["-i", str(bgm_path)]
-            bi = len(normed)
-            src_dur = await probe_duration(bgm_path) or 0
+                inputs += ["-i", str(bo["path"])]
+            bi = len(normed) + len(bgm_labels)
+            src_dur = await probe_duration(bo["path"]) or 0
             end = float(b_out) if b_out else (src_dur or None)
-            seg = f"[{bi}:a]atrim=start={b_in:.3f}" + (f":end={end:.3f}" if end else "") + ",asetpts=PTS-STARTPTS"
-            if loop:
-                seg += f",atrim=end={remain:.3f},asetpts=PTS-STARTPTS"
-                play = remain
-            else:
-                play = min((end - b_in) if end else remain, remain)
+            # 配乐素材的采样率/声道可能与镜头音轨不同：先统一（amix 要求各路格式一致）
+            seg = f"[{bi}:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo"
+            seg += f",atrim=start={b_in:.3f}" + (f":end={end:.3f}" if end else "") + ",asetpts=PTS-STARTPTS"
+            play = remain if loop else min((end - b_in) if end else remain, remain)
+            seg += f",atrim=end={play:.3f},asetpts=PTS-STARTPTS"
+            if play < full - 0.01:
+                # 配乐在片尾前结束（块有终点 / 素材不够长）：块后补静音到片尾。
+                # 每一路都铺满片长，配乐中途退出才不会让其余音轨的音量瞬间跳变
+                seg += f",apad=whole_dur={full:.3f}"
             fi, fo = min(fi, play / 2), min(fo, play / 2)
             if fi > 0:
                 seg += f",afade=t=in:st=0:d={fi:.3f}"
             if fo > 0:
                 seg += f",afade=t=out:st={max(0.0, play - fo):.3f}:d={fo:.3f}"
-            if vol != 1:
-                seg += f",volume={vol:.3f}"
+            seg += f",volume={0.5 * vol:.3f}"
             if start > 0:
                 seg += f",adelay={int(round(start * 1000))}:all=1"
-            fc.append(seg + "[bgm]")
-            # duration=first：以片长为准，BGM 超尾截断、不足留白（循环已铺满）
-            fc.append(f"[apad][bgm]amix=inputs=2:duration=first:dropout_transition=0,"
-                      f"loudnorm=I=-16:TP=-1.5:LRA=11[aout]")
+            lab = f"[bgm{len(bgm_labels)}]"
+            fc.append(seg + lab)
+            bgm_labels.append(lab)
+        # duration=first：以片长为准，BGM 超尾截断、不足留白（循环已铺满）
+        if bgm_labels:
+            fc.append("[avoc]" + "".join(bgm_labels)
+                      + f"amix=inputs={1 + len(bgm_labels)}:duration=first:dropout_transition=0:normalize=0,"
+                      "loudnorm=I=-16:TP=-1.5:LRA=11[aout]")
         else:
-            fc.append("[apad]loudnorm=I=-16:TP=-1.5:LRA=11[aout]")
+            fc.append("[afloor]loudnorm=I=-16:TP=-1.5:LRA=11[aout]")
     else:
-        fc.append("[apad]loudnorm=I=-16:TP=-1.5:LRA=11[aout]")
+        fc.append("[afloor]loudnorm=I=-16:TP=-1.5:LRA=11[aout]")
     args = [*inputs, "-filter_complex", ";".join(fc), "-map", "[vout]", "-map", "[aout]",
             "-c:v", "libx264", "-preset", "ultrafast" if fast else "fast", "-crf", "28" if fast else "20",
             "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(out)]

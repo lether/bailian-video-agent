@@ -83,8 +83,9 @@ WORKERS: dict[str, dict] = {
                   "进场→中远，对白→中近/特写，表情细节→大特写，动作→跟拍）；氛围推断色调/光线/音效；"
                   "时长按场景类型（动作 0.5-2s/对白 3-6s/情绪 2-4s/环境 3-8s）。"
                   "每镜 prompt 为画面描述（主体+场景+动作+镜头语言）；style/characters 逐字复用 canon 身份锁，"
-                  "anchors 绑定设定图。S5 逐镜 prompt_optimize：简单镜按万相公式；多主体/声画同步镜按"
-                  "『主体起始状态→动作因果链→运镜起幅落幅→声音台词预算』组织；台词按约4.5字/秒核算时长；"
+                  "anchors 绑定设定图。S5 逐镜 prompt_optimize：简单镜按万相公式写成一段；多主体/声画同步镜必须按"
+                  "【主体】【动作事件】【镜头控制】【声音】四要素分段；一镜一条运镜路径不镜内切镜；"
+                  "台词按约4.5字/秒核算，核算过程只写 rationale 严禁入正文（算式入正文会被工具拦截）；"
                   "规格只放 params 不写正文；身份锁与光线逐字保留。",
         "tools": ["storyboard_create", "storyboard_update", "prompt_optimize", "storyboard_get",
                   "pipeline_get", "asset_list", "asset_get", "load_skill"],

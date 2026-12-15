@@ -194,6 +194,9 @@ async def edit_plan_create(ctx, args):
             return {"error": f"缝 {s.get('after_idx')} transition 非法: {s.get('transition')}（仅支持 cut/xfade）"}
         if s["transition"] == "xfade" and not 0 < s.get("fade_sec", 0) <= 1:
             return {"error": f"缝 {s.get('after_idx')} xfade 需 fade_sec ∈ (0, 1]"}
+        if s["transition"] == "xfade" and s.get("effect") is not None and s["effect"] not in ffmpeg.XFADE_EFFECTS:
+            return {"error": f"缝 {s.get('after_idx')} 转场样式非法: {s['effect']}"
+                             f"（可选 {sorted(ffmpeg.XFADE_EFFECTS)}）"}
     preset = (args.get("color") or {}).get("preset", "neutral")
     if preset not in COLOR_PRESETS:
         return {"error": f"color.preset 非法: {preset}，可选 {list(COLOR_PRESETS)}"}
@@ -210,6 +213,17 @@ async def edit_plan_create(ctx, args):
                 return {"error": f"audio.{k} 非法: {v}"}
         if audio.get("bgm_out_sec") is not None and audio["bgm_out_sec"] <= (audio.get("bgm_in_sec") or 0):
             return {"error": "audio.bgm_out_sec 必须大于入点"}
+    # 多轨配乐：每条独立时段/音量/淡化（可重叠叠加），与单轨同口径轻量校验
+    for i, tr in enumerate(audio.get("bgm_tracks") or []):
+        au = ctx.db.get(Asset, tr.get("asset_id"))
+        if au is None or au.project_id != ctx.project.id or au.kind != "audio":
+            return {"error": f"audio.bgm_tracks[{i}] 配乐素材不存在或不是本项目音频"}
+        for k, hi in (("start_sec", None), ("in_sec", None), ("volume", 2), ("fade_in_sec", 5), ("fade_out_sec", 5)):
+            v = tr.get(k)
+            if v is not None and (v < 0 or (hi is not None and v > hi)):
+                return {"error": f"audio.bgm_tracks[{i}].{k} 非法: {v}"}
+        if tr.get("end_sec") is not None and tr["end_sec"] <= (tr.get("start_sec") or 0):
+            return {"error": f"audio.bgm_tracks[{i}] 终点必须晚于起点"}
     # 逐镜 probe 实测时长 + trim 后有效时长（与 UI 保存/执行层同一口径）
     trims = args.get("trims", [])
     by_idx = {s.idx: s for s in shots}
@@ -340,10 +354,14 @@ registry.register(
 )
 registry.register(
     "edit_plan_create", "S8 剪辑计划：成片顺序 order（镜头 idx 排列，缺省按分镜序）、"
-    "逐缝转场 seams（after_idx 按成片位置/transition=cut|xfade/fade_sec/reason，"
+    "逐缝转场 seams（after_idx 按成片位置/transition=cut|xfade/fade_sec/effect/reason，"
+    "effect 为叠化类转场的样式：fade 叠化（缺省）/fadeblack 黑场/fadewhite 白场/wipeleft 左擦除/"
+    "wiperight 右擦除/wipeup 上擦除/wipedown 下擦除/slideleft 左滑/slideright 右滑/slideup 上滑/"
+    "slidedown 下滑/circleopen 圆形展开/zoomin 推近；"
     "引用 review_continuity 裁决；叠化时长不得超过相邻两片段较短者）、每镜裁剪 trims（shot_idx/in_sec/out_sec）、"
     "字幕 subtitles（start_sec/end_sec/text，成片时间线）、统一调色 color.preset、"
-    "声音 audio（bgm_asset_id/jcut_sec）。compose_video 的执行依据。",
+    "声音 audio（bgm_asset_id/jcut_sec 单条配乐，或 bgm_tracks=[{asset_id,start_sec,end_sec,volume,...}] 多条配乐叠加）。"
+    "compose_video 的执行依据。",
     {"type": "object", "properties": {
         "storyboard_id": {"type": "string"},
         "order": {"type": "array", "items": {"type": "integer"},
@@ -355,7 +373,10 @@ registry.register(
         "color": {"type": "object", "properties": {
             "preset": {"type": "string", "enum": ["neutral", "warm", "cool", "film"]}}},
         "audio": {"type": "object", "properties": {
-            "bgm_asset_id": {"type": "string"}, "jcut_sec": {"type": "number", "minimum": 0, "maximum": 2}}},
+            "bgm_asset_id": {"type": "string"}, "jcut_sec": {"type": "number", "minimum": 0, "maximum": 2},
+            "bgm_tracks": {"type": "array", "items": {"type": "object"},
+                           "description": "多条配乐：[{asset_id, start_sec, end_sec, in_sec, out_sec, loop, volume, "
+                                        "fade_in_sec, fade_out_sec}]，时段均在成片时间线上，可重叠"}}},
     }, "required": ["storyboard_id", "seams"]},
     edit_plan_create,
 )

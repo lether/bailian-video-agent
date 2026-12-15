@@ -89,14 +89,18 @@ class UiEditPlanIn(BaseModel):
     subtitles: list[dict] = []
     bgm_asset_id: Optional[str] = None
     bgm_start_sec: Optional[float] = None   # BGM 在成片时间线上的起点偏移
+    bgm_end_sec: Optional[float] = None     # BGM 在成片时间线上的终点（缺省铺到片尾）
     bgm_in_sec: Optional[float] = None      # BGM 素材内入点
     bgm_out_sec: Optional[float] = None     # BGM 素材内出点（缺省=素材全长）
     bgm_loop: Optional[bool] = None         # 循环铺满剩余片长
     bgm_volume: Optional[float] = None      # 独立音量增益 [0, 2]
     bgm_fade_in_sec: Optional[float] = None
     bgm_fade_out_sec: Optional[float] = None
+    # 多轨配乐（优先于上方单条 bgm_*）：每条独立时段/音量/淡化，可重叠叠加，添加新配乐不覆盖旧的
+    bgm_tracks: list[dict] = []
     color_preset: Optional[str] = None   # Agent 计划调色透传（UI 不暴露编辑，保存不得静默丢弃）
     jcut_sec: Optional[float] = None     # Agent 计划 J-cut 透传
+    excluded: list[int] = []             # 剪辑台移出成片的镜头 idx（不入片，重开时保持移出状态）
 
 
 class UiComposeIn(BaseModel):
@@ -238,7 +242,20 @@ async def _save_upload(db, pid: str, f: UploadFile, description: str):
     except Exception:
         dest.unlink(missing_ok=True)
         raise
-    return archive.register_local(db, pid, dest, kind, description=description)
+    # 上传即补缩略图与时长元数据（best-effort）：剪辑台拼接/配乐依赖素材时长，失败不阻断上传
+    thumb, meta = None, {}
+    try:
+        if kind in ("video", "image"):
+            thumb = dest.with_name(f"{dest.stem}_thumb.jpg")
+            await ffmpeg.thumbnail(dest, thumb, is_video=(kind == "video"))
+        if kind in ("video", "audio"):
+            meta = await ffmpeg.probe_info(dest)
+    except Exception:
+        log.warning("上传素材元数据探测失败（不影响入库）: %s", f.filename)
+    asset = archive.register_local(db, pid, dest, kind, description=description, meta=meta)
+    if thumb is not None and thumb.exists():
+        asset.thumb_path = str(thumb)
+    return asset
 
 
 @app.post("/api/sessions/{sid}/messages")
@@ -1081,28 +1098,37 @@ async def save_ui_edit_plan(pid: str, body: UiEditPlanIn):
             raise HTTPException(404, "分镜不存在")
         shots = db.scalars(select(Shot).where(Shot.storyboard_id == sb.id).order_by(Shot.idx)).all()
         idxs = [s.idx for s in shots]
-        if sorted(body.order) != sorted(idxs):
-            raise HTTPException(400, f"order 必须是全部镜头 idx 的排列 {idxs}")
+        # order 允许为镜头子集：剪辑台可把镜头移出成片；移出项记入 excluded，不参与合成与核查闸门
+        order = body.order
+        if not order or len(set(order)) != len(order) or not set(order) <= set(idxs):
+            raise HTTPException(400, f"order 必须是镜头 idx 的非空子集（不重复）{idxs}")
+        if not set(body.excluded) <= set(idxs) or set(body.excluded) & set(order):
+            raise HTTPException(400, "excluded 必须是未入片的镜头 idx，且不得与 order 重叠")
         by_idx, missing = {}, []
         for s in shots:
             a = db.get(Asset, s.chosen_asset_id) if s.chosen_asset_id else None
-            if a is None or a.kind != "video":
-                missing.append(s.idx)
             by_idx[s.idx] = a
+            if s.idx in order and (a is None or a.kind != "video"):
+                missing.append(s.idx)
         if missing:
             raise HTTPException(400, f"以下镜头尚无可用视频产物，请先生成: {missing}")
-        n = len(shots)
+        n = len(order)
         if sorted(s.get("after_idx") for s in body.seams) != list(range(n - 1)):
             raise HTTPException(400, f"seams 必须覆盖全部 {n - 1} 条缝（after_idx 0..{n - 2}，按成片位置）")
         for sm in body.seams:
             if sm.get("transition") not in ("cut", "xfade"):
                 raise HTTPException(400, f"transition 仅支持 cut/xfade: {sm}")
-            if sm["transition"] == "xfade" and not 0 < sm.get("fade_sec", 0) <= 1:
-                raise HTTPException(400, f"xfade 需 fade_sec ∈ (0, 1]: {sm}")
+            if sm["transition"] == "xfade":
+                if not 0 < sm.get("fade_sec", 0) <= 1:
+                    raise HTTPException(400, f"xfade 需 fade_sec ∈ (0, 1]: {sm}")
+                # 转场样式：xfade 的 transition 名（叠化/黑场/擦除/滑动/圆形/推近…），缺省叠化
+                if sm.get("effect") is not None and sm["effect"] not in ffmpeg.XFADE_EFFECTS:
+                    raise HTTPException(400, f"转场样式非法: {sm['effect']}（可选 {sorted(ffmpeg.XFADE_EFFECTS)}）")
         durs = {}
         for s in shots:
-            # probe 失败/缺失时回退 params.duration，避免 0 时长误拦合法计划
-            durs[s.idx] = await ffmpeg.probe_duration(by_idx[s.idx].path) \
+            # probe 失败/缺失时回退 params.duration，避免 0 时长误拦合法计划；移出成片的镜头无产物也不拦
+            a = by_idx[s.idx]
+            durs[s.idx] = (await ffmpeg.probe_duration(a.path) if a is not None else 0) \
                 or jload(s.params_json, {}).get("duration", 0)
         tb = {t["shot_idx"]: t for t in body.trims}
         for t in body.trims:
@@ -1124,7 +1150,7 @@ async def save_ui_edit_plan(pid: str, body: UiEditPlanIn):
             if sm.get("fade_sec", 0) > min(left, right):
                 raise HTTPException(400, f"缝 {pos + 1} 叠化 {sm['fade_sec']}s 超过相邻片段时长"
                                          f"（左 {left:.2f}s / 右 {right:.2f}s），请缩短叠化或加长片段")
-        total = sum(eff.values())
+        total = sum(eff[i] for i in body.order)
         total -= sum(sm.get("fade_sec", 0) for sm in body.seams if sm["transition"] == "xfade")
         if body.subtitles:
             from .tools.pipeline import validate_subtitles
@@ -1132,44 +1158,75 @@ async def save_ui_edit_plan(pid: str, body: UiEditPlanIn):
             if err:
                 raise HTTPException(400, err)
         audio = {}
-        if body.bgm_asset_id:
-            au = db.get(Asset, body.bgm_asset_id)
+
+        async def _norm_bgm(spec: dict) -> dict:
+            """校验并归一化一条配乐（统一键 asset_id/start_sec/end_sec/in_sec/out_sec/loop/volume/
+            fade_in_sec/fade_out_sec）：区间/音量/淡化白名单校验，只保留非默认值。"""
+            au = db.get(Asset, spec.get("asset_id"))
             if au is None or au.project_id != pid or au.kind != "audio":
                 raise HTTPException(400, "配乐素材不存在或不是本项目音频")
-            audio["bgm_asset_id"] = body.bgm_asset_id
-            # BGM 片段化编辑：起点偏移/入出点/循环铺满/音量/淡入淡出（白名单数值校验）
+            out = {"asset_id": au.id}
             src_dur = jload(au.meta_json, {}).get("duration_sec") or await ffmpeg.probe_duration(au.path) or 0
-            start, b_in = body.bgm_start_sec or 0, body.bgm_in_sec or 0
+            start, b_in = spec.get("start_sec") or 0, spec.get("in_sec") or 0
             if start < 0 or b_in < 0:
                 raise HTTPException(400, "配乐起点/入点不能为负")
             if start >= total:
                 raise HTTPException(400, f"配乐起点 {start}s 超出成片时长 {total:.1f}s")
-            if body.bgm_out_sec is not None:
-                if not b_in < body.bgm_out_sec:
+            if spec.get("end_sec") is not None:
+                # 配乐块终点：早于片尾 = 缩短配乐播放时长；超出片长按片尾截断
+                if spec["end_sec"] <= start:
+                    raise HTTPException(400, "配乐终点必须晚于起点")
+                out["end_sec"] = min(spec["end_sec"], total)
+            if spec.get("out_sec") is not None:
+                if not b_in < spec["out_sec"]:
                     raise HTTPException(400, "配乐出点必须大于入点")
-                if src_dur and body.bgm_out_sec > src_dur + 0.05:
+                if src_dur and spec["out_sec"] > src_dur + 0.05:
                     raise HTTPException(400, f"配乐出点超过素材时长 {src_dur:.2f}s")
-                audio["bgm_out_sec"] = body.bgm_out_sec
+                out["out_sec"] = spec["out_sec"]
             if src_dur and b_in >= src_dur:
                 raise HTTPException(400, f"配乐入点超过素材时长 {src_dur:.2f}s")
-            vol = 1 if body.bgm_volume is None else body.bgm_volume
+            vol = 1 if spec.get("volume") is None else spec["volume"]
             if not 0 <= vol <= 2:
                 raise HTTPException(400, "配乐音量需 ∈ [0, 2]")
-            for k, v in (("bgm_fade_in_sec", body.bgm_fade_in_sec), ("bgm_fade_out_sec", body.bgm_fade_out_sec)):
+            for k in ("fade_in_sec", "fade_out_sec"):
+                v = spec.get(k)
                 if v is not None and not 0 <= v <= 5:
-                    raise HTTPException(400, f"{k} 需 ∈ [0, 5]")
+                    raise HTTPException(400, f"bgm_{k} 需 ∈ [0, 5]")
             if start:
-                audio["bgm_start_sec"] = start
+                out["start_sec"] = start
             if b_in:
-                audio["bgm_in_sec"] = b_in
-            if body.bgm_loop:
-                audio["bgm_loop"] = True
+                out["in_sec"] = b_in
+            if spec.get("loop"):
+                out["loop"] = True
             if vol != 1:
-                audio["bgm_volume"] = vol
-            if body.bgm_fade_in_sec:
-                audio["bgm_fade_in_sec"] = body.bgm_fade_in_sec
-            if body.bgm_fade_out_sec:
-                audio["bgm_fade_out_sec"] = body.bgm_fade_out_sec
+                out["volume"] = vol
+            for k in ("fade_in_sec", "fade_out_sec"):
+                if spec.get(k):
+                    out[k] = spec[k]
+            return out
+
+        if body.bgm_tracks:
+            tracks = []
+            for i, tr in enumerate(body.bgm_tracks):
+                try:
+                    tracks.append(await _norm_bgm({k: tr.get(k) for k in (
+                        "asset_id", "start_sec", "end_sec", "in_sec", "out_sec", "loop", "volume",
+                        "fade_in_sec", "fade_out_sec")}))
+                except HTTPException as e:
+                    raise HTTPException(400, f"第 {i + 1} 条配乐：{e.detail}")
+            audio["bgm_tracks"] = tracks
+        elif body.bgm_asset_id:
+            b = await _norm_bgm({
+                "asset_id": body.bgm_asset_id, "start_sec": body.bgm_start_sec, "end_sec": body.bgm_end_sec,
+                "in_sec": body.bgm_in_sec, "out_sec": body.bgm_out_sec, "loop": body.bgm_loop,
+                "volume": body.bgm_volume, "fade_in_sec": body.bgm_fade_in_sec,
+                "fade_out_sec": body.bgm_fade_out_sec})
+            # 单条配乐沿用扁平 bgm_* 契约（Agent 工具与既有计划同口径）
+            audio["bgm_asset_id"] = b["asset_id"]
+            for k in ("start_sec", "end_sec", "in_sec", "out_sec", "loop", "volume",
+                      "fade_in_sec", "fade_out_sec"):
+                if k in b:
+                    audio["bgm_" + k] = b[k]
         # 调色/J-cut 透传：UI 不暴露编辑，但 Agent 计划的设计不得被保存静默抹掉
         from .tools.pipeline import COLOR_PRESETS
         preset = body.color_preset or "neutral"
@@ -1179,11 +1236,21 @@ async def save_ui_edit_plan(pid: str, body: UiEditPlanIn):
             if not 0 <= body.jcut_sec <= 2:
                 raise HTTPException(400, "jcut_sec 需 ∈ [0, 2]")
             audio["jcut_sec"] = body.jcut_sec
+        # 落库口径：xfade 必带 effect（缺省叠化），cut 不带
+        seams = []
+        for sm in body.seams:
+            sm = dict(sm)
+            if sm["transition"] == "xfade":
+                sm["effect"] = sm.get("effect") or "fade"
+            else:
+                sm.pop("effect", None)
+            seams.append(sm)
         plan = EditPlan(project_id=pid, storyboard_id=sb.id,
-                        content_json=jdump({"order": body.order, "seams": body.seams,
+                        content_json=jdump({"order": body.order, "seams": seams,
                                             "trims": body.trims, "subtitles": body.subtitles,
                                             "color": {"preset": preset},
-                                            "audio": audio, "source": "ui"}))
+                                            "audio": audio, "source": "ui",
+                                            "excluded": body.excluded}))
         db.add(plan)
         db.flush()
         return {"edit_plan_id": plan.id, "storyboard_id": sb.id}

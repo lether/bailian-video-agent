@@ -13,6 +13,10 @@ from . import registry
 # 分镜 prompt 必须是画面描述而非生成指令：指令式/参数式写法硬拦截，逼 LLM 改写
 _INSTRUCTION_RE = re.compile(r"(生成|制作|帮我|请|给我).{0,20}(视频|短片|片子)|视频\s*\d+\s*s|\d+\s*s\s*视频")
 
+# 时长预算核算算式（字≈秒/装入Ns/字每秒）是给 Supervisor 的核算过程，只许写 rationale；
+# 写进正文会被视频模型当画面内容读（实测优化稿曾把"6字≈1.3s…装入4s"混入生成提示词）
+_BUDGET_MATH_RE = re.compile(r"\d+\s*字\s*[≈约=]|[≈约]\s*\d+(?:\.\d+)?\s*s|\d+(?:\.\d+)?\s*s\s*装入|字\s*/\s*秒|留\s*\d+(?:\.\d+)?\s*s\s*给")
+
 
 def _instruction_error(shots) -> dict | None:
     bad = [i + 1 for i, s in enumerate(shots)
@@ -192,14 +196,22 @@ async def prompt_optimize(ctx, args):
         return {"error": "镜头不属于本项目"}
     if shot.status == "done":
         return {"error": f"镜{shot.idx} 已有产物：改提示词请走 storyboard_update 改稿流程"}
+    # 优化稿质量门：指令式写法与时长预算算式不得入正文（核算写 rationale）
+    new_prompt = str(args["prompt"] or "")
+    if _INSTRUCTION_RE.search(new_prompt):
+        return {"error": "优化稿是生成指令而非画面描述：按公式/四要素写可直接生成的自然语言，规格只放 params。"}
+    if _BUDGET_MATH_RE.search(new_prompt):
+        return {"error": "时长预算核算算式（字≈秒/装入Ns/字每秒）不得写进正文：会被视频模型当画面内容读。"
+                         "核算过程写进 rationale，正文只留台词原话、演法与声音安排；装不下先减台词或加时长。"}
     shot.prompt_draft = shot.prompt
-    shot.prompt = args["prompt"]
+    shot.prompt = new_prompt
     shot.optimized = True
     ctx.db.flush()
     return {"ok": True, "shot_id": shot.id, "optimized": True,
             "prompt_draft": shot.prompt_draft,
-            "note": "优化稿已锁定。自检：官方公式（主体+场景+运动+美学控制+风格化+景别运镜）/动作平稳/运镜单步/"
-                    "身份锁与光线逐字/chain 镜尾帧目标声明——详见 wan-video-prompting Skill。"}
+            "note": "优化稿已锁定。自检：简单镜公式一段（主体+场景+运动+美学+风格化+景别运镜）；"
+                    "复杂镜按【主体】【动作事件】【镜头控制】【声音】分段；一镜一条运镜路径不镜内切镜；"
+                    "身份锁逐字不复述外观；台词预算核算只在 rationale——详见 wan-video-prompting Skill。"}
 
 
 registry.register(
@@ -267,13 +279,14 @@ registry.register(
     storyboard_get,
 )
 registry.register(
-    "prompt_optimize", "S5 提示词优化闭环：按万相官方公式（主体+场景+运动+美学控制+风格化，叠加景别/运镜；"
-    "i2v/chain 只写运动+运镜）与 wan-video-prompting 自检清单 refine 镜头提示词"
-    "（草稿自动留存可恢复）。长视频模式下未 optimize 的镜头禁止生成。",
+    "prompt_optimize", "S5 提示词优化闭环：按万相官方公式（主体+场景+运动+美学控制+风格化，叠加景别/运镜）"
+    "与 wan-video-prompting 自检清单 refine 镜头提示词：简单镜公式写成一段；复杂镜（多主体/声画同步/镜内变化）"
+    "按【主体】【动作事件】【镜头控制】【声音】四要素分段；i2v/chain 只写运动+运镜。"
+    "时长预算核算只写 rationale 不入正文（算式入正文会被拦截）；草稿自动留存可恢复。长视频模式下未 optimize 的镜头禁止生成。",
     {"type": "object", "properties": {
         "shot_id": {"type": "string"},
-        "prompt": {"type": "string", "description": "优化后的完整提示词"},
-        "rationale": {"type": "string", "description": "优化理由（采纳了哪些规则/核查建议）"},
+        "prompt": {"type": "string", "description": "优化后的完整提示词（可直接用于生成的正文，不含预算核算算式与规格）"},
+        "rationale": {"type": "string", "description": "优化理由（采纳了哪些规则/核查建议；台词时长预算核算过程写这里）"},
     }, "required": ["shot_id", "prompt"]},
     prompt_optimize,
 )

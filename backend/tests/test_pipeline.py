@@ -90,6 +90,31 @@ async def test_update_resets_optimization(db, session, project):
     assert r["shots"][1]["optimized"] is False                 # 未改镜头原本也未优化
 
 
+async def test_prompt_optimize_quality_gates(db, session, project):
+    """优化稿质量门：预算算式/指令式拦截，四要素分段稿放行（核算只写 rationale）。"""
+    bid = await _brief(db, session)
+    await _script(db, session, bid)
+    sb = await _sb(db, session)
+    sid = sb["shots"][0]["shot_id"]
+    # 预算算式入正文会被视频模型当画面内容读 → 拦截
+    r = await registry.dispatch(db, session, _call("prompt_optimize", {
+        "shot_id": sid, "prompt": "他说'灯亮着。'3字≈0.7s装入4s 留3.3s给静默"}))
+    assert "error" in r and "核算" in r["error"]
+    # 指令式优化稿同样拦截
+    r = await registry.dispatch(db, session, _call("prompt_optimize", {
+        "shot_id": sid, "prompt": "生成一个5s视频：猫转头"}))
+    assert "error" in r
+    assert db.get(Shot, sid).optimized is False              # 拦截不落库
+    # 四要素分段稿放行；核算过程写 rationale 不受限
+    good = ("【主体】橘猫蹲在窗台，尾巴垂在窗沿。【动作事件】猫缓慢转头看向镜头，耳朵轻抖。"
+            "【镜头控制】中景固定机位，起幅拍窗台全貌，落幅停在猫脸。【声音】只留窗外风声，无配乐。")
+    r = await registry.dispatch(db, session, _call("prompt_optimize", {
+        "shot_id": sid, "prompt": good,
+        "rationale": "无对白；4s全给动作，核算无需压缩"}))
+    assert r.get("optimized") is True, r
+    assert db.get(Shot, sid).prompt == good
+
+
 # ---- 剪辑计划校验与 compose v2 ----
 
 async def _reviewed_shots(db, sb):
@@ -495,6 +520,12 @@ async def test_ui_timeline_edit_and_compose(db, session, project, monkeypatch, f
     assert client.post(f"/api/projects/{pid}/edit-plan", json={**body, "bgm_out_sec": 0.3}).status_code == 400
     assert client.post(f"/api/projects/{pid}/edit-plan", json={**body, "bgm_out_sec": 99}).status_code == 400
     assert client.post(f"/api/projects/{pid}/edit-plan", json={**body, "bgm_volume": 3}).status_code == 400
+    # 配乐块终点：不晚于起点 → 400；超出片长按片尾截断（成片 10s）
+    assert client.post(f"/api/projects/{pid}/edit-plan", json={**body, "bgm_end_sec": 1.0}).status_code == 400
+    r = client.post(f"/api/projects/{pid}/edit-plan", json={**body, "bgm_end_sec": 99})
+    assert r.status_code == 200, r.text
+    stored = client.get(f"/api/projects/{pid}/edit-plan").json()["content"]["audio"]["bgm_end_sec"]
+    assert abs(stored - 10.0) < 1e-6, stored
     # 正常保存 + 合成
     r = client.post(f"/api/projects/{pid}/edit-plan", json=body)
     assert r.status_code == 200, r.text
@@ -510,9 +541,14 @@ async def test_ui_timeline_edit_and_compose(db, session, project, monkeypatch, f
     assert captured["subs"][0]["text"] == "你好，世界"
     assert captured["kw"]["bgm_path"] == "/tmp/fake_bgm.mp3"
     # BGM 片段化参数透传到执行层
-    assert captured["kw"]["bgm_opts"] == {"start": 1.0, "in": 0.5, "out": 3.0, "loop": True,
+    assert captured["kw"]["bgm_opts"] == {"start": 1.0, "end": None, "in": 0.5, "out": 3.0, "loop": True,
                                           "volume": 0.8, "fade_in": 1.0, "fade_out": 1.5}
     assert captured["kw"]["resolution"] == "720P"
+    # 配乐终点透传到执行层：BGM 只铺到 7.5s（早于片尾 10s）
+    r = client.post(f"/api/projects/{pid}/edit-plan", json={**body, "bgm_end_sec": 7.5})
+    r = client.post(f"/api/edit-plans/{r.json()['edit_plan_id']}/compose", json={})
+    assert r.status_code == 200, r.text
+    assert captured["kw"]["bgm_opts"]["end"] == 7.5
     # 未过检 → 409；用户确认 force → 放行
     db.expire_all()
     shot0 = db.get(Shot, sb["shots"][0]["shot_id"])
@@ -523,6 +559,160 @@ async def test_ui_timeline_edit_and_compose(db, session, project, monkeypatch, f
     assert r.json()["detail"]["blocked_shots"] == [0]
     r = client.post(f"/api/edit-plans/{plan_id}/compose", json={"force": True})
     assert r.status_code == 200, r.text
+
+
+async def test_ui_edit_plan_effect_and_bgm_tracks(db, session, project, monkeypatch, fake_provider):
+    """转场样式与多轨配乐：effect 白名单校验、落库缺省叠化；bgm_tracks 逐条校验并透传执行层。"""
+    from pathlib import Path
+    from fastapi.testclient import TestClient
+    from backend.app import app
+    from backend.models import EditPlan
+
+    bid = await _brief(db, session)
+    await _script(db, session, bid)
+    sb = await _sb(db, session)
+    await _reviewed_shots(db, sb)
+    db.commit()
+    captured = {}
+
+    async def fake_concat_plan(clips, seams, out, **kw):
+        captured.update(seams=seams, kw=kw)
+        Path(out).parent.mkdir(parents=True, exist_ok=True)
+        Path(out).write_bytes(b"composed")
+        return str(out)
+
+    async def fake_dur(path):
+        return 4.0
+
+    monkeypatch.setattr(ffmpeg, "concat_plan", fake_concat_plan)
+    monkeypatch.setattr(ffmpeg, "probe_duration", fake_dur)
+    client = TestClient(app)
+    pid = project.id
+    a1 = Asset(project_id=pid, kind="audio", source="uploaded", path="/tmp/bgm1.mp3")
+    a2 = Asset(project_id=pid, kind="audio", source="uploaded", path="/tmp/bgm2.mp3")
+    db.add_all([a1, a2])
+    db.commit()
+    cut = {"after_idx": 1, "transition": "cut"}
+    base = {"storyboard_id": sb["storyboard_id"], "order": [0, 1, 2], "seams": [{"after_idx": 0, "transition": "cut"}, cut]}
+    # 转场样式：非法 → 400；xfade 落库必带 effect（缺省叠化），cut 丢弃 effect
+    bad = {**base, "seams": [{"after_idx": 0, "transition": "xfade", "fade_sec": 0.5, "effect": "star"}, cut]}
+    r = client.post(f"/api/projects/{pid}/edit-plan", json=bad)
+    assert r.status_code == 400 and "转场样式非法" in r.json()["detail"]
+    r = client.post(f"/api/projects/{pid}/edit-plan", json={
+        **base, "seams": [{"after_idx": 0, "transition": "xfade", "fade_sec": 0.5},
+                          {"after_idx": 1, "transition": "cut", "effect": "zoomin"}]})
+    assert r.status_code == 200, r.text
+    assert client.get(f"/api/projects/{pid}/edit-plan").json()["content"]["seams"] == [
+        {"after_idx": 0, "transition": "xfade", "fade_sec": 0.5, "effect": "fade"}, cut]
+    # Agent 工具同口径拦截
+    r = await registry.dispatch(db, session, _call("edit_plan_create", {
+        "storyboard_id": sb["storyboard_id"],
+        "seams": [{"after_idx": 0, "transition": "xfade", "fade_sec": 0.5, "effect": "star"}, cut]}))
+    assert "转场样式非法" in r["error"]
+    r = await registry.dispatch(db, session, _call("edit_plan_create", {
+        "storyboard_id": sb["storyboard_id"], "seams": [{"after_idx": 0, "transition": "xfade", "fade_sec": 0.5, "effect": "wipeleft"}, cut],
+        "audio": {"bgm_tracks": [{"asset_id": a1.id, "start_sec": 1, "volume": 2}]}}))
+    c = jload(db.get(EditPlan, r["edit_plan_id"]).content_json)
+    assert c["seams"][0]["effect"] == "wipeleft"
+    assert c["audio"]["bgm_tracks"] == [{"asset_id": a1.id, "start_sec": 1, "volume": 2}]
+    # 多轨配乐：第几条出错要指明；非法条目 → 400
+    tracks = [{"asset_id": a1.id, "start_sec": 0, "end_sec": 5, "volume": 0.6, "fade_out_sec": 1},
+              {"asset_id": a2.id, "start_sec": 5, "volume": 1.5}]
+    body = {**base, "bgm_tracks": tracks}
+    r = client.post(f"/api/projects/{pid}/edit-plan", json={**body, "bgm_tracks": [tracks[0], {"asset_id": "nope"}]})
+    assert r.status_code == 400 and "第 2 条配乐" in r.json()["detail"]
+    r = client.post(f"/api/projects/{pid}/edit-plan", json={**body, "bgm_tracks": [{**tracks[1], "end_sec": 3}]})
+    assert r.status_code == 400 and "第 1 条配乐" in r.json()["detail"]
+    # 两条并存保存（不覆盖）：只存非默认值
+    r = client.post(f"/api/projects/{pid}/edit-plan", json=body)
+    assert r.status_code == 200, r.text
+    plan_id = r.json()["edit_plan_id"]
+    stored = client.get(f"/api/projects/{pid}/edit-plan").json()["content"]["audio"]["bgm_tracks"]
+    assert stored == [{"asset_id": a1.id, "end_sec": 5.0, "volume": 0.6, "fade_out_sec": 1},
+                      {"asset_id": a2.id, "start_sec": 5, "volume": 1.5}]
+    # 合成：转场样式原样传执行层
+    r = client.post(f"/api/projects/{pid}/edit-plan", json={
+        **body, "seams": [{"after_idx": 0, "transition": "xfade", "fade_sec": 0.5, "effect": "wipeleft"}, cut]})
+    r = client.post(f"/api/edit-plans/{r.json()['edit_plan_id']}/compose", json={})
+    assert r.status_code == 200, r.text
+    assert captured["seams"][0]["effect"] == "wipeleft"
+    # 合成：多条配乐解析为素材路径透传（不再走单条扁平路径）
+    r = client.post(f"/api/edit-plans/{plan_id}/compose", json={})
+    assert r.status_code == 200, r.text
+    assert captured["seams"][1] == cut
+    assert captured["kw"]["bgm_path"] is None and captured["kw"]["bgm_opts"] is None
+    assert captured["kw"]["bgm_tracks"] == [
+        {"path": "/tmp/bgm1.mp3", "start": 0, "end": 5.0, "in": 0, "out": None, "loop": False,
+         "volume": 0.6, "fade_in": 0, "fade_out": 1},
+        {"path": "/tmp/bgm2.mp3", "start": 5, "end": None, "in": 0, "out": None, "loop": False,
+         "volume": 1.5, "fade_in": 0, "fade_out": 0}]
+    assert "BGM 混音 ×2" in r.json()["note"]
+    """剪辑台移出镜头：order 为镜头子集也能保存/合成；核查闸门只拦入片镜头。"""
+    from pathlib import Path
+    from fastapi.testclient import TestClient
+    from backend.app import app
+
+    bid = await _brief(db, session)
+    await _script(db, session, bid)
+    sb = await _sb(db, session)
+    await _reviewed_shots(db, sb)
+    db.commit()
+    captured = {}
+
+    async def fake_dur(path):
+        return 4.0
+
+    async def fake_concat_plan(clips, seams, out, **kw):
+        captured.update(clips=clips, seams=seams)
+        Path(out).parent.mkdir(parents=True, exist_ok=True)
+        Path(out).write_bytes(b"composed")
+        return str(out)
+
+    async def fake_probe(path):
+        return {"duration_sec": 10.0}
+
+    async def fake_burn(src, subs, out, **kw):
+        Path(out).write_bytes(b"subbed")
+        return str(out)
+
+    monkeypatch.setattr(ffmpeg, "probe_duration", fake_dur)
+    monkeypatch.setattr(ffmpeg, "concat_plan", fake_concat_plan)
+    monkeypatch.setattr(ffmpeg, "probe_info", fake_probe)
+    monkeypatch.setattr(ffmpeg, "burn_subtitles", fake_burn)
+    client = TestClient(app)
+    pid = project.id
+    # 镜1、镜2 未过检：镜1 移出成片后不再拦合成，入片的镜2 仍被闸门拦下
+    db.expire_all()
+    for i in (1, 2):
+        db.get(Shot, sb["shots"][i]["shot_id"]).last_review_json = jdump({"pass": False})
+    db.commit()
+    body = {"storyboard_id": sb["storyboard_id"], "order": [0, 2], "excluded": [1],
+            "seams": [{"after_idx": 0, "transition": "cut"}],
+            "subtitles": [{"start_sec": 0, "end_sec": 8, "text": "片尾"}]}
+    # 非法：空 order / 重复 / 越界 idx / excluded 与 order 重叠 / seams 未覆盖子集全部缝
+    assert client.post(f"/api/projects/{pid}/edit-plan", json={**body, "order": []}).status_code == 400
+    assert client.post(f"/api/projects/{pid}/edit-plan", json={**body, "order": [0, 0]}).status_code == 400
+    assert client.post(f"/api/projects/{pid}/edit-plan", json={**body, "order": [0, 9]}).status_code == 400
+    assert client.post(f"/api/projects/{pid}/edit-plan", json={**body, "excluded": [0]}).status_code == 400
+    assert client.post(f"/api/projects/{pid}/edit-plan", json={**body, "seams": []}).status_code == 400
+    r = client.post(f"/api/projects/{pid}/edit-plan", json=body)
+    assert r.status_code == 200, r.text
+    plan_id = r.json()["edit_plan_id"]
+    r = client.post(f"/api/edit-plans/{plan_id}/compose", json={})
+    assert r.status_code == 409
+    assert r.json()["detail"]["blocked_shots"] == [2]
+    r = client.post(f"/api/edit-plans/{plan_id}/compose", json={"force": True})
+    assert r.status_code == 200, r.text
+    assert r.json()["shots"] == 2
+    assert len(captured["clips"]) == 2 and len(captured["seams"]) == 1
+    # 只留已过检的镜0：未过检镜头全部移出后无需 force 即可合成（成片 4s，字幕随之收短）
+    r = client.post(f"/api/projects/{pid}/edit-plan",
+                    json={**body, "order": [0], "excluded": [1, 2], "seams": [],
+                          "subtitles": [{"start_sec": 0, "end_sec": 4, "text": "片尾"}]})
+    assert r.status_code == 200, r.text
+    r = client.post(f"/api/edit-plans/{r.json()['edit_plan_id']}/compose", json={})
+    assert r.status_code == 200, r.text
+    assert r.json()["shots"] == 1
 
 
 async def test_ui_preview_compose(db, session, project, monkeypatch, fake_provider):
@@ -627,6 +817,207 @@ async def test_concat_plan_integration(tmp_path):
     # 1.5 + 2 + 2 - 0.5 = 5.0s（音频 acrossfade 多叠 0.3 由 apad/-shortest 对齐视频）
     assert abs(info["duration_sec"] - 5.0) < 0.2, info
     assert info["has_audio"]
+
+
+async def _rms_windows(path, n):
+    """输出音频解码为 8k 单声道 PCM，返回 n 个 1s 窗口的 RMS。"""
+    import array
+    import asyncio
+
+    proc = await asyncio.create_subprocess_exec(
+        ffmpeg.ffmpeg_bin(), "-hide_banner", "-loglevel", "error", "-i", str(path),
+        "-vn", "-ac", "1", "-ar", "8000", "-f", "s16le", "-",
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+    raw, _ = await proc.communicate()
+    buf = array.array("h")
+    buf.frombytes(raw[: len(raw) // 2 * 2])
+    return [int((sum(x * x for x in buf[i * 8000:(i + 1) * 8000]) / 8000) ** 0.5) for i in range(n)]
+
+
+async def test_concat_plan_bgm_end_integration(tmp_path):
+    """配乐块终点：BGM 只铺到终点（早于片尾即停），片长不变；镜头音轨静音便于测响度。"""
+    clip = tmp_path / "src.mp4"
+    await ffmpeg.run("-f", "lavfi", "-i", "testsrc=duration=3:size=320x240:rate=30",
+                     "-f", "lavfi", "-i", "anullsrc=duration=3",
+                     "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac",
+                     "-shortest", str(clip))
+    bgm = tmp_path / "bgm.wav"
+    await ffmpeg.run("-f", "lavfi", "-i", "sine=frequency=880:duration=10", str(bgm))
+    out = tmp_path / "out.mp4"
+    await ffmpeg.concat_plan([{"path": str(clip), "in_sec": 0, "out_sec": None}] * 2, [], out,
+                             resolution="480P", bgm_path=str(bgm), fast=True,
+                             bgm_opts={"start": 1.0, "end": 4.0, "loop": True, "volume": 1,
+                                       "fade_in": 0, "fade_out": 0})
+    info = await ffmpeg.probe_info(out)
+    assert abs(info["duration_sec"] - 6.0) < 0.2, info
+    rms = await _rms_windows(out, 6)
+    assert rms[1] > 1000 and rms[2] > 1000 and rms[3] > 1000, rms   # 1–4s 配乐在响
+    assert max(rms[0], rms[4], rms[5]) < 50, rms                      # 起点前/终点后静音
+
+
+@pytest.mark.parametrize("opts", [
+    {"start": 1.0, "end": 4.0, "loop": True},     # 配乐块有终点
+    {"start": 1.0, "out": 3.0, "loop": False},    # 素材出点早于片尾
+], ids=["block_end", "source_out"])
+async def test_concat_plan_bgm_end_no_volume_jump(tmp_path, opts):
+    """配乐在片尾前结束：块后原声音量不得跳变。
+
+    amix 按「活跃输入路数」缩放音量——配乐流中途退出会让其余音轨瞬间放大约一倍，
+    执行层需在块后补静音到片尾。镜头带 440Hz 原声、配乐 880Hz，按窗口 RMS 对比。
+    """
+    clip = tmp_path / "src.mp4"
+    await ffmpeg.run("-f", "lavfi", "-i", "testsrc=duration=3:size=320x240:rate=30",
+                     "-f", "lavfi", "-i", "sine=frequency=440:duration=3",
+                     "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac",
+                     "-shortest", str(clip))
+    bgm = tmp_path / "bgm.wav"
+    await ffmpeg.run("-f", "lavfi", "-i", "sine=frequency=880:duration=10", str(bgm))
+    out = tmp_path / "out.mp4"
+    await ffmpeg.concat_plan([{"path": str(clip), "in_sec": 0, "out_sec": None}] * 2, [], out,
+                             resolution="480P", bgm_path=str(bgm), fast=True,
+                             bgm_opts={"volume": 1, "fade_in": 0, "fade_out": 0, **opts})
+    rms = await _rms_windows(out, 6)
+    before, after = rms[0], (rms[4] + rms[5]) / 2        # 配乐起点前 / 终点后：都只剩镜头原声
+    assert max(rms[1], rms[2], rms[3]) > before * 1.1, rms    # 1–4s 配乐叠加进来
+    assert 0.7 < after / before < 1.4, (rms, before, after)   # 修复前约为 2 倍
+
+
+async def _frame_rgb(path, t):
+    """取成片 t 时刻一帧（输出侧精确 seek），返回 (宽, 高, rgb24 原始像素)。"""
+    import asyncio
+
+    info = await ffmpeg.probe_info(path)
+    proc = await asyncio.create_subprocess_exec(
+        ffmpeg.ffmpeg_bin(), "-hide_banner", "-loglevel", "error", "-i", str(path), "-ss", f"{t:.3f}",
+        "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+    raw, _ = await proc.communicate()
+    assert len(raw) == info["width"] * info["height"] * 3, (len(raw), info)
+    return info["width"], info["height"], raw
+
+
+def _px(frame, fx, fy):
+    w, h, raw = frame
+    i = (int(h * fy) * w + int(w * fx)) * 3
+    return tuple(raw[i:i + 3])
+
+
+async def _color_clip(path, color):
+    await ffmpeg.run("-f", "lavfi", "-i", f"color={color}:size=320x240:rate=30:duration=2",
+                     "-c:v", "libx264", "-preset", "ultrafast", str(path))
+
+
+@pytest.mark.parametrize("effect,t,mode", [
+    ("fade", 1.5, "mix"),           # 叠化：中点整帧均匀混色
+    ("wipeleft", 1.5, "split"),     # 擦除/滑动：中点左右分属两个画面
+    ("slideleft", 1.5, "split"),
+    ("wiperight", 1.5, "split_rev"),
+    ("fadeblack", 1.25, "dark"),    # 黑场：前半段末整帧压到近黑
+    ("fadewhite", 1.25, "bright"),  # 白场：前半段末整帧提到近白
+    ("circleopen", 1.5, "circle"),  # 圆形展开：中心已是新画面，四角仍是旧画面
+    ("star", 1.5, "mix"),           # 未知样式：执行层回退叠化
+], ids=["fade", "wipeleft", "slideleft", "wiperight", "fadeblack", "fadewhite", "circleopen", "unknown"])
+async def test_concat_plan_effect_styles_integration(tmp_path, effect, t, mode):
+    """转场样式真实生效：纯红→纯蓝两镜、1s 转场，取转场中途一帧比对像素。"""
+    red, blue = tmp_path / "red.mp4", tmp_path / "blue.mp4"
+    await _color_clip(red, "red")
+    await _color_clip(blue, "blue")
+    clips = [{"path": str(red), "in_sec": 0, "out_sec": None}, {"path": str(blue), "in_sec": 0, "out_sec": None}]
+    out = tmp_path / "out.mp4"
+    await ffmpeg.concat_plan(clips, [{"after_idx": 0, "transition": "xfade", "fade_sec": 1, "effect": effect}],
+                             out, resolution="480P", fast=True)
+    assert abs((await ffmpeg.probe_info(out))["duration_sec"] - 3.0) < 0.2
+    f = await _frame_rgb(out, t)
+    l, r, c, k = _px(f, 0.12, 0.5), _px(f, 0.88, 0.5), _px(f, 0.5, 0.5), _px(f, 0.04, 0.05)
+    if mode == "mix":
+        assert max(abs(a - b) for a, b in zip(l, r)) < 40, (l, r)        # 整帧均匀
+        assert c[0] > 60 and c[2] > 60, c                                # 红蓝混合
+    elif mode in ("split", "split_rev"):
+        red_px, blue_px = (l, r) if mode == "split" else (r, l)
+        assert red_px[0] > 170 and red_px[2] < 80, red_px
+        assert blue_px[2] > 170 and blue_px[0] < 80, blue_px
+    elif mode == "dark":
+        assert max(max(l), max(r), max(c), max(k)) < 60, (l, r, c, k)
+    elif mode == "bright":
+        assert min(min(l), min(r), min(c), min(k)) > 230, (l, r, c, k)
+    else:
+        assert c[2] > 170 and c[0] < 80, c                                # 中心已切到新画面
+        assert k[0] > 170 and k[2] < 80, k                                # 四角仍是旧画面
+
+
+async def test_concat_plan_effect_whitelist_integration(tmp_path):
+    """白名单样式内置 ffmpeg 全部可执行：分批 5 镜 4 缝、每缝不同样式，成片时长按叠化扣减。"""
+    src = tmp_path / "gray.mp4"
+    await _color_clip(src, "gray")
+    names = sorted(ffmpeg.XFADE_EFFECTS)
+    for i in range(0, len(names), 4):
+        batch = names[i:i + 4]
+        out = tmp_path / f"fx_{i}.mp4"
+        await ffmpeg.concat_plan([{"path": str(src), "in_sec": 0, "out_sec": None}] * (len(batch) + 1),
+                                 [{"after_idx": j, "transition": "xfade", "fade_sec": 0.4, "effect": fx}
+                                  for j, fx in enumerate(batch)],
+                                 out, resolution="480P", fast=True)
+        assert abs((await ffmpeg.probe_info(out))["duration_sec"] - (2 * (len(batch) + 1) - 0.4 * len(batch))) < 0.3, batch
+
+
+async def test_concat_plan_silent_no_bgm_integration(tmp_path):
+    """全部镜头无原声且无配乐：合成不得因纯数字静音让响度归一发散而失败。"""
+    clip = tmp_path / "silent.mp4"
+    await ffmpeg.run("-f", "lavfi", "-i", "testsrc=duration=3:size=320x240:rate=30",
+                     "-f", "lavfi", "-i", "anullsrc=duration=3",
+                     "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac",
+                     "-shortest", str(clip))
+    out = tmp_path / "out.mp4"
+    await ffmpeg.concat_plan([{"path": str(clip), "in_sec": 0, "out_sec": None}] * 2, [], out,
+                             resolution="480P", fast=True)
+    info = await ffmpeg.probe_info(out)
+    assert abs(info["duration_sec"] - 6.0) < 0.2 and info["has_audio"], info
+    assert max(await _rms_windows(out, 6)) < 50                          # 噪声底仍听不见
+
+
+async def test_concat_plan_bgm_tracks_integration(tmp_path):
+    """多轨配乐：两条各占一段（不同音量），各自时段在响、互不覆盖。"""
+    clip = tmp_path / "src.mp4"
+    await ffmpeg.run("-f", "lavfi", "-i", "testsrc=duration=3:size=320x240:rate=30",
+                     "-f", "lavfi", "-i", "sine=frequency=440:duration=3",
+                     "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac",
+                     "-shortest", str(clip))
+    a, b = tmp_path / "a.wav", tmp_path / "b.wav"
+    await ffmpeg.run("-f", "lavfi", "-i", "sine=frequency=660:duration=10", str(a))
+    await ffmpeg.run("-f", "lavfi", "-i", "sine=frequency=1320:duration=10", str(b))
+    out = tmp_path / "out.mp4"
+    await ffmpeg.concat_plan([{"path": str(clip), "in_sec": 0, "out_sec": None}] * 2, [], out,
+                             resolution="480P", fast=True, bgm_tracks=[
+                                 {"path": str(a), "start": 1, "end": 4, "loop": True, "volume": 1},
+                                 {"path": str(b), "start": 4, "loop": True, "volume": 1}])
+    rms = await _rms_windows(out, 6)
+    assert min(rms[1], rms[2], rms[3]) > rms[0] * 1.1, rms            # 1–4s 第一条在响
+    assert min(rms[4], rms[5]) > rms[0] * 1.1, rms                    # 4–6s 第二条在响（未被第一条覆盖）
+
+
+async def test_concat_plan_bgm_tracks_overlap_integration(tmp_path):
+    """两条配乐重叠叠加：叠加段明显更响。
+
+    amix 自动归一会按输入路数缩放、把叠加段拉回单路响度；执行层关闭归一改用固定增益。
+    镜头原声静音便于比较：配乐甲全程、乙只占前 3s。
+    """
+    clip = tmp_path / "src.mp4"
+    await ffmpeg.run("-f", "lavfi", "-i", "testsrc=duration=3:size=320x240:rate=30",
+                     "-f", "lavfi", "-i", "anullsrc=duration=3",
+                     "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac",
+                     "-shortest", str(clip))
+    a, b = tmp_path / "a.wav", tmp_path / "b.wav"
+    await ffmpeg.run("-f", "lavfi", "-i", "sine=frequency=660:duration=10", str(a))
+    await ffmpeg.run("-f", "lavfi", "-i", "sine=frequency=1320:duration=10", str(b))
+    out = tmp_path / "out.mp4"
+    await ffmpeg.concat_plan([{"path": str(clip), "in_sec": 0, "out_sec": None}] * 2, [], out,
+                             resolution="480P", fast=True, bgm_tracks=[
+                                 {"path": str(a), "loop": True, "volume": 1},
+                                 {"path": str(b), "end": 3, "loop": True, "volume": 1}])
+    rms = await _rms_windows(out, 6)
+    both, single = sum(rms[:3]) / 3, sum(rms[3:]) / 3
+    assert both > single * 1.15, rms                                  # 自动归一时约为 0.94 倍
+
 
 
 async def test_burn_subtitles_integration(tmp_path):

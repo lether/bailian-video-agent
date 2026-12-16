@@ -15,7 +15,13 @@ from ..models import (
 from . import pipeline
 
 
+def _idx_list(xs: list) -> str:
+    """镜头序号列表的紧凑展示：长视频上百镜时只给数量，防挤掉后面的「下一步建议」（总长限 2000 字）。"""
+    return str(xs) if len(xs) <= 40 else f"共{len(xs)}镜({xs[0]}-{xs[-1]})"
+
+
 def render(db, project, session) -> str:
+    # ID 一律完整值：截断 ID 会诱导 LLM 拿前缀调工具报「不存在」
     lines = [f"# 进度档案（{time.strftime('%m-%d %H:%M')} 更新）"]
     last_user = db.scalars(
         select(Message).where(Message.session_id == session.id, Message.role == "user")
@@ -37,17 +43,18 @@ def render(db, project, session) -> str:
         pending_shots = [s.idx for s in shots if s.status != "done"]
         unreviewed = [s.idx for s in shots if s.chosen_asset_id
                       and jload(s.last_review_json, {}).get("pass") is not True]
-        lines.append(f"分镜 {sb.id[:8]} v{sb.version} [{sb.status}]: 完成镜头 {done or '无'}；未完成 {pending_shots or '无'}")
+        lines.append(f"分镜 {sb.id} v{sb.version} [{sb.status}]: 完成镜头 {_idx_list(done) if done else '无'}；"
+                     f"未完成 {_idx_list(pending_shots) if pending_shots else '无'}")
         composed = db.scalars(
             select(Asset).where(Asset.project_id == project.id, Asset.source == "composed")
         ).first()
-        lines.append("成片: " + (f"已合成 {composed.id[:8]}" if composed else "未合成"))
+        lines.append("成片: " + (f"已合成 {composed.id}" if composed else "未合成"))
 
     active = db.scalars(
         select(Task).where(Task.project_id == project.id, Task.status.not_in(TERMINAL))
     ).all()
     if active:
-        lines.append("在途任务: " + "; ".join(f"{t.id[:8]}({t.kind}/{t.status})" for t in active))
+        lines.append("在途任务: " + "; ".join(f"{t.id}({t.kind}/{t.status})" for t in active))
     st = pipeline.stage_of(db, project)
     lines.append(f"产线阶段: {st['stage']} {st['label']}")
     if session.status == "awaiting_confirmation":

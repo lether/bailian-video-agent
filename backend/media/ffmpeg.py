@@ -8,6 +8,9 @@ from __future__ import annotations
 import asyncio
 import re
 import shutil
+import tempfile
+import time
+import uuid
 from pathlib import Path
 
 
@@ -22,12 +25,21 @@ def ffmpeg_bin() -> str:
         return "ffmpeg"
 
 
-async def run(*args: str) -> str:
+RUN_TIMEOUT_SEC = 900      # 单条 ffmpeg 命令上限：卡死时终止并报错，避免合成任务永久挂起
+PROBE_TIMEOUT_SEC = 60
+
+
+async def run(*args: str, timeout: float = RUN_TIMEOUT_SEC) -> str:
     proc = await asyncio.create_subprocess_exec(
         ffmpeg_bin(), "-hide_banner", "-loglevel", "error", "-y", *args,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
     )
-    _, err = await proc.communicate()
+    try:
+        _, err = await asyncio.wait_for(proc.communicate(), timeout)
+    except asyncio.TimeoutError:
+        proc.kill()
+        await proc.wait()
+        raise RuntimeError(f"ffmpeg 超时（超过 {int(timeout)} 秒）已终止，输出: {args[-1]}")
     if proc.returncode != 0:
         raise RuntimeError(f"ffmpeg 失败: {err.decode(errors='ignore')[:500]}")
     return err.decode(errors="ignore")
@@ -39,7 +51,12 @@ async def probe_info(path: str | Path) -> dict:
         ffmpeg_bin(), "-hide_banner", "-i", str(path),
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
     )
-    _, err = await proc.communicate()
+    try:
+        _, err = await asyncio.wait_for(proc.communicate(), PROBE_TIMEOUT_SEC)
+    except asyncio.TimeoutError:
+        proc.kill()
+        await proc.wait()
+        raise RuntimeError(f"ffmpeg 探测超时: {path}")
     text = err.decode(errors="ignore")
     info: dict = {"duration_sec": 0.0, "width": None, "height": None, "has_audio": False}
     m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", text)
@@ -55,6 +72,30 @@ async def probe_info(path: str | Path) -> dict:
 
 async def probe_duration(path: str | Path) -> float:
     return (await probe_info(path))["duration_sec"]
+
+
+async def is_decodable(path: str | Path) -> bool:
+    """可解码探测：解 1 秒音视频，拦截损坏/截断/非媒体文件（只读头部不够，moov 可能在文件尾）。"""
+    try:
+        await run("-t", "1", "-i", str(path), "-f", "null", "-", timeout=PROBE_TIMEOUT_SEC)
+        return True
+    except (RuntimeError, OSError):
+        return False
+
+
+def _new_work_dir(base: Path) -> Path:
+    """每次合成独立的中间文件目录（用完即删）：并发合成互不覆盖 norm_*/plan_*/concat.txt；
+    顺带清理进程被杀后遗留超过一天的旧目录。"""
+    base.mkdir(parents=True, exist_ok=True)
+    for old in base.glob("job_*"):
+        try:
+            if time.time() - old.stat().st_mtime > 86400:
+                shutil.rmtree(old, ignore_errors=True)
+        except OSError:
+            pass
+    work = base / f"job_{uuid.uuid4().hex[:8]}"
+    work.mkdir(parents=True, exist_ok=True)
+    return work
 
 
 async def extract_frames(video_path: str | Path, out_dir: str | Path, n: int = 3) -> list[str]:
@@ -107,28 +148,28 @@ async def concat(clip_paths: list[str], out: str | Path, audio_path: str | None 
     """按顺序拼接（先归一再 concat），可选配乐与叠化转场。
 
     fade>0 时用 xfade 叠化（藏接缝跳变）；配乐统一响度归一（loudnorm）。
+    中间文件放每次合成独立的工作子目录，结束（含失败）即清理。
     """
-    work = Path(work_dir or Path(out).parent)
-    work.mkdir(parents=True, exist_ok=True)
-    normed = []
-    for i, c in enumerate(clip_paths):
-        n = work / f"norm_{i}.mp4"
-        await normalize(c, n, resolution)
-        normed.append(n)
-    if fade > 0 and len(normed) > 1:
-        await _concat_xfade(normed, out, fade, audio_path)
-    else:
-        listfile = work / "concat.txt"
-        listfile.write_text("".join(f"file '{p}'\n" for p in normed), encoding="utf-8")
-        args = ["-f", "concat", "-safe", "0", "-i", str(listfile)]
-        if audio_path:
-            args += ["-i", str(audio_path), "-map", "0:v", "-map", "1:a",
-                     "-af", "loudnorm=I=-16:TP=-1.5:LRA=11", "-shortest"]
-        args += ["-c:v", "copy"] + (["-c:a", "aac"] if audio_path else ["-an"]) + [str(out)]
-        await run(*args)
-        listfile.unlink(missing_ok=True)
-    for p in normed:
-        p.unlink(missing_ok=True)
+    work = _new_work_dir(Path(work_dir or Path(out).parent))
+    try:
+        normed = []
+        for i, c in enumerate(clip_paths):
+            n = work / f"norm_{i}.mp4"
+            await normalize(c, n, resolution)
+            normed.append(n)
+        if fade > 0 and len(normed) > 1:
+            await _concat_xfade(normed, out, fade, audio_path)
+        else:
+            listfile = work / "concat.txt"
+            listfile.write_text("".join(f"file '{p}'\n" for p in normed), encoding="utf-8")
+            args = ["-f", "concat", "-safe", "0", "-i", str(listfile)]
+            if audio_path:
+                args += ["-i", str(audio_path), "-map", "0:v", "-map", "1:a",
+                         "-af", "loudnorm=I=-16:TP=-1.5:LRA=11", "-shortest"]
+            args += ["-c:v", "copy"] + (["-c:a", "aac"] if audio_path else ["-an"]) + [str(out)]
+            await run(*args)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
     return str(out)
 
 
@@ -190,6 +231,19 @@ async def concat_plan(clips: list[dict], seams: list[dict], out: str | Path,
                       bgm_opts: dict | None = None,
                       work_dir: str | Path | None = None, fast: bool = False,
                       bgm_tracks: list[dict] | None = None):
+    """执行剪辑计划（参数说明见 _concat_plan_body）。中间文件放每次合成独立的工作子目录，结束（含失败）即清理。"""
+    work = _new_work_dir(Path(work_dir or Path(out).parent))
+    try:
+        return await _concat_plan_body(clips, seams, out, resolution, color_eq, bgm_path, jcut_sec,
+                                       bgm_opts, work, fast, bgm_tracks)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+async def _concat_plan_body(clips: list[dict], seams: list[dict], out: str | Path,
+                            resolution: str, color_eq: str, bgm_path: str | None, jcut_sec: float,
+                            bgm_opts: dict | None, work: Path, fast: bool,
+                            bgm_tracks: list[dict] | None) -> str:
     """执行剪辑计划：每镜 trim+统一调色；逐缝转场（cut 硬切、xfade 叠化类转场，样式见 effect）；
     声音保留各镜音轨，转场缝音频 acrossfade 提前 jcut_sec（J-cut 声音先铺），BGM 混音响度归一。
 
@@ -199,8 +253,6 @@ async def concat_plan(clips: list[dict], seams: list[dict], out: str | Path,
     bgm_tracks: [{path, ...同 bgm_opts}] 多条配乐叠加混音（优先于 bgm_path）。
     连续硬切缝先 concat 成组，组间 xfade（offset 逐组累计）。
     """
-    work = Path(work_dir or Path(out).parent)
-    work.mkdir(parents=True, exist_ok=True)
     normed = []
     for i, c in enumerate(clips):
         n = work / f"plan_{i}.mp4"
@@ -332,8 +384,6 @@ async def concat_plan(clips: list[dict], seams: list[dict], out: str | Path,
             "-c:v", "libx264", "-preset", "ultrafast" if fast else "fast", "-crf", "28" if fast else "20",
             "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(out)]
     await run(*args)
-    for p in normed:
-        p.unlink(missing_ok=True)
     return str(out)
 
 
@@ -368,11 +418,13 @@ async def burn_subtitles(src: str | Path, subs: list[dict], out: str | Path,
     info = await probe_info(src)
     size = max(20, int((info.get("height") or 720) / 22))
     out = Path(out)
+    # 字幕文本文件放独立临时目录（用完即删）：同名输出的并发烧录互不覆盖
+    tmp = Path(tempfile.mkdtemp(prefix="subs_", dir=out.parent))
     texts: list[Path] = []
     filters = []
     try:
         for s in subs:
-            tf = out.parent / f"sub_{len(texts)}_{out.stem}.txt"
+            tf = tmp / f"sub_{len(texts)}.txt"
             tf.write_text(str(s["text"]), encoding="utf-8")
             texts.append(tf)
             filters.append(
@@ -383,6 +435,5 @@ async def burn_subtitles(src: str | Path, subs: list[dict], out: str | Path,
                   "-c:v", "libx264", "-preset", "ultrafast" if fast else "fast", "-crf", "28" if fast else "20",
                   "-pix_fmt", "yuv420p", "-c:a", "copy", str(out))
     finally:
-        for tf in texts:
-            tf.unlink(missing_ok=True)
+        shutil.rmtree(tmp, ignore_errors=True)
     return str(out)

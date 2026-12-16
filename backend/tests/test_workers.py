@@ -2,14 +2,16 @@
 挂起穿透信封/resume 断点重入/暂停让位/计费归属。"""
 from __future__ import annotations
 
+import asyncio
 import json
 
 import pytest
 from sqlalchemy import select
 
+from backend import config
 from backend.harness import canon, guardrails, loop, workers
 from backend.harness.guardrails import ConfirmationRequired
-from backend.models import Asset, Event, Ledger, Message, Shot, Storyboard, jdump, jload
+from backend.models import Asset, Event, Ledger, Message, Shot, Storyboard, Task, jdump, jload
 from backend.providers import llm
 from backend.tools import registry
 
@@ -159,19 +161,221 @@ async def test_loop_worker_suspend_resume_reentry(db, project, session, monkeypa
     assert result["summary"] == "剪辑交接：两次合成尝试，产物见 artifacts"
 
 
-async def test_worker_pause_yield(db, project, session, monkeypatch):
-    """用户暂停：Worker 步边界立即让位，不再调用模型/提交生成。"""
-    async def fail_chat(messages, **kw):
-        raise AssertionError("暂停态不应再调用模型")
+_COST_CALL = {"id": "e1", "name": "estimate_cost",
+               "arguments": json.dumps({"items": [{"kind": "video", "duration": 2}]})}
 
-    monkeypatch.setattr(llm, "chat", fail_chat)
+
+async def test_worker_paused_at_start_keeps_working(db, project, session, monkeypatch):
+    """暂停态粘滞回归：用户点过停止/说过"先别生成"后又下达新指令，此时派发的 Worker
+    不再空转让位（旧实现每个 Worker 都立即 paused，新指令永远做不成）。生成工具从工具面移除，
+    估价/查状态等非生成类工作照常推进并正常交接。"""
+    seen_tools = []
+    calls = iter([{"text": "", "usage": {}, "tool_calls": [_COST_CALL]},
+                  {"text": "暂停期间已完成非生成类检查，交接", "tool_calls": [], "usage": {}}])
+
+    async def fake_chat(messages, **kw):
+        seen_tools.append([t["function"]["name"] for t in kw.get("tools") or []])
+        return next(calls)
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
     guardrails.set_paused(session.id)
     try:
-        r = await workers.run_worker(db, session, project, "gen-supervisor", "S6 逐镜生成")
-        assert r["paused"] is True and r["steps"] == 0
-        assert "暂停" in r["summary"]
+        r = await workers.run_worker(db, session, project, "gen-supervisor", "检查在途任务")
+        assert not r.get("paused") and not r.get("stopped")
+        assert r["steps"] == 2 and r["summary"] == "暂停期间已完成非生成类检查，交接"
+        assert "generate_video" not in seen_tools[0]        # 生成工具物理移除
+        assert {"estimate_cost", "task_status"} <= set(seen_tools[0])
+        assert "generate_image" not in seen_tools[0]
     finally:
         guardrails.clear_paused(session.id)
+
+
+async def test_worker_paused_generation_hard_block(db, project, session, monkeypatch):
+    """暂停态硬拦截：模型越过工具面仍调生成工具 → 结构化错误且不产生任务（不依赖模型自觉）。"""
+    calls = iter([{"text": "", "usage": {}, "tool_calls": [
+                      {"id": "g1", "name": "generate_video",
+                       "arguments": json.dumps({"prompt": "越界生成", "duration": 4})}]},
+                  {"text": "生成已停用，其余检查完成，交接", "tool_calls": [], "usage": {}}])
+
+    async def fake_chat(messages, **kw):
+        return next(calls)
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    guardrails.set_paused(session.id)
+    try:
+        r = await workers.run_worker(db, session, project, "gen-supervisor", "暂停后越界生成")
+        assert "暂停" in r["artifacts"][-1]["error"]
+        assert not db.scalars(select(Task).where(Task.project_id == project.id)).all()
+    finally:
+        guardrails.clear_paused(session.id)
+
+
+async def test_worker_pause_mid_run_yields(db, project, session, monkeypatch):
+    """运行中插话暂停：Worker 步边界立即让位，不再调模型/提交生成（交回 Supervisor 响应插话）。"""
+    calls = []
+
+    async def fake_chat(messages, **kw):
+        calls.append(1)
+        guardrails.set_paused(session.id)  # 模拟流式期间用户插话"先别生成"
+        return {"text": "", "usage": {}, "tool_calls": [_COST_CALL]}
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    try:
+        r = await workers.run_worker(db, session, project, "gen-supervisor", "S6 逐镜生成")
+        assert r["paused"] is True and r["steps"] == 1 and len(calls) == 1
+        assert "暂停" in r["summary"]
+        evs = db.scalars(select(Event).where(Event.session_id == session.id,
+                                             Event.type == "worker_done")).all()
+        assert jload(evs[-1].payload_json)["paused"] is True
+    finally:
+        guardrails.clear_paused(session.id)
+
+
+async def test_worker_llm_crash_closes_trace(db, project, session, monkeypatch):
+    """模型调用崩溃：结构化收尾并发 worker_done 闭合轨迹（运行记录里 worker_start 36 次、
+    worker_done 仅 34 次，崩溃的 Worker 轨迹永远挂着）；空消息异常回落类名，不产生 {"error": ""}。"""
+    async def boom(messages, **kw):
+        raise Exception()
+
+    monkeypatch.setattr(llm, "chat", boom)
+    r = await workers.run_worker(db, session, project, "storyboarder", "S4 切镜")
+    assert r["error"] == "Exception" and r["steps"] == 0
+    assert "模型调用失败" in r["summary"] and "重新派发" in r["summary"]
+    evs = db.scalars(select(Event).where(Event.session_id == session.id, Event.type == "worker_done")).all()
+    assert jload(evs[-1].payload_json)["error"] == "Exception"
+
+
+async def test_worker_repeated_failure_breaker(db, project, session, monkeypatch):
+    """重复失败熔断：同一调用（工具+参数）连续 3 次失败即提前交接，不耗尽步数"""
+    n = {"calls": 0}
+
+    async def fake_chat(messages, **kw):
+        n["calls"] += 1
+        return {"text": "", "usage": {}, "tool_calls": [
+            {"id": f"x{n['calls']}", "name": "storyboard_get", "arguments": "{}"}]}  # 项目无分镜 → 结构化错误
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    r = await workers.run_worker(db, session, project, "storyboarder", "反复读分镜")
+    assert n["calls"] == config.MAX_SAME_FAILURES == 3
+    assert r["repeated_failure"] is True and r["steps"] == 3
+    assert r["steps"] < workers.WORKERS["storyboarder"]["max_steps"]
+    assert "已连续 3 次失败" in r["summary"]
+
+
+async def test_worker_breaker_resets_on_new_call(db, project, session, monkeypatch):
+    """熔断只针对原样重试：换参数/换工具后重新计数，不误伤正常的多次失败后自纠。"""
+    calls = iter([{"text": "", "usage": {}, "tool_calls": [
+                      {"id": f"x{i}", "name": "storyboard_get", "arguments": json.dumps({"storyboard_id": f"sb{i}"})}]}
+                  for i in range(4)]
+                 + [{"text": "换参数后完成，交接", "tool_calls": [], "usage": {}}])
+
+    async def fake_chat(messages, **kw):
+        return next(calls)
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    r = await workers.run_worker(db, session, project, "storyboarder", "逐个查分镜")
+    assert r["steps"] == 5 and not r.get("repeated_failure")
+    assert r["summary"] == "换参数后完成，交接"
+
+
+async def test_worker_interrupts_hung_llm(db, project, session, monkeypatch):
+    """模型挂起不吐字：运行中插话暂停与停止都能即时让位，不等读超时。"""
+    async def run_and_interrupt(trigger):
+        entered = asyncio.Event()
+
+        async def hung_chat(messages, **kw):
+            entered.set()
+            await asyncio.sleep(30)  # 模型卡死：始终不返回
+
+        monkeypatch.setattr(llm, "chat", hung_chat)
+        task = asyncio.ensure_future(workers.run_worker(db, session, project, "story-writer", "写故事"))
+        await asyncio.wait_for(entered.wait(), 2)
+        trigger()
+        return await asyncio.wait_for(task, 3)
+
+    r = await run_and_interrupt(lambda: guardrails.set_paused(session.id))
+    assert r["paused"] is True and r["steps"] == 0 and not r.get("stopped")
+    guardrails.clear_paused(session.id)
+    r = await run_and_interrupt(lambda: guardrails.request_stop(session.id))
+    assert r["stopped"] is True and r["steps"] == 0
+    guardrails.clear_stop(session.id)
+
+
+async def test_worker_stop_interrupts_hung_review(db, project, session, monkeypatch):
+    """工具内的模型调用（核查）挂起时点停止：Worker 即时让位，不记为工具错误。"""
+    from backend.tools import review
+    a = Asset(project_id=project.id, kind="video", source="generated", path="/nonexistent.mp4")
+    db.add(a)
+    db.flush()
+    entered = asyncio.Event()
+
+    async def frame(*args, **kw):
+        return "/nonexistent-frame.jpg"
+
+    monkeypatch.setattr(review.ffmpeg, "extract_edge_frame", frame)
+    monkeypatch.setattr(review.ffmpeg, "extract_frames", frame)
+    monkeypatch.setattr(review, "_frame_content", lambda paths: [])
+
+    async def fake_chat(messages, tools=None, on_token=None, **kw):
+        if tools:  # Worker 自己的模型调用（带工具面）：派发核查工具
+            return {"text": "", "tool_calls": [{"id": "rv1", "name": "review_video",
+                    "arguments": json.dumps({"asset_id": a.id, "requirement": "测试画面"})}],
+                    "usage": {}}
+        entered.set()         # 核查工具内的视觉模型调用：挂起
+        await asyncio.sleep(30)
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    task = asyncio.ensure_future(workers.run_worker(db, session, project, "reviewer", "核查镜头"))
+    await asyncio.wait_for(entered.wait(), 2)
+    guardrails.request_stop(session.id)
+    r = await asyncio.wait_for(task, 3)
+    assert r["stopped"] is True and r["steps"] == 1
+    assert not [x for x in r["artifacts"] if x.get("error")]  # 中断不记为工具错误
+    guardrails.clear_stop(session.id)
+
+
+async def test_storyboard_gate_approval_confirms_storyboard(db, project, session, fake_provider, monkeypatch):
+    """「分镜未确认」闸口：同意 = 确认整份分镜并开始生成（confirmed + canon 留痕），
+    后续镜头不再重复弹同一闸口（旧实现只放行当次调用，每生成一镜都要再确认一次）。"""
+    sb = Storyboard(project_id=project.id, version=1, status="draft", spec_json=jdump({"style": "电影感"}))
+    db.add(sb)
+    db.flush()
+    db.add(Shot(storyboard_id=sb.id, idx=0, prompt="海边日落，镜头缓慢推近", optimized=True))
+    db.flush()
+
+    async def fake_chat(messages, **kw):
+        n_tools = sum(1 for m in messages if m["role"] == "tool")
+        if messages[0]["content"].startswith("[Worker:gen-supervisor]"):
+            if n_tools == 0:
+                return {"text": "", "usage": {}, "tool_calls": [
+                    {"id": "g1", "name": "generate_video", "arguments": json.dumps({"shot_id": shot.id})}]}
+            return {"text": "镜 0 已提交生成，交接", "tool_calls": [], "usage": {}}
+        if n_tools == 0:
+            return {"text": "", "usage": {}, "tool_calls": [
+                {"id": "d1", "name": "dispatch_worker",
+                 "arguments": json.dumps({"role": "gen-supervisor", "task": "S6 生成镜 0"})}]}
+        return {"text": "已开始生成镜 0", "tool_calls": [], "usage": {}}
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    shot = db.scalars(select(Shot).where(Shot.storyboard_id == sb.id)).first()
+    await loop.run_turn(db, session.id, "开始生成")
+    assert session.status == "awaiting_confirmation"
+    pending = jload(session.pending_json)
+    assert pending["reason"] == "storyboard" and pending["detail"]["storyboard_id"] == sb.id
+    assert "确认整份分镜" in pending["detail"]["message"]
+    assert db.get(Storyboard, sb.id).status == "draft"       # 未同意前不越权确认
+
+    await loop.resume(db, session.id, True)
+    assert session.status == "idle"
+    db.expire_all()
+    assert db.get(Storyboard, sb.id).status == "confirmed"    # 同意即确认分镜
+    assert "S4 分镜 v1 确认：1镜" in project.canon_json      # 用户确认点留痕
+    tasks = db.scalars(select(Task).where(Task.project_id == project.id, Task.shot_id == shot.id)).all()
+    assert len(tasks) == 1                                    # 本次生成已放行
+    # 下一镜生成不再触发同一闸口
+    r = await registry.dispatch(db, session, {"id": "g2", "name": "generate_video",
+                                              "arguments": json.dumps({"shot_id": shot.id})})
+    assert r.get("task_id"), r
 
 
 async def test_worker_streams_tokens(db, project, session, monkeypatch):
@@ -228,58 +432,18 @@ async def test_ledger_worker_role(db, project, session, fake_provider):
     assert any(jload(l.spec_json).get("worker_role") == "gen-supervisor" for l in led)
 
 
-async def test_parallel_readonly_fanout(db, project, session, monkeypatch):
-    """tasks[] 并行扇出：各 Worker 隔离上下文并行执行，计费工具从工具面移除。"""
-    seen_tools = {}
-
-    async def fake_chat(messages, **kw):
-        role = messages[0]["content"].split("[Worker:")[1].split("]")[0]
-        seen_tools[role] = [t["function"]["name"] for t in kw.get("tools") or []]
-        assert len(messages) == 2  # 各自一次性上下文，互不串扰
-        return {"text": f"{role} 只读核查完成", "tool_calls": [], "usage": {}}
-
-    monkeypatch.setattr(llm, "chat", fake_chat)
+async def test_dispatch_no_parallel_entry(db, project, session):
+    """并行扇出入口已移除：只接受单任务 role + task，tasks 不再能派发出任何 Worker。"""
+    schema = registry.openai_schemas(["dispatch_worker"])[0]["function"]
+    assert "tasks" not in schema["parameters"]["properties"]
     r = await registry.dispatch(db, session, {
         "id": "p1", "name": "dispatch_worker",
         "arguments": json.dumps({"tasks": [
-            {"role": "reviewer", "task": "核查镜1产物"},
-            {"role": "editor", "task": "检查剪辑计划"},
-        ]}),
+            {"role": "editor", "task": "只读检查"}, {"role": "reviewer", "task": "核查"}]}),
     })
-    assert r["parallel"] is True
-    assert {x["role"] for x in r["results"]} == {"reviewer", "editor"}
-    assert set(seen_tools) == {"reviewer", "editor"}
-    for tools in seen_tools.values():
-        assert not (set(tools) & workers.BILLING_TOOLS)
-
-
-async def test_parallel_billing_hard_block(db, project, session, monkeypatch):
-    """并行只读硬拦截：模型越界调计费工具 → 结构化错误，不产生任务。"""
-    from backend.models import Task
-    calls = iter([
-        {"text": "", "usage": {}, "tool_calls": [
-            {"id": "b1", "name": "generate_video",
-             "arguments": json.dumps({"prompt": "越界生成", "duration": 4})}]},
-        {"text": "交回 Supervisor 串行派发", "tool_calls": [], "usage": {}},
-    ])
-
-    async def fake_chat(messages, **kw):
-        return next(calls)
-
-    monkeypatch.setattr(llm, "chat", fake_chat)
-    r = await workers.run_worker(db, session, project, "gen-supervisor", "核查", readonly=True)
-    assert "拦截" in r["artifacts"][-1]["error"]
-    assert not db.scalars(select(Task).where(Task.project_id == project.id)).all()
-
-
-async def test_parallel_limit(db, session):
-    """扇出上限：>3 项拒绝，控制并发成本。"""
-    r = await registry.dispatch(db, session, {
-        "id": "p2", "name": "dispatch_worker",
-        "arguments": json.dumps({"tasks": [
-            {"role": "editor", "task": f"只读检查{i}"} for i in range(4)]}),
-    })
-    assert "超限" in r["error"]
+    assert r.get("error") and not r.get("parallel")
+    assert not db.scalars(select(Event).where(Event.session_id == session.id,
+                                               Event.type == "worker_start")).all()
 
 
 async def test_canon_truncation_protects_identity(db, project):

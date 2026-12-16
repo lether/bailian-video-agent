@@ -7,7 +7,7 @@ import logging
 
 from .. import config
 from ..models import Message, Project, Session, jdump, jload
-from ..providers import llm
+from ..providers import errors, llm
 from . import context, events, progress
 from . import guardrails, pipeline, workers
 from .guardrails import ConfirmationRequired, TurnStopped
@@ -20,6 +20,12 @@ _auto_wakes: dict[str, int] = {}
 # 运行中插话队列（进程内）：消息已落库，步边界消费时重建上下文优先响应
 _interrupts: dict[str, list[str]] = {}
 _bg_tasks: set = set()  # 强引用：asyncio 只弱引用任务，不持有会被 GC 静默回收（自动唤醒凭空消失）
+
+# 忙时（运行中/待确认）错过的任务终态唤醒：回合结束置空闲时补发。
+# 旧实现直接丢弃且无补偿——终态通知丢失后产线静默停摆，直到用户手动催促。
+_missed_wakes: dict[str, str] = {}
+# 连续自动唤醒达上限的提示只发一次（用户发言/确认后重置）
+_cap_notified: set[str] = set()
 
 
 def queue_interrupt(session_id: str, text: str):
@@ -39,11 +45,53 @@ def _truncate(s: str) -> str:
     return s[:config.TOOL_RESULT_CHARS] + "...(上下文截断，全文已落消息库可恢复)"
 
 
+def _finalize_stop(db, session, project, partial=()):
+    """用户停止的统一收尾：清旗标、置暂停、会话回空闲；已生成的内容保留不丢。"""
+    guardrails.clear_stop(session.id)
+    guardrails.set_paused(session.id)  # 停止即暂停：防任务终态自动唤醒违背用户意图续跑
+    session.paused = 1  # 暂停态落库：服务重启后仍生效，说「继续」解除
+    _interrupts.pop(session.id, None)  # 丢弃排队插话：停止后不再自动续跑
+    _missed_wakes.pop(session.id, None)  # 忙时错过的系统唤醒同样作废：停止即暂停
+    session.status = "idle"
+    text = "".join(partial)
+    note = "[已停止] 本轮已按你的要求停止。在途生成任务不受影响（平台侧继续完成并归档），说「继续」可恢复推进。"
+    text = (text + "\n\n" + note) if text else note
+    _save_message(db, session.id, "assistant", {"text": text})
+    events.emit(db, session.id, "message_done", {"text": text, "stopped": True})
+    progress.update(db, project, session)
+
+
+def _finalize_crash(db, session_id: str, exc: BaseException):
+    """回合意外异常的统一收尾：回滚未完成事务，会话回空闲，报错与恢复方式落进消息。
+
+    旧实现只兜住了模型调用失败：上下文构建 / 工具结果落库 / 压缩等环节抛错会让会话
+    永久停在 running——前端按运行中渲染，新消息只会进插话队列，只能重启进程才能恢复。
+    """
+    log.error("会话 %s 回合意外中断", session_id, exc_info=exc)
+    db.rollback()
+    session = db.get(Session, session_id)
+    if session is None or session.status != "running":
+        return  # 期间已按停止/闸口挂起收尾落库：不重复处理
+    guardrails.clear_stop(session_id)
+    _interrupts.pop(session.id, None)  # 未消费的插话已落消息库（重建上下文可见），不遗留到下一轮
+    session.status = "idle"
+    guardrails.sync_session_paused(session)
+    text = (f"[系统异常] 本轮执行中断（{errors.error_text(exc)}），已完成的进展已保存。"
+            "说「继续」可从中断处恢复推进。")
+    _save_message(db, session.id, "assistant", {"text": text})
+    events.emit(db, session.id, "message_done", {"text": text, "error": True})
+    project = db.get(Project, session.project_id)
+    if project is not None:
+        progress.update(db, project, session)
+    _reschedule_missed(session_id)
+
+
 async def run_turn(db, session_id: str, user_text: str, system_event: bool = False,
                    pre_saved: bool = False):
     session = db.get(Session, session_id)
     if session is None:
         raise KeyError(f"会话不存在: {session_id}")
+    guardrails.adopt_paused(session.id, bool(session.paused))  # 进程内首次接触：以库中暂停态为准
     if not pre_saved:
         if session.status == "running":
             # 并发连发/插话竞态：落库+排队交给运行中回合步边界消费，不另起新回合丢消息
@@ -54,6 +102,7 @@ async def run_turn(db, session_id: str, user_text: str, system_event: bool = Fal
             events.emit(db, session_id, "user_message", {"text": user_text, "system_event": system_event})
             if not system_event:
                 queue_interrupt(session_id, user_text)
+                guardrails.sync_session_paused(session)  # 插话中的暂停/恢复意图同步落库
             return
         if session.status == "awaiting_confirmation":
             raise RuntimeError("会话有待确认事项，请先调用确认接口")
@@ -61,8 +110,11 @@ async def run_turn(db, session_id: str, user_text: str, system_event: bool = Fal
     session.status = "running"
     if not system_event:
         _auto_wakes.pop(session_id, None)  # 真实用户发言重置唤醒计数
+        _cap_notified.discard(session_id)
+        _missed_wakes.pop(session_id, None)  # 用户已亲自介入：忙时错过的系统事件唤醒作废
         guardrails.clear_stop(session_id)  # 新发言即新意图：解除上次停止旗标
         guardrails.apply_user_intent(session_id, user_text)  # 暂停/恢复意图确定性生效
+        guardrails.sync_session_paused(session)  # 暂停态落库：重启后仍生效
     if not pre_saved:
         content = {"text": user_text}
         if system_event:
@@ -70,9 +122,15 @@ async def run_turn(db, session_id: str, user_text: str, system_event: bool = Fal
         _save_message(db, session_id, "user", content)
         events.emit(db, session_id, "user_message", {"text": user_text, "system_event": system_event})
     db.commit()  # 进入长 LLM await（压缩/推理）前释放写事务：pre_saved 路径无 emit，需显式提交
-    await context.maybe_compress(db, session)
-    messages = context.build(db, session, project)
-    await _continue(db, session, project, messages)
+    try:
+        await context.maybe_compress(db, session)
+        messages = context.build(db, session, project)
+        await _continue(db, session, project, messages)
+    except TurnStopped:
+        _finalize_stop(db, session, project)  # 开场压缩被停止中断：同样收尾，会话不卡在 running
+    except Exception as e:
+        # 回合任意环节的意外异常（上下文构建/落库/压缩）：统一收尾，会话不卡在 running
+        _finalize_crash(db, session_id, e)
 
 
 def schedule_auto_wake(session_id: str, text: str):
@@ -81,26 +139,36 @@ def schedule_auto_wake(session_id: str, text: str):
         return
     if _auto_wakes.get(session_id, 0) >= config.MAX_AUTO_WAKES:
         log.warning("会话 %s 连续自动唤醒达上限，等待用户输入", session_id)
+        _notify_wake_cap(session_id)  # 不只写日志：达上限即产线停摆，必须让用户知情
         return
 
     async def runner():
         from ..db import session_scope
         try:
+            hit_cap = False
             with session_scope() as db:
                 s = db.get(Session, session_id)
-                if s is None or s.status != "idle":
-                    return  # 运行中/待确认：不打断，状态里的任务信息已可见
-                if guardrails.is_paused(session_id) or guardrails.stop_requested(session_id):
+                if s is None:
+                    return
+                if s.status != "idle":
+                    # 运行中/待确认：不打断（状态里的任务信息已可见）；暂存等回合结束置空闲时补发
+                    _missed_wakes[session_id] = text
+                    return
+                if guardrails.is_paused(session_id) or s.paused or guardrails.stop_requested(session_id):
                     return  # 用户已要求暂停/停止：不自动续跑，等用户明确恢复
                 if _auto_wakes.get(session_id, 0) >= config.MAX_AUTO_WAKES:
-                    return
-                _auto_wakes[session_id] = _auto_wakes.get(session_id, 0) + 1
-                pending = _interrupts.pop(session_id, None)
-                if pending:
-                    # 插话已落库但上一轮恰好结束：以最新指令续跑（不重复落库）
-                    await run_turn(db, session_id, pending[-1], pre_saved=True)
+                    hit_cap = True  # 调度与执行之间又触顶：出会话后提示用户
                 else:
-                    await run_turn(db, session_id, text, system_event=True)
+                    _auto_wakes[session_id] = _auto_wakes.get(session_id, 0) + 1
+                    pending = _interrupts.pop(session_id, None)
+                    if pending:
+                        # 插话已落库但上一轮恰好结束：以最新指令续跑（不重复落库）
+                        await run_turn(db, session_id, pending[-1], pre_saved=True)
+                    else:
+                        await run_turn(db, session_id, text, system_event=True)
+                    return
+            if hit_cap:
+                _notify_wake_cap(session_id)
         except Exception:
             log.exception("自动唤醒执行失败")
 
@@ -109,10 +177,43 @@ def schedule_auto_wake(session_id: str, text: str):
     task.add_done_callback(_bg_tasks.discard)
 
 
+def _reschedule_missed(session_id: str):
+    """回合结束置空闲：补发忙时错过的任务终态唤醒（已提交的任务完成后产线才能接上）。"""
+    text = _missed_wakes.pop(session_id, None)
+    if text:
+        schedule_auto_wake(session_id, text)
+
+
+def _notify_wake_cap(session_id: str):
+    """连续自动唤醒达上限：向会话落一条提示（只发一次），不让产线静默停摆。"""
+    if session_id in _cap_notified:
+        return
+    from ..db import session_scope
+    note = (f"[自动续跑已达上限] 任务完成后已连续自动推进 {config.MAX_AUTO_WAKES} 轮，"
+            "系统不再自动续跑，先停在这里。说「继续」我会接着推进。")
+    try:
+        with session_scope() as db:
+            s = db.get(Session, session_id)
+            if s is None:
+                return
+            _cap_notified.add(session_id)
+            if s.status == "idle":
+                db.add(Message(session_id=session_id, role="assistant", content_json=jdump({"text": note})))
+                events.emit(db, session_id, "message_done", {"text": note, "wake_cap": True})
+            else:
+                # 运行中/待确认：作为系统事件注入，让 Supervisor 收尾时向用户交代进展与待办
+                sys_text = "[系统事件] " + note
+                db.add(Message(session_id=session_id, role="user",
+                               content_json=jdump({"text": sys_text, "system_event": True})))
+                events.emit(db, session_id, "user_message", {"text": sys_text, "system_event": True})
+                if s.status == "running":
+                    _interrupts.setdefault(session_id, []).append(sys_text)
+    except Exception:
+        log.exception("自动唤醒上限提示落库失败")
+
+
 async def resume(db, session_id: str, approved: bool):
     """闸口确认后续跑：执行/拒绝挂起的工具调用，然后继续 Loop。"""
-    from ..tools import registry
-
     session = db.get(Session, session_id)
     if session is None or session.status != "awaiting_confirmation":
         raise RuntimeError("会话没有待确认事项")
@@ -122,8 +223,30 @@ async def resume(db, session_id: str, approved: bool):
     session.pending_json = ""
     session.status = "running"
     _auto_wakes.pop(session_id, None)  # 用户确认动作重置唤醒计数
+    _cap_notified.discard(session_id)
+    _missed_wakes.pop(session_id, None)
     guardrails.clear_paused(session_id)  # 确认即同意推进：解除暂停态
+    session.paused = 0
     events.emit(db, session_id, "confirmation_resolved", {"approved": approved, "call": call["name"]})
+    try:
+        await _resume_pending(db, session, project, pending, approved)
+    except TurnStopped:
+        _finalize_stop(db, session, project)  # 确认后的执行被停止中断
+    except Exception as e:
+        _finalize_crash(db, session_id, e)  # 挂起调用的执行/续跑意外异常：会话不卡在 running
+
+
+async def _resume_pending(db, session, project, pending: dict, approved: bool):
+    """执行挂起的那次调用并把结果交回 Loop；停止与意外异常由 resume 统一收尾。"""
+    from ..tools import registry
+
+    session_id = session.id
+    call = pending["call"]
+    if approved and pending.get("reason") == "storyboard":
+        # 「分镜未确认」闸口同意 = 用户确认该分镜并开始生成：落 confirmed + canon 决策留痕。
+        # 旧实现只放行当次调用，下一镜生成会再次弹同一闸口（同意后仍反复确认）。
+        from ..tools import storyboard
+        storyboard.confirm_storyboard(db, project, (pending.get("detail") or {}).get("storyboard_id"))
 
     worker_env = pending.get("worker")
     if worker_env:
@@ -144,13 +267,15 @@ async def resume(db, session_id: str, approved: bool):
             })
             progress.update(db, project, session)
             return
+        except TurnStopped:
+            raise  # Worker 内模型调用被停止中断：不记为工具错误，交给 resume 收尾
         except Exception as e:
-            result = {"error": str(e)}
+            result = {"error": errors.error_text(e)}
     elif approved:
         try:
             result = await registry.dispatch(db, session, call, confirm_override=True)
-        except Exception as e:
-            result = {"error": str(e)}
+        except Exception as e:  # TurnStopped 不在此捕获：交给 resume 统一停止收尾
+            result = {"error": errors.error_text(e)}
     else:
         result = {"rejected": True, "message": "用户拒绝了本次执行。请调整方案（降低成本/换档位）或询问用户意向，不要原样重试。"}
     result_full = json.dumps(result, ensure_ascii=False)
@@ -167,6 +292,8 @@ async def _continue(db, session, project, messages: list[dict]):
     from ..tools import registry
 
     partial: list[str] = []  # 流式部分文本：停止时保留已生成内容不丢
+    fail_key = None           # 重复失败熔断：上一失败调用的（工具名, 参数）
+    fail_count = 0
 
     async def on_token(t: str):
         if guardrails.stop_requested(session.id):
@@ -175,16 +302,7 @@ async def _continue(db, session, project, messages: list[dict]):
         events.push(session.id, "agent_token", {"text": t})
 
     def finalize_stop():
-        guardrails.clear_stop(session.id)
-        guardrails.set_paused(session.id)  # 停止即暂停：防任务终态自动唤醒违背用户意图续跑
-        _interrupts.pop(session.id, None)  # 丢弃排队插话：停止后不再自动续跑
-        session.status = "idle"
-        text = "".join(partial)
-        note = "[已停止] 本轮已按你的要求停止。在途生成任务不受影响（平台侧继续完成并归档），说「继续」可恢复推进。"
-        text = (text + "\n\n" + note) if text else note
-        _save_message(db, session.id, "assistant", {"text": text})
-        events.emit(db, session.id, "message_done", {"text": text, "stopped": True})
-        progress.update(db, project, session)
+        _finalize_stop(db, session, project, partial)
 
     for _step in range(config.MAX_STEPS):
         if guardrails.stop_requested(session.id):
@@ -193,7 +311,11 @@ async def _continue(db, session, project, messages: list[dict]):
         if context._est_tokens(messages) > config.CONTEXT_TOKEN_LIMIT:
             # 回合中途压缩（对标 auto-compact）：长工具回合步边界超阈值即压旧消息并重建上下文，
             # 消息已全部落库故重建无损；水位线推进后旧历史移出窗口；无可压旧消息则不重建，防空转
-            info = await context.maybe_compress(db, session, force=True)
+            try:
+                info = await context.maybe_compress(db, session, force=True)
+            except TurnStopped:
+                finalize_stop()  # 回合中途压缩被停止中断
+                return
             if info:
                 messages = context.build(db, session, project)
                 events.emit(db, session.id, "context_compacted",
@@ -205,18 +327,25 @@ async def _continue(db, session, project, messages: list[dict]):
         names = None if pipeline.mode_of(db, project) == "direct" else workers.SUPERVISOR_TOOLS
         schemas = registry.openai_schemas(names)
         try:
-            resp = await llm.chat(messages, tools=schemas, on_token=on_token)
+            # 模型挂起不吐字时停止也能即时中断（巡检取消请求），见 guardrails.chat_guarded
+            resp = await guardrails.chat_guarded(
+                session.id, llm.chat(messages, tools=schemas, on_token=on_token))
         except TurnStopped:
             finalize_stop()
             return
         except Exception as e:
             log.exception("LLM 调用失败")
+            err = f"[模型调用失败] {errors.error_text(e)}"
             session.status = "idle"
-            _save_message(db, session.id, "assistant", {"text": f"[模型调用失败] {e}"})
-            events.emit(db, session.id, "message_done", {"text": f"[模型调用失败] {e}", "error": True})
+            _save_message(db, session.id, "assistant", {"text": err})
+            events.emit(db, session.id, "message_done", {"text": err, "error": True})
             progress.update(db, project, session)
             return
 
+        if resp.get("truncated") and not resp["tool_calls"]:
+            # 纯文本回复被单次输出长度上限截断：明示可让它接着写，不把半截内容当成完整回复
+            resp["text"] = (resp["text"] or "") + (
+                "\n\n[系统提示] 以上回复因达到单次输出长度上限被截断，说「继续」可让我接着写。")
         # token 监控：累计会话用量与缓存命中，超预算线告警
         context.track_usage(session, resp.get("usage"))
         if session.tokens_used > config.SESSION_TOKEN_BUDGET:
@@ -243,7 +372,11 @@ async def _continue(db, session, project, messages: list[dict]):
                 events.emit(db, session.id, "tool_call", {
                     "id": call["id"], "name": call["name"], "arguments": call["arguments"][:1000],
                 })
-                if i > 0:
+                if resp.get("truncated"):
+                    # 输出被长度上限截断：工具参数多半不完整，不派发；提示模型减小单次输出规模
+                    result = {"error": "本次输出达到单次长度上限被截断，工具参数不完整，未执行。"
+                                       "请减小单次输出规模（一次只提交一个镜头或一小段内容），分多次完成。"}
+                elif i > 0:
                     # 单步单调用约束（6.5）：多余调用结构化顺延，不并行执行副作用
                     result = {"error": "单步单调用约束：本调用被顺延，请在下一步重新发起（每步只执行一个工具）。"}
                 else:
@@ -263,9 +396,13 @@ async def _continue(db, session, project, messages: list[dict]):
                         })
                         progress.update(db, project, session)
                         return
+                    except TurnStopped:
+                        # 工具内模型调用（核查/拉片）被停止中断：同步收尾，不记为工具错误
+                        finalize_stop()
+                        return
                     except Exception as e:
                         log.exception("工具 %s 执行失败", call["name"])
-                        result = {"error": str(e)}
+                        result = {"error": errors.error_text(e)}
                 result_full = json.dumps(result, ensure_ascii=False)
                 _save_message(db, session.id, "tool", {
                     "tool_call_id": call["id"], "name": call["name"], "result": result_full,
@@ -275,6 +412,22 @@ async def _continue(db, session, project, messages: list[dict]):
                 events.emit(db, session.id, "tool_result", {
                     "name": call["name"], "result": result_str[:500],
                 })
+                # 重复失败熔断：同一调用（工具+参数）连续失败达阈值即结束回合并向用户说明。
+                # 否则模型会原样重试直到步数耗尽（运行记录里旧架构曾连续 24 次）。
+                if guardrails.call_failed(result):
+                    fail_count = fail_count + 1 if (call["name"], call["arguments"]) == fail_key else 1
+                    fail_key = (call["name"], call["arguments"])
+                    if fail_count >= config.MAX_SAME_FAILURES:
+                        session.status = "idle"
+                        text = (f"同一操作（{call['name']}）已连续 {fail_count} 次失败，我先停下，不再重复尝试。"
+                                f"最近一次的错误：{guardrails.failure_text(result)[:200]}。"
+                                "请告诉我怎么调整，或换个方向。")
+                        _save_message(db, session.id, "assistant", {"text": text})
+                        events.emit(db, session.id, "message_done", {"text": text, "repeated_failure": True})
+                        progress.update(db, project, session)
+                        return
+                else:
+                    fail_key, fail_count = None, 0
                 if isinstance(result, dict) and result.get("stopped"):
                     finalize_stop()  # Worker 内层响应停止：外层同步收尾
                     return
@@ -287,6 +440,7 @@ async def _continue(db, session, project, messages: list[dict]):
             _save_message(db, session.id, "assistant", {"text": resp["text"]})
             events.emit(db, session.id, "message_done", {"text": resp["text"]})
             progress.update(db, project, session)
+            _reschedule_missed(session.id)  # 回合期间到达的终态通知：现在空闲了，补发
             return
 
     # 步数耗尽：交代进展，不静默
@@ -295,3 +449,4 @@ async def _continue(db, session, project, messages: list[dict]):
     _save_message(db, session.id, "assistant", {"text": text})
     events.emit(db, session.id, "message_done", {"text": text, "steps_exhausted": True})
     progress.update(db, project, session)
+    _reschedule_missed(session.id)

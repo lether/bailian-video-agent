@@ -54,9 +54,10 @@ async def test_full_lifecycle(db, project, fake_provider):
     asset = db.get(Asset, t.result_asset_id)
     assert asset is not None and asset.source == "generated"
     db.refresh(project)
-    assert project.spent_cents == 330   # 先落盘再记账
+    # 先落盘再记账；记账按单价表（720P 60分/秒 × 5秒 = 300），预估 330 含 10% 余量、不进账本
+    assert t.cost_est_cents == 330 and project.spent_cents == 300
     led = db.query(Ledger).filter(Ledger.task_id == tid).first()
-    assert led.actual_cents == 330
+    assert led.actual_cents == 300 and led.est_cents == 330
 
 
 async def test_recovery_never_resubmits(db, project, fake_provider):

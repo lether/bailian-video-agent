@@ -43,7 +43,7 @@
         </button>
       </div>
       <div class="top-right">
-        <span class="saved" id="budget-pill" title="已花费（点击查看花费账本）">
+        <span class="saved" id="budget-pill" title="已花费：按单价表记账，实际扣费以百炼账单为准（点击查看花费账本）">
           <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M4 12.5 9.5 18 20 6" /></svg>
           <span id="budget-text">本地已保存</span>
         </span>
@@ -217,6 +217,10 @@
           <select id="session-select" class="session-select" title="切换会话"></select>
         </div>
         <div class="chat-body" id="chat-body"></div>
+        <div class="pause-banner hidden" id="pause-banner">
+          <span>生成已暂停：改稿、查阅等照常进行，图片和视频不会生成</span>
+          <button class="gbtn pri" id="btn-resume" title="解除暂停并继续推进产线（等同发送「继续」）">恢复生成</button>
+        </div>
         <div class="chat-input">
           <textarea id="input" rows="1" title="Enter 发送 · Shift+Enter 换行" placeholder="输入想法，Agent 会推进产线并把中间产物写入左侧工作区"></textarea>
           <div class="ci-foot">
@@ -233,7 +237,7 @@
               Skills
             </button>
             <span class="spacer"></span>
-            <button class="stop hidden" id="btn-stop" title="停止生成：即时中断，在途任务继续归档，说「继续」可恢复">■</button>
+            <button class="stop hidden" id="btn-stop" title="停止生成：即时中断，在途任务继续归档；停止后进入暂停态，说「继续」或点「恢复生成」可恢复">■</button>
             <button class="send" id="btn-send" title="发送">↵</button>
           </div>
           <div class="ctx-pop hidden" id="ctx-pop">

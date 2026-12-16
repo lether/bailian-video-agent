@@ -11,8 +11,9 @@ import time
 from dataclasses import dataclass
 
 from ..harness import events
-from ..harness.guardrails import ConfirmationRequired, is_paused
+from ..harness.guardrails import ConfirmationRequired, TurnStopped, is_paused
 from ..models import Project, jload
+from ..providers.errors import error_text
 
 log = logging.getLogger("bv.tools")
 
@@ -65,29 +66,48 @@ _TYPE_MAP = {"string": str, "integer": int, "number": (int, float),
              "boolean": bool, "array": list, "object": dict}
 
 
+def _validate_value(spec: dict, v, path: str):
+    """按 schema 校验单个值，递归进嵌套 object / array。返回错误描述或 None。"""
+    t = spec.get("type")
+    py = _TYPE_MAP.get(t)
+    if py and (not isinstance(v, py) or (t in ("integer", "number") and isinstance(v, bool))):
+        return f"参数 {path} 类型错误：期望 {t}，实际 {type(v).__name__}"
+    if "enum" in spec and v not in spec["enum"]:
+        return f"参数 {path} 取值非法：必须是 {spec['enum']} 之一"
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        if "minimum" in spec and v < spec["minimum"]:
+            return f"参数 {path} 小于下限 {spec['minimum']}"
+        if "maximum" in spec and v > spec["maximum"]:
+            return f"参数 {path} 大于上限 {spec['maximum']}"
+    if t == "object" and isinstance(v, dict):
+        # 嵌套必填：旧实现只校验顶层，shots 缺字段/节拍写成字符串会漏到 handler 里才炸出半成品
+        for req in spec.get("required", []):
+            if req not in v:
+                return f"参数 {path}.{req} 缺失（必填）"
+        for k, sub in v.items():
+            s = (spec.get("properties") or {}).get(k)
+            if s:
+                err = _validate_value(s, sub, f"{path}.{k}")
+                if err:
+                    return err
+    if t == "array" and isinstance(v, list) and isinstance(spec.get("items"), dict):
+        for i, x in enumerate(v):
+            err = _validate_value(spec["items"], x, f"{path}[{i}]")
+            if err:
+                return err
+    return None
+
+
 def _validate_args(schema: dict, args: dict):
-    """schema 契约校验：类型/枚举/范围/数组元素。返回错误描述或 None。"""
+    """schema 契约校验（递归到嵌套对象/数组）：类型/枚举/范围/必填。返回错误描述或 None。"""
     props = schema.get("properties", {})
     for k, v in args.items():
         spec = props.get(k)
         if not spec:
             continue
-        t = spec.get("type")
-        py = _TYPE_MAP.get(t)
-        if py and (not isinstance(v, py) or (t in ("integer", "number") and isinstance(v, bool))):
-            return f"参数 {k} 类型错误：期望 {t}，实际 {type(v).__name__}"
-        if "enum" in spec and v not in spec["enum"]:
-            return f"参数 {k} 取值非法：必须是 {spec['enum']} 之一"
-        if isinstance(v, (int, float)) and not isinstance(v, bool):
-            if "minimum" in spec and v < spec["minimum"]:
-                return f"参数 {k} 小于下限 {spec['minimum']}"
-            if "maximum" in spec and v > spec["maximum"]:
-                return f"参数 {k} 大于上限 {spec['maximum']}"
-        if t == "array" and isinstance(spec.get("items"), dict):
-            it = spec["items"].get("type")
-            ipy = _TYPE_MAP.get(it)
-            if ipy and any(not isinstance(x, ipy) for x in v):
-                return f"参数 {k} 数组元素类型错误：期望 {it}"
+        err = _validate_value(spec, v, k)
+        if err:
+            return err
     return None
 
 
@@ -123,9 +143,11 @@ async def dispatch(db, session, call: dict, confirm_override: bool = False, work
         result = await tool["handler"](ctx, args)
     except ConfirmationRequired:
         raise  # 闸口挂起由 Loop 接管
+    except TurnStopped:
+        raise  # 用户停止（工具内模型调用被中断）：交调用方收尾，不转成工具错误
     except Exception as e:
         log.exception("工具 %s 执行失败", name)
-        result = {"error": str(e)}
+        result = {"error": error_text(e)}  # 空消息异常回落类名：{"error": ""} 会让模型无从自纠
     duration_ms = (time.perf_counter() - start) * 1000
     # Post：指标/审计钩子（钩子异常不影响工具结果）
     for hook in _POST_HOOKS:
@@ -147,7 +169,7 @@ def _policy_pre(ctx, name, args):
 def _pause_pre(ctx, name, args):
     """用户插话暂停闸：暂停期间确定性禁止新生成任务（不依赖模型自觉）。"""
     if name in ("generate_image", "generate_video") and ctx.session is not None \
-            and is_paused(ctx.session.id):
+            and (is_paused(ctx.session.id) or getattr(ctx.session, "paused", 0)):
         return {"error": "用户已要求暂停生成：不要提交新的生成任务。请先响应用户最新指令，"
                          "等用户明确表示继续/恢复后再生成。"}
     return None

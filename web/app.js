@@ -4,7 +4,7 @@
 
 const $ = (s) => document.querySelector(s);
 const state = {
-  pid: null, sid: null, es: null, busy: false, attachments: [],
+  pid: null, sid: null, es: null, busy: false, paused: false, attachments: [],
   assets: [], sb: null, brief: null, script: null, editPlan: null, stage: null, policy: {}, tasks: [],
   mediaKind: "", assetQuery: "", storyDirty: false, storyBid: null, storyAdd: null, storyMeta: null,
   tl: null, refreshErrAt: 0, refreshRetry: null,
@@ -286,8 +286,7 @@ async function renderHistory() {
         // Worker 交接的历史投影：从结果原文提取角色/步数/摘要（事件流仅实时可见）
         try {
           const r = JSON.parse(m.content);
-          for (const w of (r.parallel ? r.results : [r]))
-            traceStep(tr, `👷 <b>${esc(workerName(w.role))}</b> ${w.steps || 0}步 <span>${esc((w.summary || "").slice(0, 110))}</span>`, "ok");
+          traceStep(tr, `👷 <b>${esc(workerName(r.role))}</b> ${r.steps || 0}步 <span>${esc((r.summary || "").slice(0, 110))}</span>`, "ok");
           continue;
         } catch {}
       }
@@ -302,6 +301,7 @@ async function renderHistory() {
 /* ---------- 确认闸门卡片 ---------- */
 const GATE_TITLES = {
   budget: "需要你确认：预算超限", review_override: "需要你确认：强制合成",
+  storyboard: "需要你确认：分镜并开始生成",
 };
 function renderGate(info) {
   if (state.gateEl) state.gateEl.remove();
@@ -327,6 +327,8 @@ function renderGate(info) {
 async function restoreGate() {
   const p = await api(`/api/sessions/${state.sid}/pending`);
   state.busy = p.status === "running";
+  state.paused = !!p.paused;
+  updatePauseUi();
   $("#btn-send").disabled = false; // 运行中也可插话，按钮不再禁用
   if (p.status === "awaiting_confirmation" && p.pending) renderGate(p.pending);
   updateBadges();
@@ -438,6 +440,7 @@ function connectSSE() {
     updateSendUi();
     scheduleRefresh();
     refreshCtx();
+    refreshPause();   // 停止收尾/暂停或恢复类发言：回合结束后对齐暂停态
   });
   es.addEventListener("context_compacted", (e) => {
     const d = JSON.parse(e.data);
@@ -467,10 +470,12 @@ function connectSSE() {
     const d = JSON.parse(e.data);
     const live = workerSeal(d.role);
     const streamed = !!(live && live.textContent.trim());
-    const note = d.stopped ? "⏹ 已停止" : d.paused ? "⏸ 用户暂停，已让位" : d.steps_exhausted ? "⚠ 步数耗尽" : "✔ 交接";
+    const note = d.stopped ? "⏹ 已停止" : d.paused ? "⏸ 用户暂停，已让位"
+      : d.error ? "⚠ 模型调用失败" : d.repeated_failure ? "⚠ 重复失败，已停止重试"
+      : d.steps_exhausted ? "⚠ 步数耗尽" : "✔ 交接";
     // 流式正文已全量上屏时不重复拼摘要，只补交接状态行
     workerStep(d.role, `${note}（${d.steps} 步）${!streamed && d.summary ? "：" + esc(d.summary) : ""}`,
-      d.stopped || d.paused || d.steps_exhausted ? "err" : "ok");
+      d.stopped || d.paused || d.error || d.repeated_failure || d.steps_exhausted ? "err" : "ok");
     const el = state.workerEls[d.role];
     if (el) { el.open = false; delete state.workerEls[d.role]; }
     scheduleRefresh();
@@ -490,6 +495,7 @@ function connectSSE() {
   });
   es.addEventListener("confirmation_resolved", () => {
     if (state.gateEl) { state.gateEl.remove(); state.gateEl = null; }
+    refreshPause();   // 处理闸口即解除暂停（确认与退回均会继续本轮）
     updateBadges();
     updateSendUi();
   });
@@ -526,6 +532,8 @@ async function sendMessage() {
   renderAttachList();
   try {
     await api(`/api/sessions/${state.sid}/messages`, { method: "POST", body: fd });
+    // 发言里的暂停/恢复意图在回合启动时生效：稍后对齐横幅，回合结束再以 message_done 为准
+    setTimeout(refreshPause, 400);
     if (interrupt) toast("已插话：Agent 会在当前步骤结束后优先响应你的指令", "ok");
   } catch (err) {
     if (!interrupt) {
@@ -557,7 +565,7 @@ function updateSendUi() {
     // 回合结束（含停止收尾 message_done）：停止钮从「停止中…」恢复可用
     stop.disabled = false;
     stop.textContent = "■";
-    stop.title = "停止生成：即时中断，在途任务继续归档，说「继续」可恢复";
+    stop.title = "停止生成：即时中断，在途任务继续归档；停止后进入暂停态，点「恢复生成」或说「继续」可恢复";
   }
   $("#btn-send").title = state.busy ? "插话：Agent 步边界优先响应" : "发送";
 }
@@ -574,12 +582,37 @@ async function stopTurn() {
       toast("停止指令已下达：正在中断当前生成", "ok");
     } else {
       state.busy = false;
+      state.paused = true;   // 停止即暂停：待确认取消/空闲置暂停两种收尾都会进入暂停态
       if (state.gateEl) { state.gateEl.remove(); state.gateEl = null; }
       toast(r.note || "已停止", "ok");
     }
     updateSendUi();
+    updatePauseUi();
     refreshCtx();
   } catch (err) { toast("停止失败：" + err.message, "err"); }
+}
+
+/* ---------- 暂停态横幅 ---------- */
+/* 暂停态没有独立事件：按需向 /pending 对齐（会话加载、发言、停止、回合结束、闸口处理后） */
+async function refreshPause() {
+  if (!state.sid) return;
+  try {
+    const p = await api(`/api/sessions/${state.sid}/pending`);
+    state.paused = !!p.paused;
+  } catch (err) {
+    return;   // 拉取失败保留原显示，下次刷新再对齐
+  }
+  updatePauseUi();
+}
+function updatePauseUi() {
+  $("#pause-banner").classList.toggle("hidden", !state.paused);
+}
+/* 「恢复生成」：转为一句「继续」走正常对话流程——harness 识别为恢复意图并接着推进产线 */
+function resumeGeneration() {
+  if (state.gateEl) { toast("请先处理上方的确认事项：确认后会继续推进", "err"); return; }
+  if (!state.sid) return;
+  $("#input").value = "继续";
+  sendMessage();
 }
 
 /* ---------- 上下文用量指示 + 手动压缩 ---------- */
@@ -813,7 +846,10 @@ function renderStory() {
   // 目录页 0=序章·基础设定，1..N=正文章；上限含序章页
   if (state.storySel > state.storyWork.length) state.storySel = state.storyWork.length;
   const totalChars = (state.storyWork || []).reduce((n, ch) => n + (ch.text || "").length, 0);
+  // 陈旧角标：故事改稿后，据旧版故事改编的剧本已同步回草稿（后端改稿时标记 stale）
+  const scriptStale = !!(state.script && state.script.content && state.script.content.stale);
   tb.innerHTML = `<span class="chip ${b.status === "confirmed" ? "ok" : ""}">故事 ${b.status === "confirmed" ? "已确认" : "草稿"}</span>
+    ${scriptStale ? `<span class="chip warn" title="据旧版故事改编的剧本已回到草稿：需按新故事修订并重新确认，才会用于分镜">剧本待按新故事修订</span>` : ""}
     <span>${esc(c.theme || "")}</span><span class="story-chars">全文 ${totalChars} 字</span><span class="spacer"></span>
     <button class="gbtn" id="btn-save-story" ${state.storyDirty ? "" : "disabled"}>💾 保存修改</button>` +
     (b.status !== "confirmed" ? `<button class="gbtn pri" id="btn-confirm-story">✓ 确认故事</button>` : "");
@@ -1093,9 +1129,9 @@ async function saveStory() {
     meta.total_duration = td;
   }
   try {
-    await jpost(`/api/briefs/${b.brief_id}/story`, { chapters, meta });
+    const r = await jpost(`/api/briefs/${b.brief_id}/story`, { chapters, meta });
     state.storyDirty = false;
-    toast("故事已保存，回到草稿需重新确认", "ok");
+    toast(r.stale_scripts ? `故事已保存并回到草稿；据旧故事改编的 ${r.stale_scripts} 份剧本已同步回草稿，需修订后重新确认` : "故事已保存，回到草稿需重新确认", "ok");
     await refreshWorkspace();
   } catch (err) { toast(err.message, "err"); }
 }
@@ -1123,10 +1159,12 @@ function renderScript() {
       shot_hints: typeof b.shot_hints === "string" ? b.shot_hints : (b.shot_hints ? JSON.stringify(b.shot_hints) : "") }));
   }
   const beats = state.scriptWork;
-  // 陈旧角标：剧本已确认但故事又回到草稿 → 提示重走确认链
+  // 陈旧角标：剧本已确认但故事又回到草稿 → 提示重走确认链；故事改稿后剧本被标记 stale → 需修订后重新确认
   const storyStale = s.status === "confirmed" && state.brief && state.brief.status !== "confirmed";
+  const scriptStale = !!c.stale;
   tb.innerHTML = `<span class="chip ${s.status === "confirmed" ? "ok" : ""}">剧本 ${s.status === "confirmed" ? "已确认" : "草稿"}</span>
     ${storyStale ? `<span class="chip warn">故事已改 · 剧本待更新</span>` : ""}
+    ${scriptStale ? `<span class="chip warn" title="故事已改稿：本剧本据旧版故事改编，请修订后重新确认">故事已改稿 · 本剧本待修订</span>` : ""}
     <span>${beats.length} 节拍 · ${c.total_duration_sec || "?"}s</span><span class="spacer"></span>
     <button class="gbtn" id="btn-save-script" ${state.scriptDirty ? "" : "disabled"}>💾 保存修改</button>
     <button class="gbtn" id="btn-ai-script">✦ AI 修改剧本</button>` +
@@ -1316,9 +1354,9 @@ async function saveScript() {
     toast("每场至少要有动作描述或台词", "err"); return;
   }
   try {
-    await jpost(`/api/scripts/${s.script_id}/beats`, { beats });
+    const r = await jpost(`/api/scripts/${s.script_id}/beats`, { beats });
     state.scriptDirty = false;
-    toast("剧本已保存，回到草稿需重新确认", "ok");
+    toast(r.stale_storyboards ? `剧本已保存并回到草稿；现有 ${r.stale_storyboards} 份分镜已同步回草稿，按新剧本调整后需重新确认才会生成` : "剧本已保存，回到草稿需重新确认", "ok");
     await refreshWorkspace();
   } catch (err) { toast(err.message, "err"); }
 }
@@ -1530,11 +1568,12 @@ function renderBoard() {
   }
   if (state.boardEdit !== null) return;   // 描述编辑中：跳过重渲染，避免 SSE 刷新覆盖输入
   const done = sb.shots.filter((s) => s.status === "done").length;
-  // 陈旧角标：分镜已确认但上游故事/剧本又回到草稿 → 提示重走确认链
+  // 陈旧角标：分镜已确认但上游故事/剧本又回到草稿 → 提示重走确认链；剧本改稿后分镜被标记 stale 并回草稿
   const staleUp = sb.status !== "draft" && ((state.brief && state.brief.status !== "confirmed") || (state.script && state.script.status !== "confirmed"));
+  const specStale = !!(sb.spec && sb.spec.stale);
   const bar = `<div class="sb-bar"><b>${esc(sb.title || "分镜")} v${sb.version}</b>
-    <span class="pstat ${sb.status === "draft" ? "draft" : staleUp ? "warn" : "ok"}">${sb.status === "draft" ? "草稿" : staleUp ? "已确认 · 上游已改" : "已确认"}</span>
-    <span>${done}/${sb.shots.length} 完成 · 预估 ${yuan(sb.est_total_cents)}</span><span class="spacer"></span>
+    <span class="pstat ${sb.status === "draft" ? (specStale ? "warn" : "draft") : staleUp ? "warn" : "ok"}">${sb.status === "draft" ? (specStale ? "草稿 · 剧本已改稿" : "草稿") : staleUp ? "已确认 · 上游已改" : "已确认"}</span>
+    <span>${done}/${sb.shots.length} 完成 · <span title="按单价表估算并含 10% 余量，仅作报价参考；实际记账按单价表（不含余量）">预估 ${yuan(sb.est_total_cents)}（含余量）</span></span><span class="spacer"></span>
     ${sb.status === "draft" ? `<button class="gbtn pri" id="btn-confirm-sb">✓ 确认分镜</button>` : ""}</div>`;
   const mentions = boardMentions();
   const rows = sb.shots.map((s, i) => {
@@ -1864,16 +1903,19 @@ function ensureTl() {
     const d = tlDur(idx);
     return tr && tr.in_sec >= 0 && tr.out_sec > (tr.in_sec || 0) && tr.out_sec <= d + 0.05 ? { in_sec: tr.in_sec || 0, out_sec: tr.out_sec } : null;
   };
-  let order, trims = {}, subs = [], bgms = [], seams = {};
+  let order, trims = {}, subs = [], bgms = [], seams = {}, shrunk = [];
   if (prev) {
     // 同分镜内选片更新/新增片段：保留未保存的排序/剪切/字幕/配乐；素材已变的镜头重置剪切
     const oldChosen = Object.fromEntries(t.sig.slice(t.sig.indexOf(":") + 1).split(",").map((c, i) => [i, c]));
+    // 选片已更换/剪切失效的片段：素材可能更短，重建后要把它的字幕收进片段内
+    shrunk = avail.filter((i) => oldChosen[i] !== (tlShot(i).chosen_asset_id || "-"));
     order = t.order.filter((i) => avail.includes(i));
     for (const i of avail) if (!order.includes(i)) order.push(i);
     for (const k of Object.keys(t.trims)) {
       if (!order.includes(+k) || oldChosen[+k] !== (tlShot(+k).chosen_asset_id || "-")) continue;
       const c = validTrim(+k, t.trims[k]);
       if (c) trims[k] = c;
+      else shrunk.push(+k);
     }
     subs = t.subs.filter((x) => order.includes(x.clip));
     bgms = t.bgms.filter((b) => assetById(b.id));   // 素材已删除的配乐块丢弃，其余保留
@@ -1919,6 +1961,10 @@ function ensureTl() {
   Object.assign(t, { sig, sbId: sb.storyboard_id, order, trims, subs, bgms, seams, sel: null, undo: [], redo: [] });
   closeTlSeamPop();
   t.savedSnap = tlSnapshot();
+  if (shrunk.length) {   // 字幕收进变短后的片段，再以收敛后的状态为基线
+    for (const i of shrunk) tlClampSubs(i);
+    t.savedSnap = tlSnapshot();
+  }
   if (prev) { t.play = null; t.liveSpan = null; }   // 片段来源变了，旧预览/成片不再对应当前时间线
 }
 /* ---------- 渲染 ---------- */
@@ -2310,8 +2356,22 @@ function wireTlTrim(h) {
       else t.trims[idx] = { in_sec: ni, out_sec: no };
       renderTl();
       tlSyncBar();
-    }, () => tlCommit(), tlPushUndo);
+    }, () => {
+      // 出点前移后再收字幕：拖动过程不改字幕（拖回去不丢），松手时把伸到已剪掉画面里的字幕截到片尾
+      if (side === "out") tlClampSubs(idx);
+      tlCommit();
+    }, tlPushUndo);
   };
+}
+/* 片段变短后（出点前移/更换素材后剪切重置）把它的字幕收进片段内：
+   尾部越界的截到片尾，剩余不足 0.2s（手柄拖动的最短时长）的移除；跨切点伸到下一镜的字幕不受影响 */
+function tlClampSubs(idx) {
+  const t = state.tl, mx = tlEff(idx), before = t.subs.length;
+  for (const s of t.subs) if (s.clip === idx && s.end > mx) s.end = +mx.toFixed(2);
+  t.subs = t.subs.filter((s) => s.clip !== idx || mx - s.start >= 0.2);
+  if (t.subs.length === before) return;
+  if (t.sel && t.sel.type === "sub" && !t.subs.some((x) => x.id === t.sel.id)) t.sel = null;
+  toast(`${before - t.subs.length} 条字幕所在画面已被剪掉，已移除`, "");
 }
 /* ---------- 动作 ---------- */
 function tlAddClip(idx) {
@@ -2582,6 +2642,10 @@ function wireTlDnD(lane, kind) {
       // 非选片视频：替换落点片段的画面（旧核查作废，合成前需重核或确认强制）
       const spans = tlSpans(), target = spans[Math.min(pos, spans.length - 1)], shot = target && tlShot(target.idx);
       if (!shot) { toast("请先生成镜头，再把视频拖到片段上替换画面", "err"); return; }
+      // 替换会直接改写该镜头的选片（服务端生效，时间线撤销栈管不到）：先确认，防拖拽误触
+      const ok = confirm(`将镜 ${String(shot.idx + 1).padStart(2, "0")} 的画面替换为「${a.description || shortId(a.id)}」？\n`
+        + "该镜头的剪切会重置、已有核查作废，时间线的撤销记录会清空；不能直接撤销，把原视频拖回片段可还原。");
+      if (!ok) return;
       try {
         await jpost(`/api/shots/${shot.shot_id}/select`, { asset_id: a.id });
         toast(`已替换镜 ${String(shot.idx + 1).padStart(2, "0")} 的画面：合成前需重新核查`, "ok");
@@ -3191,8 +3255,8 @@ function openTaskError(tid) {
     <div class="row"><b>详情</b><span>${esc(t.error_msg || "—")}</span></div>
     <div class="row"><b>模型</b><span>${esc(t.model_id || "—")}</span></div>
     <div class="row"><b>状态</b><span>${esc(t.status)}</span></div>
-    <div class="row"><b>预估花费</b><span>${yuan(t.cost_est_cents)}</span></div>
-    <div class="hint">可在右侧对话说「重试这一镜」或调整提示词/参数后重新生成；实际扣费以账本为准。</div>
+    <div class="row"><b>预估花费（含10%余量）</b><span>${yuan(t.cost_est_cents)}</span></div>
+    <div class="hint">可在右侧对话说「重试这一镜」或调整提示词/参数后重新生成；预估仅作报价参考，实际扣费以百炼账单为准。</div>
   </div>`;
   $("#preview-modal").classList.remove("hidden");
 }
@@ -3210,8 +3274,9 @@ async function openLedger() {
       <td>${yuan(e.est_cents)}</td><td>${yuan(e.actual_cents)}</td></tr>`).join("");
     $("#preview-body").innerHTML = `<div class="ledger">
       <div class="sum">已花费 <b>${yuan(l.spent_cents)}</b> · ${entries.length} 笔</div>
-      ${rows ? `<table><thead><tr><th>时间</th><th>模型</th><th>规格</th><th>预估</th><th>结算（按预估）</th></tr></thead><tbody>${rows}</tbody></table>`
+      ${rows ? `<table><thead><tr><th>时间</th><th>模型</th><th>规格</th><th title="按单价表估算并含 10% 余量，仅作报价参考">预估（含余量）</th><th title="按单价表 × 实际规格记账，不含预估余量；实际扣费以百炼账单为准">记账（按单价表）</th></tr></thead><tbody>${rows}</tbody></table>`
         : `<div class="hint">暂无花费记录</div>`}
+      <div class="hint">口径说明：预估含 10% 余量，仅作报价参考；顶栏「已花费」与「记账」列按单价表计算（不含余量），实际扣费以百炼账单为准。</div>
     </div>`;
     $("#preview-modal").classList.remove("hidden");
   } catch (err) { toast(err.message, "err"); }
@@ -3313,7 +3378,8 @@ async function init() {
   updateSendUi();
   $("#btn-new-project").onclick = newProject;
   $("#budget-pill").onclick = openLedger;
-  $("#budget-pill").title = "已花费（点击查看花费账本）";
+  $("#budget-pill").title = "已花费：按单价表记账（不含预估余量），实际扣费以百炼账单为准；点击查看花费账本";
+  $("#btn-resume").onclick = resumeGeneration;
   $("#btn-new-session").onclick = newSession;
   $("#session-select").onchange = (e) => switchSession(e.target.value);
   $("#attach-input").onchange = (e) => {

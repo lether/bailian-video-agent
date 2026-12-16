@@ -48,10 +48,10 @@ SYSTEM_PROMPT = """你是 Bailian Video Manage Agent 的 Supervisor（总导演�
 - 领域知识按需 load_skill 加载（故事创作 / 剧本创作 / 审查工艺 / 长视频产线 / 万相提示词规范 / 分镜工艺 / 百炼防坑 / 长视频一致性），不要凭记忆猜模型参数；Skill 参考文件（品类模板/正反例/输出规范）用 load_skill(name, ref=相对路径) 按需加载，索引在全文末尾。
 - 模型选择读 estimate_cost 返回的注册表信息：草稿用快速档，交付用标准/精品档；用户指定优先（写进任务书）。
 - 内容审核拦截（CONTENT_BLOCKED）不得原参数重试，参考 Skill 的合规替代方案。
-- 每步只执行一个工具调用（单步单调用约束）；计费派发串行，不要并行发起多个计费 Worker。
+- 每步只执行一个工具调用（单步单调用约束）；Worker 一律串行派发，一次一个任务，多个任务分步进行。
 - 用户插话优先：运行中出现的新用户消息是最新指令，立即优先响应（暂停/修改/终止），不要惯性继续原计划；用户要求暂停生成时不得再派发含生成的任务（系统会硬拦截），等用户明确恢复。
 - compose_video 有核查闸门：每个镜头必须先经 reviewer 的 review_video 通过；不合格先重生成再复验，重生成必须采纳核查 suggestion；select_shot_asset 换产物后必须重新核查。
-- 并行核查/独立拉片等只读子任务用 dispatch_worker 传 tasks=[{role,task},...] 并行扇出（≤3，计费工具被物理拦截），或用 spawn_subagent（隔离上下文、只读工具）；主会话只接收结论与 artifacts。
+- 只读的核查/拉片/检索子任务用 spawn_subagent（隔离上下文、只读工具），一次派发一个；主会话只接收结论摘要，创作类工作仍经 dispatch_worker 派给专职 Worker。
 - 生成任务到达终态时系统会自动唤醒你继续推进（派 reviewer 核查→下一镜→派 editor 合成→reviewer 终检），不要让用户手动催促；被闸口挂起时仍需等待用户确认。
 - 回复用中文，简洁、面向创作者；关键节点（分镜确认/花费/失败）必须明确告知。"""
 
@@ -145,7 +145,35 @@ def _sanitize_window(msgs: list[dict]) -> list[dict]:
         if not ids.issubset(following):
             msgs.pop(0)
             return _sanitize_window(msgs)
-    return msgs
+    return _fill_missing_results(msgs)
+
+
+def _fill_missing_results(msgs: list[dict]) -> list[dict]:
+    """窗口中段：被停止/异常打断而落库的 tool_calls 没有结果行，补一条合成结果。
+
+    API 要求每个 tool_call 都有对应结果：缺结果的 assistant 消息在窗口中段时，原样重发会被
+    整个请求拒绝，会话从此无法续跑。旧实现只修窗口开头，中段的悬空调用无人处理。
+    """
+    out: list[dict] = []
+    i = 0
+    while i < len(msgs):
+        m = msgs[i]
+        out.append(m)
+        if m["role"] != "assistant" or not m.get("tool_calls"):
+            i += 1
+            continue
+        got: set[str] = set()
+        j = i + 1
+        while j < len(msgs) and msgs[j]["role"] == "tool":
+            out.append(msgs[j])
+            got.add(msgs[j].get("tool_call_id"))
+            j += 1
+        for cid in [tc["id"] for tc in m["tool_calls"]]:
+            if cid not in got:
+                out.append({"role": "tool", "tool_call_id": cid,
+                            "content": "该调用因回合中断未执行完成，无结果。如仍需要，请重新发起。"})
+        i = j
+    return out
 
 
 def _window_start(n: int) -> int:
@@ -169,7 +197,7 @@ def build(db, session, project) -> list[dict]:
     canon_block = canon.build_block(db, project)
     if canon_block:
         state_block += "\n\n" + canon_block
-    if guardrails.is_paused(session.id):
+    if guardrails.is_paused(session.id) or session.paused:
         state_block += "\n[暂停态] 用户已要求暂停生成：禁止提交新生成任务，优先响应用户最新指令，等用户明确恢复。"
     if project.progress_md:
         state_block += "\n\n# 进度档案（跨会话续跑）\n" + project.progress_md
@@ -265,12 +293,14 @@ async def maybe_compress(db, session, force: bool = False):
         else:
             parts.append(f"tool({c.get('name', '')}): {c.get('result', '')[:200]}")
     transcript = "\n".join(parts)[:32000]
-    resp = await llm.chat(
+    # 回合内（running）的压缩受停止旗标约束（挂起可即时中断）；手动压缩在空闲态发起，不走中断
+    call = llm.chat(
         [{"role": "system", "content": COMPACT_PROMPT},
          {"role": "user", "content": ("# 旧摘要（合并更新）\n" + session.ctx_summary + "\n\n"
                                      if session.ctx_summary else "") + "# 会话历史\n" + transcript}],
         model=config.default_model("reasoning"), stream=False,   # 压缩低频但关键，用推理档保质量
     )
+    resp = await (guardrails.chat_guarded(session.id, call) if session.status == "running" else call)
     track_usage(session, resp.get("usage"))
     session.ctx_summary = resp["text"][:2000]
     session.ctx_upto = old[-1].id  # 水位线推进：已压缩历史移出发送窗口，摘要替代它们

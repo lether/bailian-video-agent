@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import logging
 import uuid
@@ -9,10 +10,10 @@ import zipfile
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Optional
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from sqlalchemy import func, select
@@ -59,7 +60,47 @@ def recover_stale_sessions():
 
 
 app = FastAPI(title="Bailian Video Manage Agent", lifespan=lifespan)
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+
+
+def _host_allowed(host: str) -> bool:
+    """Host 头校验：主机名须为 IP 字面量 / localhost / 白名单域名（防 DNS 重绑定把外部域名解析到本机）。"""
+    try:
+        name = (urlsplit("//" + host).hostname or "").lower()
+    except ValueError:
+        return False
+    if name in ("localhost", "testserver") or name in config.ALLOWED_HOSTS:
+        return True
+    try:
+        ipaddress.ip_address(name)
+    except ValueError:
+        return False
+    return True
+
+
+def _same_origin(origin: str, host: str) -> bool:
+    """Origin 与 Host 同源（浏览器对默认端口两侧都会省略，直接比较 netloc 即可）。"""
+    try:
+        o = urlsplit(origin)
+    except ValueError:
+        return False
+    return o.scheme in ("http", "https") and o.netloc.lower() == host.lower()
+
+
+@app.middleware("http")
+async def _local_access_guard(request, call_next):
+    """本地访问保护（取代原先的 CORS `*`）：本服务是本机单用户工具，没有登录鉴权，
+    必须拦住「其他网页借用户的浏览器向本机端口发请求」这类跨站访问。
+    写请求带 Origin 时必须与 Host 同源；`Origin: null`（沙箱 iframe / 本地文件页）直接拒绝。
+    通过域名访问需在 BV_ALLOWED_HOSTS 登记。"""
+    host = request.headers.get("host", "")
+    if not _host_allowed(host):
+        return JSONResponse({"detail": "非本机访问被拒绝：如需通过域名访问，请在 BV_ALLOWED_HOSTS 中登记该域名"},
+                            status_code=403)
+    if request.method in ("POST", "PUT", "PATCH", "DELETE"):
+        origin = request.headers.get("origin")
+        if origin is not None and not _same_origin(origin, host):
+            return JSONResponse({"detail": "跨站写请求被拒绝"}, status_code=403)
+    return await call_next(request)
 
 
 # ---------- 请求模型 ----------
@@ -280,6 +321,7 @@ async def post_message(sid: str, text: str = Form(""), files: Optional[list[Uplo
             db.flush()
             events.emit(db, sid, "user_message", {"text": user_text, "system_event": False})
             loop.queue_interrupt(sid, user_text)
+            guardrails.sync_session_paused(s)   # 「暂停/继续」插话立即落库，刷新页面后状态一致
             return {"accepted": True, "session_id": sid, "interrupt": True}
     _spawn(lambda db: loop.run_turn(db, sid, user_text))
     return {"accepted": True, "session_id": sid}
@@ -305,21 +347,31 @@ def get_pending(sid: str):
         if s is None:
             raise HTTPException(404, "会话不存在")
         return {"status": s.status,
-                "pending": jload(s.pending_json) if s.pending_json else None}
+                "pending": jload(s.pending_json) if s.pending_json else None,
+                "paused": bool(s.paused) or guardrails.is_paused(sid)}
 
 
 @app.post("/api/sessions/{sid}/stop")
 def stop_session(sid: str):
-    """停止当前回合：运行中→流式/步边界即时中断；待确认→取消闸门；空闲→置暂停防自动唤醒。
+    """停止当前回合：运行中→流式/步边界即时中断（挂起的模型请求同样会被取消）；待确认→取消闸门；空闲→置暂停防自动唤醒。
     在途生成任务不取消（平台侧继续完成并归档，取消仅停本地跟踪），停止即暂停，说「继续」恢复。"""
     with session_scope() as db:
         s = db.get(Session, sid)
         if s is None:
             raise HTTPException(404, "会话不存在")
         if s.status == "awaiting_confirmation":
+            pending = jload(s.pending_json) if s.pending_json else None
+            call = (pending.get("call") or {}) if isinstance(pending, dict) else {}
             s.pending_json = ""
             s.status = "idle"
             guardrails.set_paused(sid)
+            s.paused = 1
+            if call.get("id"):
+                # 补上挂起调用的回执：上下文里这次调用不能没有结果，下一轮对话才对得上号
+                db.add(Message(session_id=sid, role="tool", content_json=jdump({
+                    "tool_call_id": call["id"], "name": call.get("name", ""),
+                    "result": json.dumps({"rejected": True, "message": "用户停止：本次调用已取消，未执行。"},
+                                         ensure_ascii=False)})))
             text = "[已停止] 待确认事项已取消，未执行任何操作。说「继续」可恢复推进。"
             db.add(Message(session_id=sid, role="assistant", content_json=jdump({"text": text})))
             events.emit(db, sid, "confirmation_resolved", {"approved": False, "stopped": True})
@@ -329,6 +381,7 @@ def stop_session(sid: str):
             guardrails.request_stop(sid)
             return {"stopping": True, "note": "停止指令已下达：流式读取/步边界即时中断"}
         guardrails.set_paused(sid)
+        s.paused = 1
         return {"stopped": True, "note": "会话空闲：已置暂停态，自动唤醒不会续跑"}
 
 
@@ -405,9 +458,16 @@ def api_create_skill(body: SkillIn):
 @app.post("/api/skills/upload")
 async def api_upload_skill(file: UploadFile = File(...)):
     """上传安装：.md 单文件 / .zip 技能包（含 SKILL.md 与 references 等资源）。"""
-    data = await file.read()
+    data = bytearray()
+    while True:
+        chunk = await file.read(1 << 20)
+        if not chunk:
+            break
+        data += chunk
+        if len(data) > skills.SKILL_MAX_BYTES:   # 流式限量：读到上限即拒，超大文件不整包进内存
+            raise HTTPException(400, "文件超过 2MB 上限")
     try:
-        return _skill_out(skills.install_upload(file.filename or "skill.md", data))
+        return _skill_out(skills.install_upload(file.filename or "skill.md", bytes(data)))
     except FileExistsError as e:
         raise HTTPException(409, str(e))
     except (ValueError, UnicodeDecodeError, zipfile.BadZipFile) as e:
@@ -454,9 +514,17 @@ async def sse_events(sid: str):
 
 
 @app.get("/api/sessions/{sid}/messages")
-def get_messages(sid: str):
+def get_messages(sid: str, after_id: int = 0, limit: int = 0):
+    """历史消息。缺省全量；after_id 只取其后新增（断线补拉），limit 只取最近 N 条。"""
     with session_scope() as db:
-        rows = db.scalars(select(Message).where(Message.session_id == sid).order_by(Message.id)).all()
+        q = select(Message).where(Message.session_id == sid)
+        if after_id > 0:
+            q = q.where(Message.id > after_id)
+        if limit > 0:
+            # 先按倒序取最近 N 条再翻回时间序，避免大偏移量分页
+            rows = db.scalars(q.order_by(Message.id.desc()).limit(limit)).all()[::-1]
+        else:
+            rows = db.scalars(q.order_by(Message.id)).all()
         out = []
         for m in rows:
             c = jload(m.content_json)
@@ -660,6 +728,8 @@ def cancel_task(tid: str):
             raise HTTPException(409, f"任务已是终态 {t.status}")
         submitted = bool(t.provider_task_id)
         t.status = CANCELLED
+        from .engine import worker
+        worker.settle_shot(db, t)   # 取消后镜头不能停在「生成中」
         return {"ok": True,
                 "note": "任务已提交平台：取消仅停止本地跟踪，平台侧生成与费用仍会产生"
                         if submitted else "任务尚未提交，已取消，不产生费用"}
@@ -721,12 +791,15 @@ def list_storyboards(pid: str):
 @app.post("/api/storyboards/{sb_id}/confirm")
 def confirm_storyboard(sb_id: str):
     """UI 便捷确认闸口（与 Agent 内 storyboard_confirm 等效）。"""
+    from .tools import storyboard
     with session_scope() as db:
         sb = db.get(Storyboard, sb_id)
         if sb is None:
             raise HTTPException(404, "分镜不存在")
-        sb.status = "confirmed"
-        return {"ok": True, "storyboard_id": sb_id, "status": sb.status}
+        r = storyboard.confirm_storyboard(db, db.get(Project, sb.project_id), sb_id, source="ui")
+        if r.get("error"):
+            raise HTTPException(409, r["error"])
+        return r
 
 
 # ---------- 产线工件（前端工作台投影：只读事实源，写操作仍走 Agent 闸门） ----------
@@ -802,7 +875,12 @@ def edit_story(bid: str, body: StoryEditIn):
         c.update(meta)
         b.content_json = jdump(c)
         b.status = "draft"
-        return {"brief_id": b.id, "status": b.status, "chapters": len(chapters)}
+        from .tools.pipeline import mark_scripts_stale
+        stale = mark_scripts_stale(db, b.id)   # 界面改故事与对话改稿同口径：已确认剧本回草稿
+        p = db.get(Project, b.project_id)
+        if p is not None:
+            canon.record_decision(db, p, f"[界面] 故事改稿：现 {len(chapters)} 章，回草稿待重新确认", source="ui")
+        return {"brief_id": b.id, "status": b.status, "chapters": len(chapters), "stale_scripts": stale}
 
 
 class ChapterReviseIn(BaseModel):
@@ -856,6 +934,8 @@ async def revise_chapter(bid: str, idx: int, body: ChapterReviseIn):
         f"# 本次修改诉求\n{body.instruction.strip()}",
     ] if x)})
     resp = await llm.chat(messages, model=config.default_model("reasoning"), stream=False)
+    if resp.get("truncated"):
+        raise HTTPException(502, "AI 改稿输出因内容过长被截断，未形成完整提案；请缩小修改范围后重试")
     raw = (resp.get("text") or "").strip()
     if raw.startswith("```"):
         raw = raw.strip("`")
@@ -874,12 +954,15 @@ async def revise_chapter(bid: str, idx: int, body: ChapterReviseIn):
 @app.post("/api/briefs/{bid}/confirm")
 def confirm_brief(bid: str):
     """UI 便捷确认闸口（与 Agent 内 brief_confirm 等效）。"""
+    from .tools.pipeline import confirm_brief as _confirm_brief
     with session_scope() as db:
         b = db.get(Brief, bid)
         if b is None:
             raise HTTPException(404, "简报不存在")
-        b.status = "confirmed"
-        return {"ok": True, "brief_id": bid, "status": b.status}
+        r = _confirm_brief(db, db.get(Project, b.project_id), bid, source="ui")   # 与对话确认同口径并留痕
+        if r.get("error"):
+            raise HTTPException(409, r["error"])
+        return r
 
 
 # 剧本内联编辑白名单：只允许改文字字段，时长/其余结构键保留原值（下游分镜/预算依赖）
@@ -915,9 +998,15 @@ def save_script_beats(script_id: str, body: ScriptBeatsIn):
             merged.append(mb)
         c["beats"] = merged
         c["total_duration_sec"] = sum(b.get("duration_sec", 0) for b in merged)
+        c.pop("stale", None)
         s.content_json = jdump(c)
         s.status = "draft"
-        return {"script_id": s.id, "status": s.status, "beats": len(merged)}
+        from .tools.pipeline import mark_storyboards_stale
+        stale = mark_storyboards_stale(db, s.project_id)   # 与对话改稿同口径：已确认分镜回草稿
+        p = db.get(Project, s.project_id)
+        if p is not None:
+            canon.record_decision(db, p, f"[界面] 剧本改稿：{len(merged)} 节拍，回草稿待重新确认", source="ui")
+        return {"script_id": s.id, "status": s.status, "beats": len(merged), "stale_storyboards": stale}
 
 
 class BeatReviseIn(BaseModel):
@@ -980,6 +1069,8 @@ async def revise_beat(script_id: str, idx: int, body: BeatReviseIn):
         f"# 本次修改诉求\n{body.instruction.strip()}",
     ] if x)})
     resp = await llm.chat(messages, model=config.default_model("reasoning"), stream=False)
+    if resp.get("truncated"):
+        raise HTTPException(502, "AI 改稿输出因内容过长被截断，未形成完整提案；请缩小修改范围后重试")
     raw = (resp.get("text") or "").strip()
     if raw.startswith("```"):
         raw = raw.strip("`")
@@ -999,12 +1090,15 @@ async def revise_beat(script_id: str, idx: int, body: BeatReviseIn):
 @app.post("/api/scripts/{script_id}/confirm")
 def confirm_script(script_id: str):
     """UI 便捷确认闸口（与 Agent 内 script_confirm 等效）。"""
+    from .tools.pipeline import confirm_script as _confirm_script
     with session_scope() as db:
         s = db.get(Script, script_id)
         if s is None:
             raise HTTPException(404, "剧本不存在")
-        s.status = "confirmed"
-        return {"ok": True, "script_id": script_id, "status": s.status}
+        r = _confirm_script(db, db.get(Project, s.project_id), script_id, source="ui")
+        if r.get("error"):
+            raise HTTPException(409, r["error"])
+        return r
 
 
 @app.post("/api/shots/{shot_id}/restore-draft")
@@ -1070,6 +1164,9 @@ def ui_select_shot(shot_id: str, body: UiSelectIn):
         shot.chosen_asset_id = a.id
         shot.status = "done"
         shot.last_review_json = "{}"
+        # 界面选片是用户决定：留痕故事圣经，Agent 不得擅自换片
+        canon.record_decision(db, db.get(Project, sb.project_id),
+                              f"S7 [界面] 选片：镜{shot.idx} → {a.id}", source="ui")
         return {"ok": True, "shot_id": shot_id, "chosen_asset_id": a.id}
 
 
@@ -1312,12 +1409,21 @@ if _WEB_DIR.exists():
             html = html.replace(f'/{name}"', f'/{name}?v={v}"')
         return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
 
+    _CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+            "img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; "
+            "font-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'")
+
     @app.middleware("http")
     async def _no_cache_frontend(request, call_next):
         resp = await call_next(request)
         p = request.url.path
         if p == "/" or p.endswith((".html", ".js", ".css")):
             resp.headers["Cache-Control"] = "no-cache"
+        # 安全响应头：页面启用 CSP（前端无内联脚本与外链资源，样式内联是现有写法故放行）；
+        # 全部响应禁止 MIME 嗅探（素材接口按扩展名返回，防被当脚本执行）
+        resp.headers["X-Content-Type-Options"] = "nosniff"
+        if p == "/" or p.endswith(".html"):
+            resp.headers["Content-Security-Policy"] = _CSP
         return resp
 
     app.mount("/", StaticFiles(directory=str(_WEB_DIR), html=True), name="web")

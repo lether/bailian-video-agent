@@ -1,4 +1,4 @@
-"""CLI 对话入口（M0 验收用）：python -m backend.cli [--project 名称] [--budget 元]"""
+"""CLI 对话入口（M0 验收用）：python -m backend.cli [--project 名称]"""
 from __future__ import annotations
 
 import argparse
@@ -39,15 +39,13 @@ async def _watch(sid: str, stop: asyncio.Event):
 async def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--project", default="默认项目")
-    ap.add_argument("--budget", type=float, default=None, help="预算（元）")
     args = ap.parse_args()
 
     init_db()
     with session_scope() as db:
         p = db.scalars(select(Project).where(Project.name == args.project)).first()
         if p is None:
-            p = Project(name=args.project,
-                        budget_cents=int(args.budget * 100) if args.budget else None)
+            p = Project(name=args.project)   # 项目不设预算上限：只记录花费
             db.add(p)
             db.flush()
         s = Session(project_id=p.id, title="CLI 会话")

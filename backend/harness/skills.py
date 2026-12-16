@@ -14,7 +14,21 @@ from pathlib import Path
 from .. import config
 
 _RESOURCE_DIRS = ("references", "templates", "assets", "scripts")
-_SKILL_MAX_BYTES = 2 * 1024 * 1024   # 上传上限 2MB：Skill 是工艺知识不是素材库
+SKILL_MAX_BYTES = 2 * 1024 * 1024   # 上传上限 2MB：Skill 是工艺知识不是素材库（上传接口按此流式限量）
+_BINARY_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".mp4", ".mp3", ".wav", ".zip")
+
+
+def _read_text(p: Path) -> str:
+    """文本读取：非法 UTF-8 字节替换而非抛错（用户上传的 Skill 可能带 BOM/GBK 残留），
+    避免单个坏文件拖垮整个 Skill 目录的加载。"""
+    return p.read_text(encoding="utf-8", errors="replace")
+
+
+def _decode_utf8(data: bytes, what: str) -> str:
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ValueError(f"{what} 不是 UTF-8 文本（请另存为 UTF-8 编码后重传）") from None
 
 
 def _frontmatter(text: str) -> dict:
@@ -33,7 +47,7 @@ def _frontmatter(text: str) -> dict:
 
 
 def _parse(md_path: Path) -> dict:
-    text = md_path.read_text(encoding="utf-8")
+    text = _read_text(md_path)
     meta = _frontmatter(text)
     name = md_path.parent.name                       # 标准：name 必须与目录一致，目录名为准
     description = meta.get("description", "")
@@ -71,7 +85,7 @@ def _ref_title(p: Path) -> str:
     """资源一句话摘要：取首个标题/非空行，供 L2 索引选型。"""
     if p.suffix != ".md":
         return ""
-    for line in p.read_text(encoding="utf-8").splitlines():
+    for line in _read_text(p).splitlines():
         t = line.strip().lstrip("#").strip()
         if t and not t.startswith("---"):
             return t[:60]
@@ -97,15 +111,20 @@ def load(name: str, ref: str | None = None) -> str:
         target = (root / ref).resolve()
         if not target.is_relative_to(root.resolve()) or not target.is_file():
             raise KeyError(f"参考文件不存在: {name}/{ref}，可用: {list_refs(name)}")
-        return target.read_text(encoding="utf-8")
-    text = (root / "SKILL.md").read_text(encoding="utf-8")
+        if target.suffix.lower() in _BINARY_EXTS:
+            raise KeyError(f"参考文件是二进制资源（{target.suffix}），无法作为文本加载: {name}/{ref}")
+        try:
+            return target.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            raise KeyError(f"参考文件不是 UTF-8 文本（可能是图片/音视频等二进制资源）: {name}/{ref}") from None
+    text = _read_text(root / "SKILL.md")
     refs = list_refs(name)
     if refs:
         lines = []
         for r in refs:
             p = root / r
             title = _ref_title(p)
-            size = len(p.read_text(encoding="utf-8"))
+            size = len(_read_text(p))
             lines.append(f"- {r}" + (f" — {title}" if title else "") + f"（约{size}字）")
         text += ("\n\n## 参考文件（L3 资源，用 load_skill(name=\"" + name
                  + "\", ref=\"相对路径\") 按需加载，不要凭记忆猜内容）\n" + "\n".join(lines))
@@ -149,11 +168,11 @@ def create_skill(name: str, description: str, content: str) -> dict:
 def install_upload(filename: str, data: bytes) -> dict:
     """上传安装：.md 单文件（name 取 frontmatter 或文件名）；.zip 包（根或唯一顶层目录含 SKILL.md，
     资源目录一并保留）。zip 逐条目防穿越，总量限 2MB。"""
-    if len(data) > _SKILL_MAX_BYTES:
-        raise ValueError("文件超过 2MB 上限")
+    if len(data) > SKILL_MAX_BYTES:
+        raise ValueError(f"文件超过 {SKILL_MAX_BYTES // 1024 // 1024}MB 上限")
     ext = Path(filename or "").suffix.lower()
     if ext == ".md":
-        text = data.decode("utf-8")
+        text = _decode_utf8(data, "上传的 SKILL.md")
         meta = _frontmatter(text)
         name = _safe_name(meta.get("name") or Path(filename).stem)
         _ensure_free(name)
@@ -170,7 +189,7 @@ def install_upload(filename: str, data: bytes) -> dict:
         names = [n for n in zf.namelist() if not n.endswith("/")]
         if any(n.startswith(("/", "\\")) or ".." in Path(n).parts for n in names):
             raise ValueError("zip 含非法路径（绝对路径/穿越），已拒绝")
-        if sum(i.file_size for i in zf.infolist()) > _SKILL_MAX_BYTES * 4:
+        if sum(i.file_size for i in zf.infolist()) > SKILL_MAX_BYTES * 4:
             raise ValueError("zip 解压后超过 8MB 上限")
         skills_at_root = [n for n in names if n == "SKILL.md"]
         tops = {n.split("/")[0] for n in names}
@@ -181,26 +200,29 @@ def install_upload(filename: str, data: bytes) -> dict:
             prefix = next(iter(tops)) + "/"
             if prefix + "SKILL.md" not in names:
                 raise ValueError("zip 内未找到 SKILL.md")
-        md = zf.read(prefix + "SKILL.md").decode("utf-8")
+        md = _decode_utf8(zf.read(prefix + "SKILL.md"), "zip 内的 SKILL.md")
         meta = _frontmatter(md)
         name = _safe_name(meta.get("name") or (prefix.rstrip("/") if prefix else Path(filename).stem))
         _ensure_free(name)
         root = config.SKILLS_DIR / name
         root.mkdir(parents=True)
-        for n in names:
-            if not n.startswith(prefix):
-                continue
-            rel = n[len(prefix):]
-            if not rel or rel == ".user" or rel == ".disabled":
-                continue
-            target = (root / rel).resolve()
-            if not target.is_relative_to(root.resolve()):
-                raise ValueError("zip 含非法路径，已拒绝")
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(zf.read(n))
-        if not (root / "SKILL.md").exists():
-            shutil.rmtree(root, ignore_errors=True)
-            raise ValueError("zip 内未找到 SKILL.md")
+        try:
+            for n in names:
+                if not n.startswith(prefix):
+                    continue
+                rel = n[len(prefix):]
+                if not rel or rel == ".user" or rel == ".disabled":
+                    continue
+                target = (root / rel).resolve()
+                if not target.is_relative_to(root.resolve()):
+                    raise ValueError("zip 含非法路径，已拒绝")
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(zf.read(n))
+            if not (root / "SKILL.md").exists():
+                raise ValueError("zip 内未找到 SKILL.md")
+        except BaseException:
+            shutil.rmtree(root, ignore_errors=True)   # 半成品不落地：否则同名重传会报「已存在」
+            raise
         (root / ".user").touch()
         return _parse(root / "SKILL.md")
 

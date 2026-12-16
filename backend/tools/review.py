@@ -10,7 +10,7 @@ from pathlib import Path
 from sqlalchemy import select
 
 from .. import config
-from ..harness import canon
+from ..harness import canon, guardrails
 from ..media import ffmpeg
 from ..models import Asset, Brief, Script, Shot, Storyboard, jdump, jload
 from ..providers import llm
@@ -69,10 +69,10 @@ async def review_video(ctx, args):
         else:
             content[0]["text"] += '\n只输出 JSON：{"pass": true/false, "issues": ["..."], "suggestion": "重生成时的提示词修改建议"}'
         content += _frame_content([first, mid, last])
-        resp = await llm.chat(
+        resp = await guardrails.chat_guarded(ctx.session.id, llm.chat(
             [{"role": "user", "content": content}],
             model=config.default_model("vision"), stream=False, temperature=0.2,
-        )
+        ))
     verdict = _parse_verdict(resp["text"])
     # 核查结论落库：compose 闸门与改稿决策的结构化依据
     record = {**verdict, "asset_id": a.id, "reviewed_at": time.time()}
@@ -88,8 +88,42 @@ async def review_video(ctx, args):
     return {"asset_id": a.id, **verdict}
 
 
+SEAM_BATCH = 6  # 单次视觉调用的接缝数（控制帧数）；超出部分分批调用后合并
+
+
+async def _review_seam_batch(ctx, batch: list, total: int, start: int) -> list[dict]:
+    """核查一批接缝，返回与 batch 等长、按库中镜头对齐的裁决列表。"""
+    with tempfile.TemporaryDirectory(prefix="bv_seam_") as tmp:
+        content = [{"type": "text", "text":
+                    f"以下是成片中第 {start + 1}-{start + len(batch)} 个相邻接缝（共 {total} 个），"
+                    "每缝 2 张图：前镜尾帧 + 后镜首帧（按顺序）。"
+                    "请逐缝裁决：身份/场景/光线连续性、动作跳变感。"
+                    '只输出 JSON：{"seams": [{"between": [前镜idx, 后镜idx], "pass": true/false, '
+                    '"issues": ["..."], "suggestion": "修复建议", "mode": "cut或chain或bridge"}]}\n'
+                    "mode 含义：cut=可接受硬切；chain=用前镜尾帧作后镜首帧重生成（首尾帧咬合）；bridge=需加桥接镜头/转场。"}]
+        for i, (prev, nxt, pa, na) in enumerate(batch):
+            lf = await ffmpeg.extract_edge_frame(pa.path, Path(tmp) / f"s{i}_last.jpg", "last")
+            ff = await ffmpeg.extract_edge_frame(na.path, Path(tmp) / f"s{i}_first.jpg", "first")
+            content.append({"type": "text", "text": f"接缝 {prev.idx}→{nxt.idx}："})
+            content += _frame_content([lf, ff])
+        resp = await guardrails.chat_guarded(ctx.session.id, llm.chat(
+            [{"role": "user", "content": content}],
+            model=config.default_model("vision"), stream=False, temperature=0.2,
+        ))
+    got = _parse_verdict(resp["text"]).get("seams") or []
+    out = []
+    for i, (prev, nxt, _pa, _na) in enumerate(batch):
+        item = got[i] if i < len(got) and isinstance(got[i], dict) else {}
+        # between 以库中镜头 idx 为准（模型写错/漏写不影响对齐）；漏答的接缝按未裁决处理
+        out.append({**item, "between": [prev.idx, nxt.idx]})
+    return out
+
+
 async def review_continuity(ctx, args):
-    """接缝核查（逐缝裁决）：相邻镜头尾帧×首帧比对，输出 cut/chain/bridge 修复建议。"""
+    """接缝核查（逐缝裁决）：相邻镜头尾帧×首帧比对，输出 cut/chain/bridge 修复建议。
+
+    每 6 缝一批分批调用后合并：长视频几十个接缝不再只审前 6 个（其余接缝等于没检就进合成）。
+    """
     sb = ctx.db.get(Storyboard, args["storyboard_id"])
     if sb is None or sb.project_id != ctx.project.id:
         return {"error": f"分镜不存在: {args['storyboard_id']}"}
@@ -102,31 +136,22 @@ async def review_continuity(ctx, args):
             seams.append((prev, nxt, pa, na))
     if not seams:
         return {"error": "没有相邻且均有产物的镜头可核查接缝"}
-    seams = seams[:6]  # 控制单次视觉调用帧数
-    with tempfile.TemporaryDirectory(prefix="bv_seam_") as tmp:
-        content = [{"type": "text", "text":
-                    f"以下是成片中 {len(seams)} 个相邻接缝，每缝 2 张图：前镜尾帧 + 后镜首帧（按顺序）。"
-                    "请逐缝裁决：身份/场景/光线连续性、动作跳变感。"
-                    '只输出 JSON：{"seams": [{"between": [前镜idx, 后镜idx], "pass": true/false, '
-                    '"issues": ["..."], "suggestion": "修复建议", "mode": "cut或chain或bridge"}]}\n'
-                    "mode 含义：cut=可接受硬切；chain=用前镜尾帧作后镜首帧重生成（首尾帧咬合）；bridge=需加桥接镜头/转场。"}]
-        for i, (prev, nxt, pa, na) in enumerate(seams):
-            lf = await ffmpeg.extract_edge_frame(pa.path, Path(tmp) / f"s{i}_last.jpg", "last")
-            ff = await ffmpeg.extract_edge_frame(na.path, Path(tmp) / f"s{i}_first.jpg", "first")
-            content.append({"type": "text", "text": f"接缝 {prev.idx}→{nxt.idx}："})
-            content += _frame_content([lf, ff])
-        resp = await llm.chat(
-            [{"role": "user", "content": content}],
-            model=config.default_model("vision"), stream=False, temperature=0.2,
-        )
-    verdict = _parse_verdict(resp["text"])
+    verdicts: list[dict] = []
+    for start in range(0, len(seams), SEAM_BATCH):
+        verdicts += await _review_seam_batch(ctx, seams[start:start + SEAM_BATCH], len(seams), start)
     spec = jload(sb.spec_json)
-    spec["continuity_review"] = {**verdict, "reviewed_at": time.time()}
+    spec["continuity_review"] = {"seams": verdicts, "reviewed_at": time.time()}
     sb.spec_json = jdump(spec)
     ctx.db.flush()
-    return {"storyboard_id": sb.id, **verdict,
-            "note": "pass=false 的接缝按 mode 修复：chain=generate_video 传 chain_from_shot_id 重生成后镜；"
-                    "bridge=加桥接镜头或 compose_video 传 crossfade_sec 叠化。"}
+    failed = [v["between"] for v in verdicts if v.get("pass") is False]
+    unreviewed = [v["between"] for v in verdicts if v.get("pass") is None]
+    return {"storyboard_id": sb.id, "seams": verdicts,
+            "reviewed_seams": len(verdicts), "total_seams": len(seams),
+            "failed_seams": failed, "unreviewed_seams": unreviewed,
+            "note": (f"{len(failed)} 个接缝不通过，按 mode 修复：" if failed else "接缝全部通过。")
+                    + "chain=generate_video 传 chain_from_shot_id 重生成后镜；"
+                      "bridge=加桥接镜头或 compose_video 传 crossfade_sec 叠化。"
+                    + (" 有接缝未得出结论（unreviewed_seams），请重新核查。" if unreviewed else "")}
 
 
 async def review_report(ctx, args):
@@ -143,8 +168,8 @@ async def review_report(ctx, args):
     if verdict == "revise" and not hard:
         return {"error": "verdict=revise 必须给出 hard_issues 硬伤清单；润色建议放 soft_notes，不升级为硬伤"}
     canon.record_decision(ctx.db, ctx.project,
-                          f"质量审查（{kind} {tid[:8]}）：{verdict}，硬伤{len(hard)}条"
-                          + (f"，首条：{hard[0][:80]}" if hard else ""))
+                          f"质量审查（{kind} {tid}）：{verdict}，硬伤{len(hard)}条"
+                          + (f"，首条：{hard[0][:80]}" if hard else ""), source="review")
     ctx.db.flush()
     return {"target_kind": kind, "target_id": tid, "verdict": verdict,
             "hard_issues": hard, "soft_notes": soft,
@@ -167,10 +192,10 @@ async def fetch_video_frames(ctx, args):
                     "请拉片解析：逐帧描述画面内容与推测时间码，总结镜头结构、节奏、转场方式、"
                     "主体与风格的成功公式，输出可复刻的分镜建议。用中文。"}]
         content += _frame_content(frames)
-        resp = await llm.chat(
+        resp = await guardrails.chat_guarded(ctx.session.id, llm.chat(
             [{"role": "user", "content": content}],
             model=config.default_model("vision"), stream=False,
-        )
+        ))
     return {"asset_id": a.id, "duration": dur, "frames": n, "analysis": resp["text"]}
 
 

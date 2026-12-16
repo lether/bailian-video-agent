@@ -12,16 +12,19 @@ async def asset_list(ctx, args):
     q = select(Asset).where(Asset.project_id == ctx.project.id)
     if args.get("kind"):
         q = q.where(Asset.kind == args["kind"])
-    rows = ctx.db.scalars(q.order_by(Asset.created_at.desc()).limit(args.get("limit", 30))).all()
+    limit = max(1, min(int(args.get("limit", 30)), 200))
     kw = (args.get("query") or "").lower()
     out = []
-    for a in rows:
+    # 关键词在应用层匹配：必须先过滤再截断，否则较早入库的匹配素材会被 limit 挤出结果
+    for a in ctx.db.scalars(q.order_by(Asset.created_at.desc())).all():
         tags = jload(a.tags_json, [])
         hay = f"{a.description} {' '.join(tags)} {a.kind} {a.source}".lower()
         if kw and kw not in hay:
             continue
         out.append({"asset_id": a.id, "kind": a.kind, "source": a.source,
                     "description": a.description, "tags": tags})
+        if len(out) >= limit:
+            break
     return {"assets": out, "total": len(out)}
 
 

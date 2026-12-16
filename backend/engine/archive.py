@@ -12,6 +12,9 @@ from .. import config
 from ..models import Asset, jdump
 from ..media import ffmpeg
 
+# 各类型产物的最小体积：低于此值基本是错误页/占位文件而非有效媒体
+MIN_BYTES = {"image": 1024, "audio": 4096, "video": 10240}
+
 
 async def download(url: str, dest: Path):
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -32,6 +35,15 @@ async def download(url: str, dest: Path):
         raise RuntimeError("下载文件为空")
 
 
+async def validate_media(path: Path, kind: str):
+    """归档校验：体积下限 + 可解码探测，拦住把错误页/残缺文件当产物入库。抛 RuntimeError。"""
+    size = path.stat().st_size if path.exists() else 0
+    if size < MIN_BYTES.get(kind, 1):
+        raise RuntimeError(f"产物文件过小（{size} 字节），疑似残缺或非媒体内容")
+    if not await ffmpeg.is_decodable(path):
+        raise RuntimeError("产物文件无法解码，疑似损坏或格式非法")
+
+
 async def archive_url(db, project_id: str, url: str, kind: str, source: str = "generated",
                       description: str = "", meta: dict | None = None) -> Asset:
     """下载远程产物 → 素材库（含缩略图）。返回已持久化的 Asset。"""
@@ -39,6 +51,11 @@ async def archive_url(db, project_id: str, url: str, kind: str, source: str = "g
     aid = uuid.uuid4().hex
     dest = config.ASSETS_DIR / project_id / f"{aid}{ext}"
     await download(url, dest)
+    try:
+        await validate_media(dest, kind)
+    except Exception:
+        dest.unlink(missing_ok=True)   # 校验不过不留残文件
+        raise
     thumb = dest.with_name(f"{aid}_thumb.jpg")
     try:
         await ffmpeg.thumbnail(dest, thumb, is_video=(kind == "video"))

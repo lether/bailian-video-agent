@@ -54,3 +54,11 @@ def hint(code: str) -> str:
 def from_response(code: str | None, message: str | None) -> ProviderError:
     cat, retryable = classify(code, message)
     return ProviderError(cat, f"{code or ''}: {message or ''} | {hint(cat)}", retryable)
+
+
+def error_text(e: BaseException) -> str:
+    """异常文本规范化：空消息异常（包装异常/系统调用异常）回落到类名。
+
+    运行记录里出现过 {"error": ""}：空错误串让模型无从自纠，也让 Trace 无法定位。
+    """
+    return str(e).strip() or type(e).__name__

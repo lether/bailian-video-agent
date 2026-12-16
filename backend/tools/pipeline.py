@@ -28,17 +28,55 @@ async def brief_create(ctx, args):
             "note": "故事为草稿：向用户展示分章文字故事（chapters）与主题/规格/声音计划，获同意后 brief_confirm。"}
 
 
-async def brief_confirm(ctx, args):
-    b = ctx.db.get(Brief, args["brief_id"])
-    if b is None or b.project_id != ctx.project.id:
-        return {"error": f"简报不存在: {args['brief_id']}"}
+def confirm_brief(db, project, brief_id: str, source: str = "user") -> dict:
+    """简报确认（Agent 工具与界面按钮共用）：置 confirmed 并留痕故事圣经。"""
+    b = db.get(Brief, brief_id)
+    if b is None or b.project_id != project.id:
+        return {"error": f"简报不存在: {brief_id}"}
     b.status = "confirmed"
     c = jload(b.content_json)
-    canon.record_decision(ctx.db, ctx.project,
+    canon.record_decision(db, project,
                           f"S1 简报确认：主题={c.get('theme', '')}，风格={c.get('style', '')}，"
-                          f"{len(c.get('chapters') or [])}章/{c.get('total_duration', '?')}s")
-    ctx.db.flush()
+                          f"{len(c.get('chapters') or [])}章/{c.get('total_duration', '?')}s", source=source)
+    db.flush()
     return {"ok": True, "brief_id": b.id, "status": b.status}
+
+
+async def brief_confirm(ctx, args):
+    return confirm_brief(ctx.db, ctx.project, args["brief_id"])
+
+
+def mark_scripts_stale(db, brief_id: str) -> int:
+    """故事改稿：据旧版故事改编且已确认的剧本回草稿（分镜闸门随之重新把关）。返回受影响数量。"""
+    n = 0
+    for s in db.scalars(select(Script).where(Script.brief_id == brief_id, Script.status == "confirmed")).all():
+        c = jload(s.content_json)
+        c["stale"] = "故事已改稿：本剧本据旧版故事改编，需按新故事修订并重新确认"
+        s.content_json = jdump(c)
+        s.status = "draft"
+        n += 1
+    return n
+
+
+def mark_storyboards_stale(db, project_id: str) -> int:
+    """剧本改稿：已确认的分镜回草稿（生成闸门按 draft 拦截，要求用户重新确认）。返回受影响数量。"""
+    n = 0
+    for sb in db.scalars(select(Storyboard).where(
+            Storyboard.project_id == project_id, Storyboard.status != "draft")).all():
+        spec = jload(sb.spec_json)
+        spec["stale"] = "剧本已改稿：本分镜据旧版剧本切分，需按新剧本调整并重新确认"
+        sb.spec_json = jdump(spec)
+        sb.status = "draft"
+        n += 1
+    return n
+
+
+def _shrink_warning(old_text: str, new_text: str) -> dict:
+    """整体重写后正文量骤降（原文超 2000 字且不足原六成）时提示复核，防模型偷懒只写梗概。"""
+    if len(old_text) > 2000 and len(new_text) < len(old_text) * 0.6:
+        return {"warning": f"正文量由 {len(old_text)} 字降至 {len(new_text)} 字，明显缩水；"
+                           f"如非用户要求删减，请补全细节后重新提交。"}
+    return {}
 
 
 async def story_update(ctx, args):
@@ -55,6 +93,7 @@ async def story_update(ctx, args):
     if not chapters:
         return {"error": "chapters 不能为空"}
     c = jload(b.content_json)
+    old_story = str(c.get("story") or "")
     appended = 0
     if args.get("mode") == "append":
         # 新增章：只传新章，现有章节在库内保留（旧简报无 chapters 按空行分段降级）
@@ -69,13 +108,17 @@ async def story_update(ctx, args):
         c["total_duration"] = args["total_duration"]  # 剧本加长扩写时同步总时长
     b.content_json = jdump(c)
     b.status = "draft"
+    stale = mark_scripts_stale(ctx.db, b.id)
     canon.record_decision(ctx.db, ctx.project,
                           f"故事改稿（{args.get('mode') or 'replace'}）：现 {len(chapters)} 章，"
                           f"新章标题={[ch['title'] for ch in chapters[-3:]]}，回草稿待重新确认")
     ctx.db.flush()
     return {"brief_id": b.id, "status": b.status, "chapters": len(chapters), "updated": True,
             **({"appended": appended} if appended else {}),
-            "note": "故事已更新并回草稿：向用户展示修改后各章，获同意后重新 brief_confirm（剧本需据新故事改编）。"}
+            **({"stale_scripts": stale} if stale else {}),
+            **(_shrink_warning(old_story, c["story"]) if args.get("mode") != "append" else {}),
+            "note": "故事已更新并回草稿：向用户展示修改后各章，获同意后重新 brief_confirm（剧本需据新故事改编）。"
+                    + (f" 据旧故事改编的 {stale} 份剧本已同步回草稿，需修订后重新确认。" if stale else "")}
 
 
 _MANIFEST_ALIASES = {"角色": "characters", "场景": "scenes", "道具": "props",
@@ -123,6 +166,7 @@ async def script_update(ctx, args):
     if not beats:
         return {"error": "beats 不能为空"}
     c = jload(s.content_json)
+    old_beats = jdump(c.get("beats") or [])
     appended = 0
     if args.get("mode") == "append":
         # 扩写追加：只传新节拍，现有节拍在库内逐字保留
@@ -132,26 +176,40 @@ async def script_update(ctx, args):
     manifest = _normalize_manifest(args.get("manifest")) if args.get("manifest") is not None else c.get("manifest") or {}
     s.content_json = jdump({"beats": beats, "manifest": manifest, "total_duration_sec": total})
     s.status = "draft"
+    stale = mark_storyboards_stale(ctx.db, ctx.project.id)
     canon.record_decision(ctx.db, ctx.project,
                           f"剧本改稿（{args.get('mode') or 'replace'}）：现 {len(beats)} 节拍/{total}s，回草稿待重新确认")
     ctx.db.flush()
     return {"script_id": s.id, "status": s.status, "beats": len(beats), "total_duration_sec": total,
             **({"appended": appended} if appended else {}),
+            **({"stale_storyboards": stale} if stale else {}),
+            **(_shrink_warning(old_beats, jdump(beats)) if args.get("mode") != "append" else {}),
             "note": "剧本已更新并回草稿：向用户展示修改后节拍，获同意后重新 script_confirm；"
-                    "若分镜已存在，需据新剧本重新切镜；总时长变化时同步 brief.total_duration。"}
+                    "若分镜已存在，需据新剧本重新切镜；总时长变化时同步 brief.total_duration。"
+                    + (" 现有分镜已同步回草稿：按新剧本调整后需用户重新确认才会生成。" if stale else "")}
+
+
+def confirm_script(db, project, script_id: str, source: str = "user") -> dict:
+    """剧本确认（Agent 工具与界面按钮共用）：所属简报须已确认，防止越过故事确认直接放行分镜。"""
+    s = db.get(Script, script_id)
+    if s is None or s.project_id != project.id:
+        return {"error": f"剧本不存在: {script_id}"}
+    b = db.get(Brief, s.brief_id) if s.brief_id else None
+    if b is None or b.project_id != project.id or b.status != "confirmed":
+        return {"error": "所属故事简报尚未确认：请先展示故事（或概要）并 brief_confirm，再确认剧本"}
+    c = jload(s.content_json)
+    if c.pop("stale", None):        # 重新确认即认可修订后的剧本
+        s.content_json = jdump(c)
+    s.status = "confirmed"
+    canon.record_decision(db, project,
+                          f"S2 剧本确认：{len(c.get('beats') or [])}节拍，"
+                          f"角色={(c.get('manifest') or {}).get('characters', [])}", source=source)
+    db.flush()
+    return {"ok": True, "script_id": s.id, "status": s.status}
 
 
 async def script_confirm(ctx, args):
-    s = ctx.db.get(Script, args["script_id"])
-    if s is None or s.project_id != ctx.project.id:
-        return {"error": f"剧本不存在: {args['script_id']}"}
-    s.status = "confirmed"
-    c = jload(s.content_json)
-    canon.record_decision(ctx.db, ctx.project,
-                          f"S2 剧本确认：{len(c.get('beats') or [])}节拍，"
-                          f"角色={(c.get('manifest') or {}).get('characters', [])}")
-    ctx.db.flush()
-    return {"ok": True, "script_id": s.id, "status": s.status}
+    return confirm_script(ctx.db, ctx.project, args["script_id"])
 
 
 def plan_total(eff: dict, seams: list) -> float:
@@ -309,7 +367,7 @@ registry.register(
     "story_update", "修改文字故事：mode=replace（默认，按用户意见整体重写 chapters [{title,text}]）；"
     "mode=append（新增章节：只传新章，现有章节自动保留，用户给主题时为新章补全标题与正文）。story 自动拼接。"
     "可选 total_duration 同步总时长（剧本加长扩写时用）。"
-    "简报回草稿需重新 brief_confirm；若剧本已产出，应据新故事重新 script_create 或 script_update。",
+    "简报回草稿需重新 brief_confirm；已确认的剧本会同步回草稿（stale），须据新故事 script_update 修订后重新确认。",
     {"type": "object", "properties": {
         "brief_id": {"type": "string"},
         "mode": {"type": "string", "enum": ["replace", "append"],
@@ -336,7 +394,8 @@ registry.register(
 registry.register(
     "script_update", "剧本扩写/改稿：mode=replace（默认，整体重写 beats，未涉及节拍逐字保留）；"
     "mode=append（扩写追加：只传新节拍，现有节拍自动保留）。manifest 不传则逐字保留（身份锁源头）；"
-    "总时长自动按 beats 重算。剧本回草稿需重新 script_confirm；分镜已存在时需重新切镜。",
+    "总时长自动按 beats 重算。剧本回草稿需重新 script_confirm；已确认的分镜会同步回草稿，"
+    "需据新剧本 storyboard_update 调整并让用户重新确认后才会生成。",
     {"type": "object", "properties": {
         "script_id": {"type": "string"},
         "mode": {"type": "string", "enum": ["replace", "append"],
@@ -348,7 +407,7 @@ registry.register(
     script_update,
 )
 registry.register(
-    "script_confirm", "用户已同意剧本：置 confirmed（分镜阶段前置）。",
+    "script_confirm", "用户已同意剧本：置 confirmed（分镜阶段前置）。所属简报须已 brief_confirm。",
     {"type": "object", "properties": {"script_id": {"type": "string"}}, "required": ["script_id"]},
     script_confirm,
 )

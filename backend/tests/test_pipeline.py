@@ -157,7 +157,8 @@ async def test_edit_plan_validation(db, session, project):
         "storyboard_id": sb["storyboard_id"],
         "seams": [{"after_idx": 0, "transition": "cut"}, {"after_idx": 1, "transition": "cut"}],
         "color": {"preset": "neon"}}))
-    assert "preset 非法" in r["error"]
+    # 嵌套参数在 handler 之前就被 schema 校验拦截（错误带字段路径）
+    assert "color.preset" in r["error"] and "取值非法" in r["error"]
 
 
 async def test_compose_executes_edit_plan(db, session, project, monkeypatch, fake_provider):

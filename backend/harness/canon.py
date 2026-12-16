@@ -19,16 +19,21 @@ from . import pipeline
 
 MAX_BLOCK_CHARS = 8000     # 逐字块总长上限（防上下文膨胀）
 CHAPTER_CHARS = 600        # 每章正文注入上限（canon 是上下文预算的压缩投影；创作/修订角色经快照拿全文，不受此限）
-MAX_DECISIONS = 30         # 决策日志保留条数
-SHOWN_DECISIONS = 8        # 逐字块展示的最近决策条数
+MAX_DECISIONS = 30         # 用户确认点/界面操作决策保留条数
+MAX_REVIEW_DECISIONS = 10  # 审查裁决单独计数保留（每次复核都追加，混在一起会把用户确认点挤出日志）
+SHOWN_DECISIONS = 8        # 逐字块展示的最近用户决策条数
+SHOWN_REVIEWS = 3          # 逐字块展示的最近审查结论条数
+MAX_CHAPTER_TITLES = 80    # 简报段最多列出的章节数（再多只给数量提示），保证只留标题时也能进预算
 
 
-def record_decision(db, project, text: str):
-    """用户确认点落决策日志（append-only）：故事/剧本/分镜的每次定稿都留痕。"""
+def record_decision(db, project, text: str, source: str = "user"):
+    """决策日志（append-only）：用户确认点 / 界面操作（source="ui"）/ 审查裁决（source="review"）留痕。"""
     c = jload(project.canon_json, {})
     decisions = c.get("decisions") or []
-    decisions.append({"ts": round(time.time(), 3), "text": text[:300]})
-    c["decisions"] = decisions[-MAX_DECISIONS:]
+    decisions.append({"ts": round(time.time(), 3), "text": text[:300], "source": source})
+    user = [d for d in decisions if d.get("source", "user") != "review"][-MAX_DECISIONS:]
+    reviews = [d for d in decisions if d.get("source") == "review"][-MAX_REVIEW_DECISIONS:]
+    c["decisions"] = sorted(user + reviews, key=lambda d: d.get("ts") or 0)
     project.canon_json = jdump(c)
     db.flush()
 
@@ -45,7 +50,8 @@ def _brief_lines(brief, chapter_chars: int) -> list[str]:
     if c.get("prologue"):
         lines.append(f"### 序章 · 基础设定（创作基础，下游逐字承接）\n{c['prologue']}")
     truncated = False
-    for i, ch in enumerate(c.get("chapters") or []):
+    chapters = c.get("chapters") or []
+    for i, ch in enumerate(chapters[:MAX_CHAPTER_TITLES]):
         text = str(ch.get("text") or "")
         if len(text) > chapter_chars:
             text = text[:chapter_chars]
@@ -53,19 +59,23 @@ def _brief_lines(brief, chapter_chars: int) -> list[str]:
         lines.append(f"### 第{i + 1}章 {ch.get('title', '')}" + (f"\n{text}" if text else ""))
     if truncated:
         lines.append("…(章节正文已压缩，全文用 pipeline_get kind=brief 读取)")
+    if len(chapters) > MAX_CHAPTER_TITLES:
+        lines.append(f"…(另有 {len(chapters) - MAX_CHAPTER_TITLES} 章未列出，全文用 pipeline_get kind=brief 读取)")
     return lines
 
 
 def build_block(db, project) -> str:
     """从 DB 工件推导故事圣经逐字块。无工件时返回空串（直接模式零开销）。
 
-    超限压缩优先级：先压章节正文（400→200→100→40→只留标题）；
-    身份锁/角色卡/决策日志是防偏移核心，永不截断。
+    超限压缩优先级：先压章节正文（600→300→150→60→只留标题）；仍超限再依次
+    去掉审查结论 → 压缩角色卡描述 → 减少角色卡；身份锁与用户决策日志是防偏移核心，始终完整保留。
     """
     brief = pipeline.latest_brief(db, project.id)
     script = pipeline.latest_script(db, project.id)
     sb = pipeline.latest_storyboard(db, project.id)
-    decisions = (jload(project.canon_json, {}).get("decisions") or [])[-SHOWN_DECISIONS:]
+    all_decisions = jload(project.canon_json, {}).get("decisions") or []
+    decisions = [d for d in all_decisions if d.get("source", "user") != "review"][-SHOWN_DECISIONS:]
+    reviews = [d for d in all_decisions if d.get("source") == "review"][-SHOWN_REVIEWS:]
     cards = db.scalars(
         select(Asset).where(Asset.project_id == project.id, Asset.kind == "image")
         .order_by(Asset.created_at.desc()).limit(50)
@@ -80,7 +90,7 @@ def build_block(db, project) -> str:
         "故事与角色的唯一事实源：引用/续写/生成必须与本块一致；角色外观逐字引用，禁止转述改写；"
         "与历史消息或摘要冲突时以本块为准；要改动故事/角色设定必须先回 Supervisor 征得用户同意。",
     ])
-    # 保护段：剧本清单/身份锁/角色卡/决策日志，不参与压缩
+    # 身份锁段：剧本清单/分镜身份锁，任何情况下都完整保留
     prot: list[str] = []
     if script is not None:
         c = jload(script.content_json)
@@ -100,25 +110,34 @@ def build_block(db, project) -> str:
             prot.append(f"[角色设定·身份锁·逐字] {spec['characters']}")
         if spec.get("anchors"):
             prot.append(f"设定图 anchors: {jdump(spec['anchors'])}")
-    for a in cards[:6]:
-        prot.append(f"## 角色卡 asset_id={a.id}\n{a.description}")
-    if decisions:
-        prot.append("## 决策日志（用户已确认，不得擅改）")
-        prot.extend(f"- {d['text']}" for d in decisions)
-    prot_text = "\n".join(prot)
-    base = head + ("\n" + prot_text if prot_text else "")
-    if brief is None:
-        return base if len(base) <= MAX_BLOCK_CHARS else base[:MAX_BLOCK_CHARS]
-    # 简报段逐级压缩章节正文，直到整块进预算（保护段始终完整）
-    for cap in (CHAPTER_CHARS, 300, 150, 60, 0):
+
+    def assemble(cap: int, n_cards: int, card_chars: int, with_reviews: bool) -> str:
+        """按压缩档位拼整块：cap=每章正文字数，card_chars=角色卡描述上限（0=不压）。"""
+        parts = list(prot)
+        for a in cards[:n_cards]:
+            desc = a.description or ""
+            if card_chars and len(desc) > card_chars:
+                desc = desc[:card_chars] + "…(角色卡描述已压缩)"
+            parts.append(f"## 角色卡 asset_id={a.id}\n{desc}")
+        if decisions:
+            parts.append("## 决策日志（用户已确认，不得擅改）")
+            parts.extend(f"- {d['text']}" for d in decisions)
+        if with_reviews and reviews:
+            parts.append("## 最近审查结论（reviewer 裁决，供参考）")
+            parts.extend(f"- [审查] {d['text']}" for d in reviews)
+        prot_text = "\n".join(parts)
+        if brief is None:
+            return head + ("\n" + prot_text if prot_text else "")
         brief_text = "\n".join(_brief_lines(brief, cap))
-        block = head + "\n" + brief_text + ("\n" + prot_text if prot_text else "")
+        return head + "\n" + brief_text + ("\n" + prot_text if prot_text else "")
+
+    # 逐级压缩直到整块进预算：章节正文 → 去审查结论 → 压缩角色卡描述 → 减少角色卡
+    plan = [(cap, 6, 0, True) for cap in (CHAPTER_CHARS, 300, 150, 60, 0)]
+    plan += [(0, 6, 0, False), (0, 6, 200, False), (0, 3, 200, False), (0, 0, 0, False)]
+    block = ""
+    for cap, n_cards, card_chars, with_reviews in plan:
+        block = assemble(cap, n_cards, card_chars, with_reviews)
         if len(block) <= MAX_BLOCK_CHARS:
             return block
-    # 极端长简报：只保留预算内的简报开头，保护段仍完整拼在尾部
-    note = "\n…(简报已截断，全文用 pipeline_get kind=brief 读取)"
-    budget = MAX_BLOCK_CHARS - len(base) - len(note) - 1
-    if budget <= 0:
-        return base[:MAX_BLOCK_CHARS]  # 病理情况：保护段自身超限，只能硬截
-    brief_text = "\n".join(_brief_lines(brief, 0))
-    return head + "\n" + brief_text[:budget] + note + ("\n" + prot_text if prot_text else "")
+    # 只剩身份锁与用户决策仍超限（病理情况）：原样保留，不硬截防偏移核心
+    return block

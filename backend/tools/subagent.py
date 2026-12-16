@@ -1,7 +1,7 @@
 """子代理分治（6.7）：隔离上下文的子 Loop，只读工具子集，无计费能力。
 
 主 Loop 只接收结论摘要，子任务的中间工具结果不污染主上下文。
-适用：并行核查多镜头、独立拉片分析、素材检索汇总。
+适用：多镜头核查、独立拉片分析、素材检索汇总。
 """
 from __future__ import annotations
 
@@ -44,7 +44,8 @@ async def spawn_subagent(ctx, args):
                         {"role": "subagent", "steps": steps, "stopped": True})
             return {"summary": "用户已停止本轮：子代理中断。", "steps": steps, "stopped": True}
         try:
-            resp = await llm.chat(messages, tools=schemas, on_token=on_token)
+            resp = await guardrails.chat_guarded(
+                ctx.session.id, llm.chat(messages, tools=schemas, on_token=on_token))
         except TurnStopped:
             events.emit(ctx.db, ctx.session.id, "worker_done",
                         {"role": "subagent", "steps": steps, "stopped": True})
@@ -67,6 +68,11 @@ async def spawn_subagent(ctx, args):
         call = resp["tool_calls"][0]
         try:
             result = await registry.dispatch(ctx.db, ctx.session, call)
+        except TurnStopped:
+            # 工具内模型调用（核查/拉片）被停止中断：同模型调用中断收尾，不记为工具错误
+            events.emit(ctx.db, ctx.session.id, "worker_done",
+                        {"role": "subagent", "steps": steps, "stopped": True})
+            return {"summary": "用户已停止本轮：子代理中断。", "steps": steps, "stopped": True}
         except Exception as e:  # 子代理内闸口不挂起主会话，直接结构化回传
             result = {"error": str(e)}
         messages.append({"role": "tool", "tool_call_id": call["id"],
@@ -81,7 +87,7 @@ async def spawn_subagent(ctx, args):
 
 
 registry.register(
-    "spawn_subagent", "派发隔离子任务给子代理（独立上下文、只读工具）：并行核查/拉片分析/检索汇总，返回结论摘要。",
+    "spawn_subagent", "派发隔离子任务给子代理（独立上下文、只读工具）：多镜头核查/拉片分析/检索汇总，返回结论摘要。",
     {"type": "object", "properties": {
         "task": {"type": "string", "description": "子任务描述，含所需 asset_id/task_id 等引用"},
     }, "required": ["task"]},

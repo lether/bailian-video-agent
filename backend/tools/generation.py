@@ -89,7 +89,7 @@ async def estimate_cost(ctx, args):
             "spent_cents": ctx.project.spent_cents,
             "committed_cents": guardrails.committed_cents(ctx.db, ctx.project.id),
             "available_models": models_info,
-            "note": "金额字段 *_cents 单位为分（1元=100分），*_yuan 已换算为元；向用户报价一律用 *_yuan。预估含 10% 余量，实际以账本为准。"}
+            "note": "金额字段 *_cents 单位为分（1元=100分），*_yuan 已换算为元；向用户报价一律用 *_yuan。预估含 10% 余量；记账按单价表（不含余量），实际扣费以百炼账单为准。"}
 
 
 def _unknown_model_error(model: str, kind: str) -> dict:
@@ -181,7 +181,8 @@ async def generate_video(ctx, args):
             if sb.status == "draft" and not policy.get("auto_mode"):
                 raise guardrails.ConfirmationRequired("storyboard", {
                     "storyboard_id": sb.id, "shot_idx": shot.idx,
-                    "message": "分镜尚未获用户确认，请先展示分镜并获得确认。",
+                    "message": f"分镜尚未获用户确认。同意后将确认整份分镜（v{sb.version}）并开始生成镜{shot.idx}，"
+                               "后续镜头不再重复询问；选「我要改」可先调整分镜。",
                 })
         if shot is not None and shot.attempts > config.MAX_AUTO_RETRY:
             return {"error": f"镜{shot.idx} 已重试 {shot.attempts} 次达到上限，请调整提示词/参考图或与用户确认后再试。"}
@@ -235,7 +236,7 @@ async def generate_image(ctx, args):
     m = config.get_model(model)
     if m["type"] != "image":
         return {"error": f"{model} 不是图像模型"}
-    n = int(args.get("n", 1))
+    n = max(1, min(int(args.get("n", 1)), config.MAX_CANDIDATES))  # 单次张数上限，防误传大额批量
     est = config.estimate_image_cost_cents(model, n)
     if not ctx.confirm_override:
         guardrails.check_budget(ctx.db, ctx.project, est)
@@ -285,6 +286,8 @@ async def task_cancel(ctx, args):
     was_submitted = t.provider_task_id is not None
     t.status = CANCELLED
     ctx.db.flush()
+    from ..engine import worker
+    worker.settle_shot(ctx.db, t)  # 取消后镜头不再卡在「生成中」
     return {"ok": True, "task_id": t.id,
             "note": "已标记取消。" + ("平台侧任务可能仍在执行并计费，本地不再跟踪。" if was_submitted else "未提交平台，不产生费用。")}
 
@@ -320,7 +323,7 @@ registry.register(
     {"type": "object", "properties": {
         "prompt": {"type": "string"},
         "refs": {"type": "array", "items": {"type": "string"}},
-        "model": {"type": "string"}, "n": {"type": "integer"}, "size": {"type": "string"},
+        "model": {"type": "string"}, "n": {"type": "integer", "minimum": 1, "maximum": 3}, "size": {"type": "string"},
         "description": {"type": "string"},
     }, "required": ["prompt"]},
     generate_image,

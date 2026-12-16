@@ -61,6 +61,92 @@ async def test_stop_blocks_tool_dispatch(db, project, session, monkeypatch):
     guardrails.clear_paused(session.id)
 
 
+async def test_stop_interrupts_hung_llm(db, project, session, monkeypatch):
+    """模型挂起不吐字时点停止：不等 300 秒读超时，巡检即取消请求并收尾。"""
+    entered = asyncio.Event()
+
+    async def hung_chat(messages, tools=None, on_token=None, **kw):
+        entered.set()
+        await asyncio.sleep(30)  # 模型服务端卡死：始终不返回
+        return {"text": "不应返回", "tool_calls": [], "usage": {}}
+
+    monkeypatch.setattr(llm, "chat", hung_chat)
+    task = asyncio.ensure_future(loop.run_turn(db, session.id, "测试模型挂起时停止"))
+    await asyncio.wait_for(entered.wait(), 2)
+    guardrails.request_stop(session.id)
+    await asyncio.wait_for(task, 3)
+    assert session.status == "idle" and guardrails.is_paused(session.id)
+    assert not guardrails.stop_requested(session.id)
+    assert "已停止" in jload(_msgs(db, session.id, "assistant")[-1].content_json)["text"]
+    guardrails.clear_paused(session.id)
+
+
+async def test_stop_interrupts_hung_worker(db, project, session, monkeypatch):
+    """Worker 的模型调用挂起时点停止：Worker 即时让位，Supervisor 同步收尾。"""
+    entered = asyncio.Event()
+
+    async def fake_chat(messages, tools=None, on_token=None, **kw):
+        if not kw.get("model"):  # Supervisor：派发一个 Worker
+            return {"text": "", "tool_calls": [{"id": "d1", "name": "dispatch_worker",
+                    "arguments": json.dumps({"role": "story-writer", "task": "写一个故事"})}],
+                    "usage": {}}
+        entered.set()             # Worker 的模型调用：挂起
+        await asyncio.sleep(30)
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    task = asyncio.ensure_future(loop.run_turn(db, session.id, "测试 Worker 挂起时停止"))
+    await asyncio.wait_for(entered.wait(), 2)
+    guardrails.request_stop(session.id)
+    await asyncio.wait_for(task, 5)
+    assert session.status == "idle" and not guardrails.stop_requested(session.id)
+    result = jload(_msgs(db, session.id, "tool")[-1].content_json)["result"]
+    assert '"stopped": true' in result  # Worker 结构化让位，不是工具错误
+    assert "已停止" in jload(_msgs(db, session.id, "assistant")[-1].content_json)["text"]
+    guardrails.clear_paused(session.id)
+
+
+async def test_stop_interrupts_hung_compress(db, project, session, monkeypatch):
+    """开场上下文压缩的模型调用挂起时点停止：同样即时收尾，会话不卡在 running。"""
+    monkeypatch.setattr(config, "HISTORY_WINDOW", 2)
+    for i in range(6):
+        db.add(Message(session_id=session.id, role="user" if i % 2 == 0 else "assistant",
+                       content_json=jdump({"text": f"历史消息 {i}"})))
+    db.commit()
+    entered = asyncio.Event()
+
+    async def hung_chat(messages, **kw):
+        entered.set()
+        await asyncio.sleep(30)
+        return {"text": "不应返回", "tool_calls": [], "usage": {}}
+
+    monkeypatch.setattr(llm, "chat", hung_chat)
+    task = asyncio.ensure_future(loop.run_turn(db, session.id, "测试压缩挂起时停止"))
+    await asyncio.wait_for(entered.wait(), 2)
+    guardrails.request_stop(session.id)
+    await asyncio.wait_for(task, 3)
+    assert session.status == "idle" and not session.ctx_summary
+    assert "已停止" in jload(_msgs(db, session.id, "assistant")[-1].content_json)["text"]
+    guardrails.clear_paused(session.id)
+
+
+async def test_chat_guarded_outer_cancel(session):
+    """外层任务被取消（服务关闭）：模型请求一并取消，且不误判为用户停止。"""
+    cancelled = asyncio.Event()
+
+    async def hang():
+        try:
+            await asyncio.sleep(30)
+        finally:
+            cancelled.set()
+
+    task = asyncio.ensure_future(guardrails.chat_guarded(session.id, hang()))
+    await asyncio.sleep(0.05)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert cancelled.is_set() and not guardrails.stop_requested(session.id)
+
+
 async def test_worker_yields_on_stop(db, project, session, monkeypatch):
     """Worker 子 Loop 步边界响应停止：不再调 LLM，结构化交回 stopped。"""
     async def no_chat(messages, **kw):

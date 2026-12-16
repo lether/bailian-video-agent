@@ -64,6 +64,7 @@ class Session(Base):
     ctx_summary: Mapped[str] = mapped_column(Text, default="")
     ctx_upto: Mapped[int] = mapped_column(Integer, default=0)  # 压缩水位线：≤此 Message.id 的历史已进摘要，不再进发送窗口
     pending_json: Mapped[str] = mapped_column(Text, default="")  # 挂起中的工具调用（闸口）
+    paused: Mapped[int] = mapped_column(Integer, default=0)  # 生成暂停态持久化（0/1）：重启后仍生效，说「继续」解除
     tokens_used: Mapped[int] = mapped_column(Integer, default=0)  # 会话累计 token（监控用）
     input_tokens: Mapped[int] = mapped_column(Integer, default=0)  # 累计输入 token（含缓存命中部分）
     cached_tokens: Mapped[int] = mapped_column(Integer, default=0)  # 累计缓存命中 token（平台隐式缓存，命中部分按折扣计费）

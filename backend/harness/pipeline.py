@@ -104,6 +104,9 @@ def stage_of(db, project) -> dict:
     if script is None:
         return st("S2", "剧本生成", "script_create 按简报写场景节拍与资产清单")
     if script.status != "confirmed":
+        if jload(script.content_json).get("stale"):
+            # 故事改稿后剧本被同步回草稿：需按新故事修订，而不是原样重新确认
+            return st("S2", "剧本修订", "故事已改稿：script_update 按新故事修订剧本，展示后 script_confirm")
         return st("S2", "剧本生成", "向用户展示剧本，获同意后 script_confirm")
     # S3 资产先行：剧本 manifest 要求设定图且项目尚无图片素材 → 先产定妆照/场景锚点
     manifest = jload(script.content_json).get("manifest") or {}
@@ -116,6 +119,9 @@ def stage_of(db, project) -> dict:
     if sb is None:
         return st("S4", "分镜", "storyboard_create 按剧本 beats 切镜，anchors 绑定设定图（填景别/运镜/接缝预设）")
     if sb.status == "draft":
+        if jload(sb.spec_json).get("stale"):
+            # 剧本改稿后分镜被同步回草稿：需按新剧本调整后再确认
+            return st("S4", "分镜修订", "剧本已改稿：storyboard_update 按新剧本调整分镜，展示后 storyboard_confirm")
         return st("S4", "分镜", "向用户展示分镜与总预估，获同意后 storyboard_confirm")
     if not jload(sb.spec_json).get("anchors"):
         return st("S4", "分镜", "绑定设定图回填 anchors（尚无设定图则先 generate_image）")

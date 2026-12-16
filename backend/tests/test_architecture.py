@@ -1,17 +1,21 @@
 """架构对标优化回归：稳定前缀 / 滞回窗口 / 可恢复截断 / 自动唤醒 / 工具生命周期。"""
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 import uuid
 
+import httpx
+import pytest
 from sqlalchemy import select
 
 from backend import config
 from backend.engine.worker import TaskEngine
-from backend.harness import context, events, loop
+from backend.harness import context, events, guardrails, loop
+from backend.harness.guardrails import TurnStopped
 from backend.models import Asset, Event, Ledger, Message, Task, jdump, jload
-from backend.providers import llm
+from backend.providers import errors, llm
 from backend.tools import registry
 
 
@@ -320,6 +324,232 @@ async def test_worker_wakes_on_terminal(db, project, session, fake_provider, mon
     sid, text = woken[0]
     assert sid == session.id
     assert "ARCHIVED" in text and "review_video" in text
+    assert "reviewer" in text                                # 长视频模式 Supervisor 没有 review_video，需派 reviewer
+
+
+async def test_missed_auto_wake_rescheduled(db, project, session, monkeypatch):
+    """忙时错过的任务终态唤醒不丢失：运行中到达 → 暂存 → 回合结束置空闲时补发续跑。
+    旧实现直接丢弃且无补偿，终态通知丢失后产线静默停摆，直到用户手动催促。"""
+    monkeypatch.setattr(config, "AUTO_WAKE", True)
+    loop._auto_wakes.pop(session.id, None)
+    loop._missed_wakes.pop(session.id, None)
+    session.status = "running"
+    db.commit()                                             # runner 用独立 session_scope 读状态
+    loop.schedule_auto_wake(session.id, "[系统事件] 生成任务已终态：t1→ARCHIVED")
+    await asyncio.sleep(0.05)                               # 让 runner 跑到「忙」分支
+    assert loop._missed_wakes.get(session.id)               # 暂存而非丢弃
+
+    seen = []
+
+    async def fake_chat(messages, **kw):
+        seen.append(messages)
+        return {"text": "产物已核查，继续下一镜", "tool_calls": [], "usage": {}}
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    session.status = "idle"                               # 模拟回合结束置空闲
+    db.commit()
+    loop._reschedule_missed(session.id)
+    await asyncio.sleep(0.1)
+    try:
+        assert not loop._missed_wakes.get(session.id)
+        assert len(seen) == 1                             # 补发的唤醒真正触发了续跑
+        db.expire_all()
+        users = db.scalars(select(Message).where(Message.session_id == session.id,
+                                                  Message.role == "user")).all()
+        last = jload(users[-1].content_json)
+        assert last["system_event"] is True and "生成任务已终态" in last["text"]
+    finally:
+        loop._auto_wakes.pop(session.id, None)
+
+
+async def test_auto_wake_cap_notifies_user(db, project, session, monkeypatch):
+    """连续自动唤醒达上限：向会话落一次提示（不再只写日志静默停摆），且不重复提示。"""
+    monkeypatch.setattr(config, "AUTO_WAKE", True)
+    db.commit()
+    loop._cap_notified.discard(session.id)
+    loop._auto_wakes[session.id] = config.MAX_AUTO_WAKES
+    try:
+        loop.schedule_auto_wake(session.id, "[系统事件] x")
+        loop.schedule_auto_wake(session.id, "[系统事件] y")
+        db.expire_all()
+        rows = db.scalars(select(Message).where(Message.session_id == session.id,
+                                                Message.role == "assistant")).all()
+        notes = [jload(m.content_json)["text"] for m in rows]
+        assert sum("自动续跑已达上限" in t for t in notes) == 1
+        assert "继续" in notes[-1]                        # 给出明确的恢复方式
+    finally:
+        loop._auto_wakes.pop(session.id, None)
+        loop._cap_notified.discard(session.id)
+
+
+async def test_supervisor_repeated_failure_breaker(db, project, session, monkeypatch):
+    """Supervisor 重复失败熔断：同一调用连续 3 次失败即结束回合并向用户说明，不再空转到步数耗尽
+    （运行记录里旧架构曾对同一失败调用连续重试 24 次）。"""
+    calls = []
+
+    async def fake_chat(messages, **kw):
+        calls.append(1)
+        return {"text": "", "usage": {}, "tool_calls": [
+            {"id": f"f{len(calls)}", "name": "asset_get", "arguments": json.dumps({"asset_id": "nope"})}]}
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    await loop.run_turn(db, session.id, "看看这个素材")
+    assert len(calls) == config.MAX_SAME_FAILURES < config.MAX_STEPS
+    assert session.status == "idle"
+    last = db.scalars(select(Message).where(Message.session_id == session.id,
+                                            Message.role == "assistant").order_by(Message.id)).all()[-1]
+    text = jload(last.content_json)["text"]
+    assert "已连续 3 次失败" in text and "我先停下" in text
+
+
+async def test_supervisor_breaker_resets_on_new_args(db, project, session, monkeypatch):
+    """熔断只针对原样重试：换参数后重新计数，正常的多次尝试后自纠不受影响。"""
+    calls = iter([{"text": "", "usage": {}, "tool_calls": [
+                      {"id": f"f{i}", "name": "asset_get", "arguments": json.dumps({"asset_id": f"nope{i}"})}]}
+                  for i in range(4)]
+                 + [{"text": "换个素材查到了", "tool_calls": [], "usage": {}}])
+
+    async def fake_chat(messages, **kw):
+        return next(calls)
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    await loop.run_turn(db, session.id, "逐个查素材")
+    last = db.scalars(select(Message).where(Message.session_id == session.id,
+                                            Message.role == "assistant").order_by(Message.id)).all()[-1]
+    assert jload(last.content_json)["text"] == "换个素材查到了"
+
+
+# ---- LLM 调用重试（首个正文 token 前，可重试异常重试一次） ----
+
+class _FakeStream:
+    def __init__(self, lines):
+        self._lines = lines
+        self.status_code = 200
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *a):
+        return False
+
+    async def aiter_lines(self):
+        for line in self._lines:
+            if isinstance(line, BaseException):
+                raise line
+            yield line
+
+
+def _fake_client(script, monkeypatch):
+    """script：每次请求的行为（异常实例，或 SSE 行列表）。返回调用计数列表。"""
+    calls = []
+
+    class FakeClient:
+        def __init__(self, *a, **kw):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        def stream(self, method, url, **kw):  # httpx 的 stream() 同步返回异步上下文管理器
+            step = script[min(len(calls), len(script) - 1)]
+            calls.append(1)
+            if isinstance(step, BaseException):
+                raise step
+            return _FakeStream(step)
+
+    monkeypatch.setattr(llm.httpx, "AsyncClient", FakeClient)
+    monkeypatch.setattr(llm, "RETRY_DELAY_SEC", 0)
+    return calls
+
+
+_OK = ['data: {"choices":[{"delta":{"content":"重试后成功"}}]}', "data: [DONE]"]
+
+
+async def test_llm_retries_transient_before_first_text(db, monkeypatch):
+    """网络抖动（DNS 解析失败/连接重置）与限流：首段正文前自动重试一次，调用方无感。
+    运行记录里一次 DNS 抖动直接让 Supervisor 与 Worker 同时报「模型调用失败」。"""
+    calls = _fake_client([httpx.ConnectError("[Errno 8] nodename nor servname provided"), _OK], monkeypatch)
+    r = await llm.chat([{"role": "user", "content": "你好"}])
+    assert r["text"] == "重试后成功" and len(calls) == 2
+
+    calls = _fake_client([['data: {"error":{"code":"Throttling","message":"rate limit"}}'], _OK], monkeypatch)
+    r = await llm.chat([{"role": "user", "content": "你好"}])
+    assert r["text"] == "重试后成功" and len(calls) == 2
+
+
+async def test_llm_no_retry_after_partial_text(db, monkeypatch):
+    """已有正文上屏后中断不重试：否则重试会把同一段文本重复拼接/重复推送。"""
+    seen = []
+
+    async def on_token(t):
+        seen.append(t)
+
+    calls = _fake_client([['data: {"choices":[{"delta":{"content":"前半段"}}]}',
+                           httpx.ReadError("连接中断")], _OK], monkeypatch)
+    with pytest.raises(errors.ProviderError) as ei:
+        await llm.chat([{"role": "user", "content": "你好"}], on_token=on_token)
+    assert ei.value.code == "NETWORK" and len(calls) == 1
+    assert seen == ["前半段"]                               # 已上屏内容不重复
+
+
+async def test_llm_no_retry_on_fatal_error(db, monkeypatch):
+    """不可重试错误（参数非法）与读超时不重试：原样报错 / 不把卡死时间翻倍。"""
+    calls = _fake_client([['data: {"error":{"code":"InvalidParameter","message":"bad"}}'], _OK], monkeypatch)
+    with pytest.raises(errors.ProviderError) as ei:
+        await llm.chat([{"role": "user", "content": "你好"}])
+    assert ei.value.code == errors.INVALID and len(calls) == 1
+
+    calls = _fake_client([httpx.ReadTimeout("read timed out"), _OK], monkeypatch)
+    with pytest.raises(errors.ProviderError) as ei:
+        await llm.chat([{"role": "user", "content": "你好"}])
+    assert ei.value.code == "NETWORK" and len(calls) == 1
+
+
+def test_error_text_never_empty():
+    """异常文本规范化：空消息异常回落类名（运行记录里出现过 {"error": ""}）。"""
+    assert errors.error_text(Exception()) == "Exception"
+    assert errors.error_text(RuntimeError("  boom ")) == "boom"
+
+
+async def test_stop_cancels_hung_http_stream(db, session, monkeypatch):
+    """真实 llm.chat 遇 HTTP 流挂起：停止即取消请求并关闭连接，不等 300 秒读超时。"""
+    closed = asyncio.Event()
+
+    class Stream:
+        status_code = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            closed.set()
+
+        async def aiter_lines(self):
+            await asyncio.sleep(30)  # 服务端卡死：一个字都不吐
+            yield "data: [DONE]"
+
+    class Client:
+        def stream(self, *args, **kw):
+            return Stream()
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            pass
+
+    monkeypatch.setattr(llm.httpx, "AsyncClient", lambda **kw: Client())
+    task = asyncio.ensure_future(guardrails.chat_guarded(
+        session.id, llm.chat([{"role": "user", "content": "你好"}])))
+    await asyncio.sleep(0.05)
+    guardrails.request_stop(session.id)
+    with pytest.raises(TurnStopped):
+        await asyncio.wait_for(task, 3)
+    assert closed.is_set()  # 请求被取消后连接随之关闭，不留后台挂起
+    guardrails.clear_stop(session.id)
 
 
 # ---- 工具生命周期（对标 DSH Pre → Policy → Execute → Post） ----
@@ -368,14 +598,24 @@ async def test_pause_intent_and_gate(db, session):
     assert "暂停" in r["error"]                              # 暂停期间硬拦截新生成
     guardrails.apply_user_intent(session.id, "继续")
     assert not guardrails.is_paused(session.id)              # 恢复词解除
-    # 回归（真实 API 实测暴露）：继续指令携“不要生成”约束措辞 → 不误判暂停，Worker 不死锁
+    # 「继续 + 仍然不要生成」：用户明确保留生成禁令 → 保持暂停（生成工具硬拦截）；
+    # 改稿等非生成工作照常推进（Worker 只停用生成工具，不死锁）
     guardrails.apply_user_intent(session.id, "先别生图")
     guardrails.apply_user_intent(session.id, "请继续改编剧本，仍然不要生成任何图片和视频")
-    assert not guardrails.is_paused(session.id)
-    # 用不存在的镜头验证闸已放行（不实际提交任务，避免污染共享测试库）
+    assert guardrails.is_paused(session.id)
+    # 用不存在的镜头验证闸未放行（不实际提交任务，避免污染共享测试库）
     r2 = await registry.dispatch(db, session, {
         "id": "p2", "name": "generate_video", "arguments": json.dumps({"shot_id": "nope"})})
-    assert "暂停" not in (r2.get("error") or "")
+    assert "暂停" in r2["error"]
+    r3 = await registry.dispatch(db, session, {"id": "p3", "name": "asset_list", "arguments": "{}"})
+    assert "暂停" not in (r3.get("error") or "")         # 非生成工具不受暂停影响
+    # 停止后的「继续推进」解除暂停；同句里恢复与暂停并存以暂停为准；否定式「不要暂停」算恢复
+    guardrails.apply_user_intent(session.id, "继续推进")
+    assert not guardrails.is_paused(session.id)
+    guardrails.apply_user_intent(session.id, "继续，但先别生成视频")
+    assert guardrails.is_paused(session.id)
+    guardrails.apply_user_intent(session.id, "不要暂停，继续")
+    assert not guardrails.is_paused(session.id)
 
 
 async def test_interrupt_rebuilds_context(db, project, session, monkeypatch):

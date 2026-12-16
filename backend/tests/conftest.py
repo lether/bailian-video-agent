@@ -73,8 +73,12 @@ def fake_provider(monkeypatch):
         from pathlib import Path
         Path(out).write_bytes(b"thumb")
 
+    async def fake_validate(path, kind):
+        return None
+
     monkeypatch.setattr(generation, "submit", fake_submit)
     monkeypatch.setattr(generation, "poll", fake_poll)
     monkeypatch.setattr(archive, "download", fake_download)
+    monkeypatch.setattr(archive, "validate_media", fake_validate)   # 假字节不是有效媒体，跳过归档校验
     monkeypatch.setattr(ffmpeg, "thumbnail", fake_thumb)
     return state

@@ -31,6 +31,35 @@ def _backoff(attempt: int) -> float:
     return min(5 * (3 ** attempt), 120)
 
 
+def _book_cost(t: Task, params: dict) -> int:
+    """记账金额：按单价表 × 实际规格（不含预估里的 10% 余量）；规格异常时回退预估金额。"""
+    try:
+        p = params.get("parameters") or {}
+        if t.kind == "video":
+            return config.book_video_cost_cents(t.model_id, p.get("duration", 5), p.get("resolution", "720P"))
+        return config.book_image_cost_cents(t.model_id, int(p.get("n", 1)))
+    except Exception:
+        return t.cost_est_cents
+
+
+def settle_shot(db, t: Task):
+    """生成任务进入终态后复位所属镜头（失败/取消/超时与成功同一口径）。
+
+    旧实现只在归档成功时把镜头置 done：任务失败或被取消后镜头一直停在 generating，
+    分镜显示「生成中」却没有任何在途任务，看板与后续推进被卡住。
+    """
+    if t.status not in TERMINAL or not t.shot_id:
+        return
+    shot = db.get(Shot, t.shot_id)
+    if shot is None or shot.status != "generating":
+        return
+    active = db.scalars(select(Task.id).where(
+        Task.shot_id == t.shot_id, Task.id != t.id, Task.status.not_in(TERMINAL))).first()
+    if active:
+        return  # 同镜还有在途候选：等它们全部终态后再定
+    shot.status = "done" if shot.chosen_asset_id else "failed"
+
+
 class TaskEngine:
     def __init__(self, tick_interval: float = 2.0):
         self.tick_interval = tick_interval
@@ -74,6 +103,12 @@ class TaskEngine:
                 t.next_poll_at = 0
             elif t.status == SUBMITTING and t.provider_task_id:
                 t.status = POLLING
+        # 镜头复位：显示「生成中」却没有任何在途任务的镜头（任务已终态但镜头未联动），按有无产物复位
+        for shot in db.scalars(select(Shot).where(Shot.status == "generating")).all():
+            active = db.scalars(select(Task.id).where(
+                Task.shot_id == shot.id, Task.status.not_in(TERMINAL))).first()
+            if not active:
+                shot.status = "done" if shot.chosen_asset_id else "failed"
         db.flush()
 
     # ---- 单轮调度（测试可直接调用） ----
@@ -103,6 +138,8 @@ class TaskEngine:
                         continue
                     params = jload(t.params_json)
                     retries = params.get("_tick_retry", 0) + 1
+                    if t.status == SUBMITTING and not t.provider_task_id:
+                        t.status = QUEUED  # 提交中途异常且未拿到平台任务号：回队列重提（幂等键防重复创建）
                     if (t.provider_task_id or t.status == QUEUED) and retries < 5:
                         # 瞬时异常（DB 锁/网络抖动）：退避重试而非永久失败；
                         # 已提交平台的任务必须保持跟踪，否则平台侧继续跑继续计费但本地不再收产物
@@ -123,7 +160,8 @@ class TaskEngine:
         batch, self._wake_batch = self._wake_batch, {}
         for sid, items in batch.items():
             loop.schedule_auto_wake(sid, "[系统事件] 生成任务已终态：" + "；".join(items)
-                                    + "。请继续推进：成功产物做 review_video 核查，失败按错误语义处理；"
+                                    + "。请继续推进：成功产物及时核查选片（长视频模式派 reviewer 做核查，"
+                                      "直接生成模式自行 review_video），失败按错误语义处理；"
                                       "全部就绪则推进下一镜头或合成。用户最新指令优先于本系统事件。")
 
     # ---- 提交 ----
@@ -244,7 +282,7 @@ class TaskEngine:
         if t.status in TERMINAL:  # 下载期间被外部取消：产物文件已落盘保留，但不复活任务、不计费
             return
         t.result_asset_id = assets[0].id
-        t.cost_actual_cents = t.cost_est_cents  # 按注册表公式计费，实际以账单为准
+        t.cost_actual_cents = _book_cost(t, params)  # 按单价表记账（不含预估余量），实际扣费以百炼账单为准
         t.status = ARCHIVED
         # 账本与项目花费
         project = db.get(Project, t.project_id)
@@ -262,6 +300,8 @@ class TaskEngine:
         self._notify(db, t, extra={"asset_ids": [a.id for a in assets]})
 
     def _notify(self, db, t: Task, extra: dict | None = None):
+        if t.status in TERMINAL:
+            settle_shot(db, t)  # 终态统一联动镜头：失败/取消/超时后镜头不再卡在「生成中」
         events.emit(db, t.session_id, "task_update", {
             "task_id": t.id, "status": t.status, "shot_id": t.shot_id,
             "model_id": t.model_id, "error_code": t.error_code, "error_msg": t.error_msg,
@@ -269,9 +309,9 @@ class TaskEngine:
             **(extra or {}),
         })
         if t.status in TERMINAL and t.session_id:
-            desc = f"{t.id[:8]}({t.kind}/{t.model_id})→{t.status}"
+            desc = f"{t.id}({t.kind}/{t.model_id})→{t.status}"
             if t.result_asset_id:
-                desc += f" 产物={t.result_asset_id[:8]}"
+                desc += f" 产物={t.result_asset_id}"  # 完整 ID：Agent 可直接用于 task_status / review_video / 选片
             if t.error_code:
                 desc += f" 错误={t.error_code}"
             self._wake_batch.setdefault(t.session_id, []).append(desc)

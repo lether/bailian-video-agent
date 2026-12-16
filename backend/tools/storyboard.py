@@ -29,6 +29,7 @@ def _instruction_error(shots) -> dict | None:
 
 
 def _shot_summary(s: Shot) -> dict:
+    """全量镜头信息（storyboard_get 查看/改稿复制用）。"""
     return {"shot_id": s.id, "idx": s.idx, "prompt": s.prompt,
             "params": jload(s.params_json), "refs": jload(s.refs_json, []),
             "audio_refs": jload(s.audio_refs_json, []),
@@ -36,7 +37,29 @@ def _shot_summary(s: Shot) -> dict:
             "optimized": s.optimized}
 
 
+def _shot_brief(s: Shot) -> dict:
+    """创建/改稿的返回摘要：提示词只留开头 30 字，全文已落库（storyboard_get / pipeline_get 可查）。
+
+    上百镜的长视频分镜若逐镜回全量提示词，单次工具结果就能占满上下文窗口。
+    """
+    return {"shot_id": s.id, "idx": s.idx, "status": s.status,
+            "prompt": s.prompt[:30] + ("…" if len(s.prompt) > 30 else ""),
+            "duration": jload(s.params_json).get("duration"),
+            "refs": jload(s.refs_json, []), "audio_refs": jload(s.audio_refs_json, []),
+            "chosen_asset_id": s.chosen_asset_id, "optimized": s.optimized}
+
+
+def _audio_refs_error(ctx, arefs: list, where: str = "") -> dict | None:
+    """音频参考质量门：必须是本项目音频素材（配音/BGM/音效）。"""
+    for aid in arefs:
+        a = ctx.db.get(Asset, aid)
+        if a is None or a.project_id != ctx.project.id or a.kind != "audio":
+            return {"error": f"{where}音频参考不存在或不是本项目音频素材: {aid}"}
+    return None
+
+
 async def storyboard_create(ctx, args):
+    # 全部质量门前置：校验通过才落库（逐镜边建边查会在中途报错时留下半成品分镜）
     err = _instruction_error(args.get("shots") or [])
     if err:
         return err
@@ -46,6 +69,10 @@ async def storyboard_create(ctx, args):
         a = ctx.db.get(Asset, aid)
         if a is None or a.project_id != ctx.project.id or a.kind != "image":
             return {"error": f"设定参考图不存在或不是本项目图片素材: {aid}"}
+    for i, shot in enumerate(args["shots"]):
+        err = _audio_refs_error(ctx, shot.get("audio_refs") or [], f"镜{i + 1} ")
+        if err:
+            return err
     last = ctx.db.scalars(
         select(Storyboard).where(Storyboard.project_id == ctx.project.id)
         .order_by(Storyboard.version.desc()).limit(1)
@@ -70,12 +97,7 @@ async def storyboard_create(ctx, args):
         for k in ("beat_idx", "shot_size", "camera", "seam_to_next"):
             if k in shot:
                 params[k] = shot[k]
-        # 音频参考质量门：必须是本项目音频素材（配音/BGM/音效）
         arefs = shot.get("audio_refs") or []
-        for aid in arefs:
-            a = ctx.db.get(Asset, aid)
-            if a is None or a.project_id != ctx.project.id or a.kind != "audio":
-                return {"error": f"音频参考不存在或不是本项目音频素材: {aid}"}
         s = Shot(storyboard_id=sb.id, idx=i, prompt=shot["prompt"],
                  # 锚点确定性绑定每镜 refs（显式 refs 优先）：生成时有参考图自动升级 r2v，前端引用列可见
                  refs_json=jdump(list(dict.fromkeys(list(shot.get("refs") or []) + anchors))),
@@ -86,9 +108,10 @@ async def storyboard_create(ctx, args):
     ctx.db.flush()
     shots = ctx.db.scalars(select(Shot).where(Shot.storyboard_id == sb.id).order_by(Shot.idx)).all()
     return {"storyboard_id": sb.id, "version": sb.version, "status": sb.status,
-            "shots": [_shot_summary(s) for s in shots],
+            "shots": [_shot_brief(s) for s in shots],
             "est_total_cents": est_total,
-            "note": "分镜为草稿，向用户展示并确认后（storyboard_confirm）才能执行生成。"}
+            "note": "分镜为草稿，向用户展示并确认后（storyboard_confirm）才能执行生成。"
+                    "shots 为摘要（提示词只留开头），全文已落库，用 storyboard_get 查看。"}
 
 
 async def storyboard_update(ctx, args):
@@ -102,6 +125,11 @@ async def storyboard_update(ctx, args):
     err = _instruction_error([u for u in args["shots"] if u.get("prompt")])
     if err:
         return err
+    # 质量门前置：全部校验通过才落库，避免中途报错留下半成品新版本
+    for u in args["shots"]:
+        err = _audio_refs_error(ctx, u.get("audio_refs") or [], f"镜{u['idx']} ")
+        if err:
+            return err
     sb = Storyboard(project_id=ctx.project.id, version=old.version + 1,
                     spec_json=old.spec_json, status="draft")
     ctx.db.add(sb)
@@ -113,10 +141,6 @@ async def storyboard_update(ctx, args):
             if k in u:
                 params[k] = u[k]
         changed = bool(u)
-        for aid in u.get("audio_refs") or []:
-            a = ctx.db.get(Asset, aid)
-            if a is None or a.project_id != ctx.project.id or a.kind != "audio":
-                return {"error": f"音频参考不存在或不是本项目音频素材: {aid}"}
         for k in ("beat_idx", "shot_size", "camera", "seam_to_next"):
             if k in u:
                 params[k] = u[k]
@@ -137,8 +161,9 @@ async def storyboard_update(ctx, args):
     ctx.db.flush()
     shots = ctx.db.scalars(select(Shot).where(Shot.storyboard_id == sb.id).order_by(Shot.idx)).all()
     return {"storyboard_id": sb.id, "version": sb.version,
-            "shots": [_shot_summary(s) for s in shots],
-            "note": "新版本为草稿；未改动镜头已保留产物，确认后只需生成改动镜头。"}
+            "shots": [_shot_brief(s) for s in shots],
+            "note": "新版本为草稿；未改动镜头已保留产物，确认后只需生成改动镜头。"
+                    "shots 为摘要（提示词只留开头），全文用 storyboard_get 查看。"}
 
 
 async def select_shot_asset(ctx, args):
@@ -160,18 +185,30 @@ async def select_shot_asset(ctx, args):
             "note": "已切换产物，旧核查失效：需重新 review_video 通过后才能合成。"}
 
 
-async def storyboard_confirm(ctx, args):
-    sb = ctx.db.get(Storyboard, args["storyboard_id"])
-    if sb is None or sb.project_id != ctx.project.id:
-        return {"error": f"分镜不存在: {args['storyboard_id']}"}
-    sb.status = "confirmed"
-    spec = jload(sb.spec_json)
-    n = len(ctx.db.scalars(select(Shot).where(Shot.storyboard_id == sb.id)).all())
-    canon.record_decision(ctx.db, ctx.project,
-                          f"S4 分镜 v{sb.version} 确认：{n}镜，风格={spec.get('style', '')}，"
-                          f"角色设定={str(spec.get('characters', ''))[:120]}")
-    ctx.db.flush()
+def confirm_storyboard(db, project, storyboard_id: str, source: str = "user") -> dict:
+    """分镜确认（用户确认点）：置 confirmed + canon 决策留痕。
+
+    storyboard_confirm 工具、「分镜未确认」生成闸口（loop.resume 同意）与界面确认按钮共用，口径一致；
+    source 记录确认来自对话还是界面（"ui"）。
+    """
+    sb = db.get(Storyboard, storyboard_id) if storyboard_id else None
+    if sb is None or sb.project_id != project.id:
+        return {"error": f"分镜不存在: {storyboard_id}"}
+    if sb.status != "confirmed":
+        sb.status = "confirmed"
+        spec = jload(sb.spec_json)
+        if spec.pop("stale", None):    # 重新确认即认可按新剧本调整后的分镜
+            sb.spec_json = jdump(spec)
+        n = len(db.scalars(select(Shot).where(Shot.storyboard_id == sb.id)).all())
+        canon.record_decision(db, project,
+                              f"S4 分镜 v{sb.version} 确认：{n}镜，风格={spec.get('style', '')}，"
+                              f"角色设定={str(spec.get('characters', ''))[:120]}", source=source)
+        db.flush()
     return {"ok": True, "storyboard_id": sb.id, "status": sb.status}
+
+
+async def storyboard_confirm(ctx, args):
+    return confirm_storyboard(ctx.db, ctx.project, args["storyboard_id"])
 
 
 async def storyboard_get(ctx, args):

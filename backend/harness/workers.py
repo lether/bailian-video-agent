@@ -19,7 +19,7 @@ from sqlalchemy import select
 
 from .. import config
 from ..models import TERMINAL, Asset, Shot, Task, jdump, jload
-from ..providers import llm
+from ..providers import errors, llm
 from . import canon, context, events, guardrails, pipeline, skills
 from .guardrails import ConfirmationRequired, TurnStopped
 
@@ -142,8 +142,10 @@ SUPERVISOR_TOOLS = [
     "brief_confirm", "script_confirm", "storyboard_confirm",
 ]
 
-# 计费工具：只读并行扇出时物理拦截（计费一律串行，闸口/预算口径不被并发击穿）
-BILLING_TOOLS = {"generate_image", "generate_video", "compose_video"}
+# 暂停态（用户说过"先别生成"/点过停止）只禁新生成任务，与 registry._pause_pre 同口径：
+# 改稿/查状态/优化提示词等非生成工作照常推进。否则暂停态会一直粘滞到下一条含「继续」的发言，
+# 用户停止后下达的新指令（如"先优化镜 1 提示词"）会让每个 Worker 空转让位。
+GENERATION_TOOLS = {"generate_image", "generate_video"}
 
 # 创作自检修订轮：草稿落库后强制一轮对照本角色 Skill 清单的自检（代码级保证，不靠模型自觉）
 STORY_CRITIQUE_PROMPT = (
@@ -192,8 +194,9 @@ def snapshot(db, project, full_story: bool = False) -> dict:
                          "beats": len(c.get("beats") or []), "manifest": c.get("manifest") or {}}
     if sb is not None:
         spec = jload(sb.spec_json)
+        # 长视频分镜可达上百镜：上限 30 会只给 Worker 前 30 镜，第 31 镜起看不到自己的提示词与参考
         shots = db.scalars(select(Shot).where(Shot.storyboard_id == sb.id)
-                           .order_by(Shot.idx).limit(30)).all()
+                           .order_by(Shot.idx).limit(120)).all()
         out["storyboard"] = {
             "storyboard_id": sb.id, "version": sb.version, "status": sb.status,
             "style": spec.get("style"), "characters": spec.get("characters"),
@@ -253,11 +256,11 @@ def _result_message(call_id: str, result: dict, name: str = "") -> dict:
             "content": json.dumps(result, ensure_ascii=False)[:cap]}
 
 
-async def run_worker(db, session, project, role: str, task: str, state: dict | None = None,
-                     readonly: bool = False) -> dict:
+async def run_worker(db, session, project, role: str, task: str,
+                     state: dict | None = None) -> dict:
     """执行 Worker 子 Loop。state 非空时从挂起断点重入（信封恢复）。
-
-    readonly=True 用于并行扇出：计费工具从工具面移除且执行时硬拦截。
+    进入时已处于暂停态：不让位，只把生成工具从工具面移除并硬拦截（见 GENERATION_TOOLS）；
+    运行中才出现的暂停（用户插话）仍在步边界/流内立即让位，交回 Supervisor 响应插话。
     返回 {role, summary, steps, artifacts}：artifacts 为工具结果原文（DB 事实交接）。
     ConfirmationRequired 附 worker 信封上抛，由主 Loop 挂起等用户确认。
     """
@@ -272,11 +275,15 @@ async def run_worker(db, session, project, role: str, task: str, state: dict | N
         messages = state["messages"]
         artifacts = state.get("artifacts") or []
         steps = state.get("steps") or 0
-    tool_names = [t for t in spec["tools"] if not (readonly and t in BILLING_TOOLS)]
+    paused_at_start = guardrails.is_paused(session.id) or bool(getattr(session, "paused", 0))
+    tool_names = [t for t in spec["tools"] if not (paused_at_start and t in GENERATION_TOOLS)]
     schemas = registry.openai_schemas(tool_names)
     model = config.default_model(spec["model"])
     events.emit(db, session.id, "worker_start", {
-        "role": role, "task": task[:200], "resumed": state is not None, "readonly": readonly})
+        "role": role, "task": task[:200], "resumed": state is not None,
+        **({"paused": True} if paused_at_start else {})})
+    fail_key = None       # 重复失败熔断：上一失败调用的（工具名, 参数）
+    fail_count = 0
 
     for _ in range(max(1, spec["max_steps"] - steps)):
         if guardrails.stop_requested(session.id):
@@ -285,21 +292,14 @@ async def run_worker(db, session, project, role: str, task: str, state: dict | N
             events.emit(db, session.id, "worker_done", {"role": role, "steps": steps, "stopped": True})
             return {"role": role, "summary": summary, "steps": steps,
                     "artifacts": artifacts[-20:], "stopped": True}
-        if guardrails.is_paused(session.id):
-            # 用户插话暂停：Worker 立即让位（在途任务自然结束，不再提交新生成）
+        if guardrails.is_paused(session.id) and not paused_at_start:
+            # 运行中用户插话暂停：Worker 立即让位（在途任务自然结束，不再提交新生成）
             summary = "用户已要求暂停：Worker 停止推进，未提交新生成任务。等用户恢复后由 Supervisor 重新派发。"
             events.emit(db, session.id, "worker_done", {"role": role, "steps": steps, "paused": True})
             return {"role": role, "summary": summary, "steps": steps,
                     "artifacts": artifacts[-20:], "paused": True}
-        async def on_token(t: str):
-            # 流内即时让位：停止/插话暂停不等本次长 LLM 调用自然结束（非流式时代停止要等几十秒）
-            if guardrails.stop_requested(session.id) or guardrails.is_paused(session.id):
-                raise TurnStopped()
-            events.push(session.id, "worker_token", {"role": role, "text": t})
-
-        try:
-            resp = await llm.chat(messages, tools=schemas, model=model, on_token=on_token)
-        except TurnStopped:
+        def interrupted():
+            # 停止/插话中断的统一收尾：Worker 让位（在途任务自然结束），交回 Supervisor 同步收尾
             stopped = guardrails.stop_requested(session.id)
             summary = ("用户已停止本轮：Worker 中断推进，未提交新生成任务。" if stopped else
                        "用户已要求暂停：Worker 停止推进，未提交新生成任务。等用户恢复后由 Supervisor 重新派发。")
@@ -308,9 +308,37 @@ async def run_worker(db, session, project, role: str, task: str, state: dict | N
             out = {"role": role, "summary": summary, "steps": steps, "artifacts": artifacts[-20:]}
             out["stopped" if stopped else "paused"] = True
             return out
+
+        async def on_token(t: str):
+            # 流内即时让位：停止/插话暂停不等本次长 LLM 调用自然结束（非流式时代停止要等几十秒）
+            if guardrails.stop_requested(session.id) or (
+                    guardrails.is_paused(session.id) and not paused_at_start):
+                raise TurnStopped()
+            events.push(session.id, "worker_token", {"role": role, "text": t})
+
+        try:
+            # 模型挂起不吐字时停止/插话暂停也能即时让位（巡检取消请求），见 guardrails.chat_guarded
+            resp = await guardrails.chat_guarded(
+                session.id, llm.chat(messages, tools=schemas, model=model, on_token=on_token),
+                pause_blocks=not paused_at_start)
+        except TurnStopped:
+            return interrupted()
+        except Exception as e:
+            # 模型调用崩溃（网络/平台异常）：结构化收尾并闭合轨迹（worker_done 带 error）。
+            # 已完成步骤的产物在步边界已提交，Supervisor 可据 error 重新派发续跑。
+            err = errors.error_text(e)
+            log.exception("Worker %s 模型调用失败", role)
+            summary = f"模型调用失败，本步未完成：{err}。已完成的工作均已落库，可重新派发续跑。"
+            events.emit(db, session.id, "worker_done", {"role": role, "steps": steps, "error": err})
+            return {"role": role, "summary": summary, "steps": steps,
+                    "artifacts": artifacts[-20:], "error": err}
         steps += 1
         context.track_usage(session, resp.get("usage"))
         if not resp["tool_calls"]:
+            if resp.get("truncated"):
+                # 纯文本交接被单次输出长度上限截断：标注未写完，Supervisor 不把它当完整结论
+                resp["text"] = (resp["text"] or "") + (
+                    "\n[系统提示] 以上内容因达到单次输出长度上限被截断，未写完，请拆小任务后重新派发续写。")
             events.emit(db, session.id, "worker_done", {
                 "role": role, "steps": steps, "summary": resp["text"][:300]})
             return {"role": role, "summary": resp["text"], "steps": steps, "artifacts": artifacts[-20:]}
@@ -325,9 +353,14 @@ async def run_worker(db, session, project, role: str, task: str, state: dict | N
         call = resp["tool_calls"][0]  # 单步单调用（与主 Loop 同约束）
         if len(resp["tool_calls"]) > 1:
             result = {"error": "单步单调用约束：本调用被顺延，请在下一步重新发起。"}
-        elif readonly and call["name"] in BILLING_TOOLS:
-            # 并行只读硬拦截：不依赖模型自觉，计费必须回 Supervisor 串行派发
-            result = {"error": "并行只读模式：计费工具被拦截。请结束任务交回 Supervisor 串行派发。"}
+        elif resp.get("truncated"):
+            # 输出被长度上限截断：工具参数多半不完整，不派发；提示减小单次输出规模
+            result = {"error": "本次输出达到单次长度上限被截断，工具参数不完整，未执行。"
+                               "请减小单次输出规模（一次只提交一章/一个镜头或一小段内容），分多次完成。"}
+        elif paused_at_start and call["name"] in GENERATION_TOOLS:
+            # 暂停态硬拦截：生成工具已从工具面移除，模型仍越界调用时兜底（不产生任务）
+            result = {"error": "用户已要求暂停生成：生成工具已停用。请只完成非生成类工作（查状态/改稿/"
+                                "优化提示词等）后交接，待生成的事项写进 summary，等用户明确恢复后再生成。"}
         else:
             try:
                 result = await registry.dispatch(db, session, call, worker_role=role)
@@ -336,9 +369,12 @@ async def run_worker(db, session, project, role: str, task: str, state: dict | N
                 cr.worker = {"role": role, "task": task, "call": call,
                              "messages": messages, "artifacts": artifacts, "steps": steps}
                 raise
+            except TurnStopped:
+                # 工具内模型调用（核查/拉片）被停止/插话中断：不让它变成工具错误结果
+                return interrupted()
             except Exception as e:
                 log.exception("Worker %s 工具 %s 执行失败", role, call["name"])
-                result = {"error": str(e)}
+                result = {"error": errors.error_text(e)}
         messages.append(_result_message(call["id"], result, call["name"]))
         if isinstance(result, dict):
             artifacts.append({"tool": call["name"], **result})
@@ -353,9 +389,24 @@ async def run_worker(db, session, project, role: str, task: str, state: dict | N
             messages.append({"role": "user", "content": rule[2]})
         events.push(session.id, "worker_step", {
             "role": role, "step": steps, "tool": call["name"],
-            "ok": not (isinstance(result, dict) and result.get("error")),
+            "ok": not guardrails.call_failed(result),
         })
         db.commit()  # 步边界提交：工具产物/token 用量落库即事实，下一步长 LLM await 不持写锁
+        # 重复失败熔断：同一调用（工具+参数）连续失败达阈值即提前交接，不靠步数耗尽兜底
+        # （运行记录里旧架构曾对同一失败调用连续重试 24 次直到步数耗尽）
+        if guardrails.call_failed(result):
+            fail_count = fail_count + 1 if (call["name"], call["arguments"]) == fail_key else 1
+            fail_key = (call["name"], call["arguments"])
+            if fail_count >= config.MAX_SAME_FAILURES:
+                err = guardrails.failure_text(result)
+                summary = (f"同一调用（{call['name']}）已连续 {fail_count} 次失败，Worker 停止重试。"
+                           f"最近错误：{err[:200]}。请 Supervisor 调整参数或换方案，或询问用户。")
+                events.emit(db, session.id, "worker_done", {
+                    "role": role, "steps": steps, "repeated_failure": True, "error": err[:200]})
+                return {"role": role, "summary": summary, "steps": steps,
+                        "artifacts": artifacts[-20:], "repeated_failure": True, "error": err}
+        else:
+            fail_key, fail_count = None, 0
     summary = "Worker 步数耗尽：已完成部分工作（见 artifacts），请 Supervisor 拆小任务后重新派发。"
     events.emit(db, session.id, "worker_done", {"role": role, "steps": steps, "steps_exhausted": True})
     return {"role": role, "summary": summary, "steps": steps,
@@ -373,7 +424,7 @@ async def resume_worker(db, session, project, envelope: dict, approved: bool) ->
         try:
             result = await registry.dispatch(db, session, call, confirm_override=True, worker_role=role)
         except Exception as e:
-            result = {"error": str(e)}
+            result = {"error": errors.error_text(e)}
     else:
         result = {"rejected": True,
                   "message": "用户拒绝了本次执行。请调整方案（降低成本/换档位）或结束任务交由 Supervisor 询问用户，不要原样重试。"}

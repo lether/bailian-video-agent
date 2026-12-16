@@ -41,10 +41,14 @@ MAX_AUTO_WAKES = int(os.getenv("BV_MAX_AUTO_WAKES", "12"))  # 连续自动唤醒
 SESSION_TOKEN_BUDGET = int(os.getenv("BV_SESSION_TOKEN_BUDGET", "1000000"))  # 会话累计 token 告警线
 SUBAGENT_MAX_STEPS = int(os.getenv("BV_SUBAGENT_MAX_STEPS", "8"))  # 子代理步数上限
 MAX_AUTO_RETRY = 2                                        # 单分镜自动重试上限
+MAX_SAME_FAILURES = 3                                      # 同一工具+同一参数连续失败熔断阈值（Worker 与 Supervisor 各自计数）
 MAX_CANDIDATES = 3                                        # 单次生成批量候选上限（选片用）
 SUBMIT_RETRY = 5                                          # 提交退避重试上限
 DOWNLOAD_RETRY = 3
 TASK_TIMEOUT_SEC = 30 * 60                                # 生成任务超时
+# 允许访问本服务的额外主机名（逗号分隔）。缺省只允许 IP 字面量/localhost（防 DNS 重绑定）；
+# 用局域网域名或反向代理域名访问时在此登记，例如 BV_ALLOWED_HOSTS=mymac.local
+ALLOWED_HOSTS = {h.strip().lower() for h in os.getenv("BV_ALLOWED_HOSTS", "").split(",") if h.strip()}
 
 _registry: dict | None = None
 
@@ -78,11 +82,24 @@ def default_model(role: str) -> str:
 
 
 def estimate_video_cost_cents(model_id: str, duration: int, resolution: str) -> int:
+    """提交前预估（含 10% 余量）：只用于报价与在途占用展示，不用于记账。"""
     m = get_model(model_id)
     per_sec = m["price_per_second_cents"][resolution]
-    return int(per_sec * duration * 1.1)  # 预估留 10% 余量
+    return int(per_sec * duration * 1.1)
 
 
 def estimate_image_cost_cents(model_id: str, n: int = 1) -> int:
     m = get_model(model_id)
     return int(m["price_per_image_cents"] * n * 1.1)
+
+
+# ---- 记账口径 ----
+# 归档后写入账本的金额：按注册表单价表精确计算（不含预估余量）。
+# 这是「按单价表的估算记账」，真实扣费以百炼控制台账单为准。
+def book_video_cost_cents(model_id: str, duration: int, resolution: str) -> int:
+    m = get_model(model_id)
+    return int(m["price_per_second_cents"][resolution] * duration)
+
+
+def book_image_cost_cents(model_id: str, n: int = 1) -> int:
+    return int(get_model(model_id)["price_per_image_cents"] * n)

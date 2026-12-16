@@ -1,15 +1,23 @@
 """LLM Provider：百炼 OpenAI 兼容接口，流式 + Function Calling。"""
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 from typing import Awaitable, Callable, Optional
 
 import httpx
 
 from .. import config
-from .errors import ProviderError, from_response
+from .errors import ProviderError, error_text, from_response
+
+log = logging.getLogger("bv.llm")
 
 TokenCallback = Optional[Callable[[str], Awaitable[None]]]
+
+RETRY_DELAY_SEC = 1.5   # 可重试异常（限流/网络抖动/5xx）重试一次前的退避
+# 读超时不重试：300 秒无响应多为服务端卡死，重试只会把卡死时间翻倍（连接超时仍重试）
+_NO_RETRY_TIMEOUTS = (httpx.ReadTimeout, httpx.WriteTimeout, httpx.PoolTimeout)
 
 
 def _headers() -> dict:
@@ -26,7 +34,14 @@ async def chat(
     on_token: TokenCallback = None,
     temperature: float = 0.7,
 ) -> dict:
-    """返回 {"text": str, "tool_calls": [{"id","name","arguments": str}]}。"""
+    """返回 {"text": str, "tool_calls": [{"id","name","arguments": str}], "truncated": bool}。
+
+    truncated=True 表示输出因达到单次输出长度上限被截断（finish_reason=length），
+    此时正文不完整、工具参数可能是残缺 JSON，调用方据此提示用户拆小任务。
+
+    可重试异常（限流/网络抖动/5xx）在收到首段正文前自动重试一次；已有正文上屏后不重试
+    （重试会重复拼接同一段文本）。用户停止（on_token 抛 TurnStopped）不属于异常，原样穿透。
+    """
     body: dict = {
         "model": model or config.default_model("reasoning"),
         "messages": messages,
@@ -39,58 +54,86 @@ async def chat(
     if stream:
         body["stream_options"] = {"include_usage": True}
 
-    async with httpx.AsyncClient(timeout=httpx.Timeout(300, connect=15)) as client:
-        if not stream:
-            resp = await client.post(f"{config.LLM_BASE}/chat/completions", headers=_headers(), json=body)
-            data = _check(resp)
-            msg = data["choices"][0]["message"]
-            calls = [
-                {"id": tc["id"], "name": tc["function"]["name"], "arguments": tc["function"]["arguments"]}
-                for tc in (msg.get("tool_calls") or [])
-            ]
-            return {"text": msg.get("content") or "", "tool_calls": calls,
-                    "usage": data.get("usage") or {}}
+    got_text = False
 
-        # 流式：累积 content 与 tool_calls 分片
-        text_parts: list[str] = []
-        calls: dict[int, dict] = {}
-        usage: dict = {}
-        async with client.stream("POST", f"{config.LLM_BASE}/chat/completions", headers=_headers(), json=body) as resp:
-            if resp.status_code != 200:
-                raw = await resp.aread()
-                _raise_http(resp.status_code, raw)
-            async for line in resp.aiter_lines():
-                if not line.startswith("data:"):
-                    continue
-                payload = line[5:].strip()
-                if payload == "[DONE]":
-                    break
-                try:
-                    chunk = json.loads(payload)
-                except json.JSONDecodeError:
-                    continue
-                if chunk.get("error"):
-                    raise from_response(chunk["error"].get("code"), chunk["error"].get("message"))
-                if chunk.get("usage"):
-                    usage = chunk["usage"]
-                for choice in chunk.get("choices", []):
-                    delta = choice.get("delta") or {}
-                    if delta.get("content"):
-                        text_parts.append(delta["content"])
-                        if on_token:
-                            await on_token(delta["content"])
-                    for tc in delta.get("tool_calls") or []:
-                        idx = tc.get("index", 0)
-                        slot = calls.setdefault(idx, {"id": "", "name": "", "arguments": ""})
-                        if tc.get("id"):
-                            slot["id"] = tc["id"]
-                        fn = tc.get("function") or {}
-                        if fn.get("name"):
-                            slot["name"] += fn["name"]
-                        if fn.get("arguments"):
-                            slot["arguments"] += fn["arguments"]
-        return {"text": "".join(text_parts), "tool_calls": [calls[i] for i in sorted(calls)],
-                "usage": usage}
+    async def on_text(t: str):
+        nonlocal got_text
+        got_text = True  # 首段正文已产出：此后中断不重试
+        if on_token:
+            await on_token(t)
+
+    async with httpx.AsyncClient(timeout=httpx.Timeout(300, connect=15)) as client:
+        for attempt in (0, 1):
+            try:
+                return await _request(client, body, stream, on_text)
+            except ProviderError as e:
+                if attempt or got_text or not e.retryable:
+                    raise
+            except httpx.TransportError as e:
+                # 协议层中断（DNS 解析失败/连接重置/连接超时）：多数是瞬时网络抖动
+                if attempt or got_text or isinstance(e, _NO_RETRY_TIMEOUTS):
+                    raise ProviderError("NETWORK", f"网络异常：{error_text(e)}") from e
+            log.warning("LLM 调用遇可重试异常，%.1f 秒后重试一次", RETRY_DELAY_SEC)
+            await asyncio.sleep(RETRY_DELAY_SEC)
+    raise AssertionError("unreachable")
+
+
+async def _request(client: httpx.AsyncClient, body: dict, stream: bool, on_text) -> dict:
+    if not stream:
+        resp = await client.post(f"{config.LLM_BASE}/chat/completions", headers=_headers(), json=body)
+        data = _check(resp)
+        choice = data["choices"][0]
+        msg = choice["message"]
+        calls = [
+            {"id": tc["id"], "name": tc["function"]["name"], "arguments": tc["function"]["arguments"]}
+            for tc in (msg.get("tool_calls") or [])
+        ]
+        fr = choice.get("finish_reason")
+        return {"text": msg.get("content") or "", "tool_calls": calls,
+                "usage": data.get("usage") or {}, "finish_reason": fr, "truncated": fr == "length"}
+
+    # 流式：累积 content 与 tool_calls 分片
+    text_parts: list[str] = []
+    calls: dict[int, dict] = {}
+    usage: dict = {}
+    finish_reason = None
+    async with client.stream("POST", f"{config.LLM_BASE}/chat/completions", headers=_headers(), json=body) as resp:
+        if resp.status_code != 200:
+            raw = await resp.aread()
+            _raise_http(resp.status_code, raw)
+        async for line in resp.aiter_lines():
+            if not line.startswith("data:"):
+                continue
+            payload = line[5:].strip()
+            if payload == "[DONE]":
+                break
+            try:
+                chunk = json.loads(payload)
+            except json.JSONDecodeError:
+                continue
+            if chunk.get("error"):
+                raise from_response(chunk["error"].get("code"), chunk["error"].get("message"))
+            if chunk.get("usage"):
+                usage = chunk["usage"]
+            for choice in chunk.get("choices", []):
+                if choice.get("finish_reason"):
+                    finish_reason = choice["finish_reason"]
+                delta = choice.get("delta") or {}
+                if delta.get("content"):
+                    text_parts.append(delta["content"])
+                    await on_text(delta["content"])
+                for tc in delta.get("tool_calls") or []:
+                    idx = tc.get("index", 0)
+                    slot = calls.setdefault(idx, {"id": "", "name": "", "arguments": ""})
+                    if tc.get("id"):
+                        slot["id"] = tc["id"]
+                    fn = tc.get("function") or {}
+                    if fn.get("name"):
+                        slot["name"] += fn["name"]
+                    if fn.get("arguments"):
+                        slot["arguments"] += fn["arguments"]
+    return {"text": "".join(text_parts), "tool_calls": [calls[i] for i in sorted(calls)],
+            "usage": usage, "finish_reason": finish_reason, "truncated": finish_reason == "length"}
 
 
 def _check(resp: httpx.Response) -> dict:

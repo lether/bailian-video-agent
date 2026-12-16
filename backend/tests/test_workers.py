@@ -533,8 +533,51 @@ async def test_screenwriter_script_critique_round(db, project, session, monkeypa
     r = await workers.run_worker(db, session, project, "screenwriter", f"S2 据简报写剧本 brief_id={bid}")
     assert r["summary"] == "剧本自检完成，交接"
     assert seen_last_user[1].startswith("[自检修订轮]")
+    assert "[系统检测] 剧本过稀" in seen_last_user[1]   # 1 拍 12 秒：工具层密度检测随自检一并下达
     assert seen_last_user[2].startswith("[自检修订轮]")
     assert [a["tool"] for a in r["artifacts"]] == ["script_create", "script_update"]
+
+
+async def test_screenwriter_critique_patch_dense(db, project, session, monkeypatch):
+    """过稀剧本的自检修订：按系统检测提示用 patch 把长拍拆细，拆到密度达标后工具结果不再提示；
+    自检只注入一轮。"""
+    from backend.models import Script
+
+    def _call(name, args, cid):
+        return {"id": cid, "name": name, "arguments": json.dumps(args, ensure_ascii=False)}
+
+    bid = (await registry.dispatch(db, session, _call("brief_create", {"content": {
+        "theme": "海边", "total_duration": 12}}, "b0")))["brief_id"]
+    await registry.dispatch(db, session, _call("brief_confirm", {"brief_id": bid}, "b1"))
+    seen = {"n": 0}
+
+    async def fake_chat(messages, **kw):
+        seen["n"] += 1
+        if seen["n"] == 1:
+            return {"text": "", "usage": {}, "tool_calls": [
+                {"id": "c1", "name": "script_create", "arguments": json.dumps({
+                    "brief_id": bid,
+                    "beats": [{"idx": 0, "scene": "外 日 海边", "action": "一个动作", "duration_sec": 12}]})}]}
+        if seen["n"] == 2:
+            users = [m["content"] for m in messages if m["role"] == "user"]
+            assert "[系统检测] 剧本过稀" in users[-1]
+            seen["sid"] = json.loads(messages[-2]["content"])["script_id"]
+            return {"text": "", "usage": {}, "tool_calls": [
+                {"id": "c2", "name": "script_update", "arguments": json.dumps({
+                    "script_id": seen["sid"], "mode": "patch", "idx": 0, "remove": 1,
+                    "beats": [{"idx": i, "scene": "外 日 海边", "action": f"动作{i}", "duration_sec": 4}
+                              for i in range(3)]})}]}
+        # 修订后：工具结果不再带密度提示；自检消息只注入过一轮
+        assert "warning" not in json.loads(messages[-1]["content"])
+        assert sum(1 for m in messages if m["role"] == "user"
+                   and m["content"].startswith("[自检修订轮]")) == 1
+        return {"text": "密度达标，交接", "tool_calls": [], "usage": {}}
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    r = await workers.run_worker(db, session, project, "screenwriter", f"S2 据简报写剧本 brief_id={bid}")
+    assert r["summary"] == "密度达标，交接" and seen["n"] == 3
+    assert [a["tool"] for a in r["artifacts"]] == ["script_create", "script_update"]
+    assert [b["action"] for b in jload(db.get(Script, seen["sid"]).content_json)["beats"]] == ["动作0", "动作1", "动作2"]
 
 
 def test_story_script_worker_separation():

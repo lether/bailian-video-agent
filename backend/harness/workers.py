@@ -53,16 +53,18 @@ WORKERS: dict[str, dict] = {
     },
     "screenwriter": {
         "title": "编剧（S2 剧本）",
-        "system": "你是专业编剧 Worker，三种任务：①故事转剧本：据已确认故事改编节拍（砍支线保主线，动作优先于台词；"
+        "system": "你是专业编剧 Worker，三种任务：①故事转剧本：据已确认故事改编节拍（每拍 3-5 秒一个动作，一场多拍，"
+                  "不是一场一句话；砍支线保主线，动作优先于台词；长剧本分批落库；"
                   "小说素材简报 novel=true 同铁则，保小说主线与名场面）；"
-                  "②剧本扩写/改稿：script_update 丰富节拍与台词（append 只传新拍；未涉及节拍与 manifest 逐字保留）；"
+                  "②剧本扩写/改稿：script_update 丰富节拍与台词（append 只传新拍；patch 只换指定位置的拍；"
+                  "未涉及节拍与 manifest 逐字保留）；"
                   "③剧本直达：据 story-writer 已产的概要简报（synopsis=true）script_create 直接产完整剧本，"
                   "概要与剧本由 Supervisor 一并确认。"
                   "产出草稿即结束任务（用户确认由 Supervisor 负责）。",
         "tools": ["script_create", "script_update", "pipeline_get", "asset_list", "load_skill"],
         "skills": ["screenwriting-craft"],
         "model": "reasoning_strong",
-        "max_steps": 8,
+        "max_steps": 16,     # 长剧本分批落库（每批 ≤30 拍：20 分钟约 10 批）后再走一轮自检修订，8 步不够
     },
     "asset-manager": {
         "title": "资产管理员（S3 定妆照/场景锚点 + 角色卡）",
@@ -158,9 +160,12 @@ STORY_CRITIQUE_PROMPT = (
 )
 SCRIPT_CRITIQUE_PROMPT = (
     "[自检修订轮] 剧本草稿已落库。现在对照 screenwriting-craft 的自检清单逐条检查刚产出的草稿："
+    "剧本密度（平均每拍≤6秒、一场至少3拍、一拍最多一句台词一个说话人，没有一场一句话的空场）/"
     "每拍 scene 格式/action 与台词分离/单句台词≤15字/动作优先于台词/冲突密度与情绪曲线起伏/"
     "manifest 与 canon 逐字一致/扩写时未涉及节拍是否逐字保留/无 AI 味表达（不由得/顿时/心中暗道）。"
-    "有硬伤：用 script_update 修订一次（无需改动的节拍逐字保留）；"
+    "长剧本若还有未写的批次，先续写完再修订。"
+    "有硬伤：用 script_update 修订一次——只涉及部分位置用 mode=patch（idx/remove/beats，只重写涉及的拍），"
+    "整体重写才用 mode=replace（传全部节拍，未改动的逐字保留）；"
     "全部达标：直接输出交接摘要。只允许这一轮修订，不要循环自检。"
 )
 # 角色 → (触发自检的工具, 产物 ID 键, 自检提示词)
@@ -386,7 +391,9 @@ async def run_worker(db, session, project, role: str, task: str,
                 and not any(m.get("role") == "user"
                             and str(m.get("content", "")).startswith("[自检修订轮]")
                             for m in messages)):
-            messages.append({"role": "user", "content": rule[2]})
+            # 工具层确定性检测到的问题（如剧本过稀）随自检一并下达：比静态清单更具体，模型不易忽略
+            messages.append({"role": "user", "content": rule[2]
+                             + (f"\n\n[系统检测] {result['warning']}" if result.get("warning") else "")})
         events.push(session.id, "worker_step", {
             "role": role, "step": steps, "tool": call["name"],
             "ok": not guardrails.call_failed(result),

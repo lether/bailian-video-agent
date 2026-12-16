@@ -1078,6 +1078,83 @@ async def test_script_update_expansion(db, session, project):
     assert "error" in r                                        # 空节拍拦截
 
 
+async def test_script_density_floor_and_patch(db, session, project):
+    """剧本密度下限：过稀剧本（长拍、一场一句话）在工具结果里确定性提示并给出修法；
+    patch 局部拆拍只重写指定位置，未涉及节拍逐字保留；拆到达标后不再提示。"""
+    bid = await _brief(db, session)
+    # 用户实测的病态形态：480 秒写成 40 拍 × 12 秒，每拍只有一句话
+    sparse = [{"idx": i, "scene": "内 夜 卧室", "action": f"动作{i}", "duration_sec": 12} for i in range(40)]
+    r = await registry.dispatch(db, session, _call("script_create", {"brief_id": bid, "beats": sparse}))
+    assert "剧本过稀" in r["warning"] and "40 拍 / 480 秒" in r["warning"] and "12.0 秒/拍" in r["warning"]
+    assert "mode=patch" in r["warning"]                           # 提示里直接给出修法
+    sid = r["script_id"]
+    # 第 3 拍（12 秒）拆成三拍 4 秒：idx 起替换 remove 拍，其余节拍不动
+    r = await registry.dispatch(db, session, _call("script_update", {
+        "script_id": sid, "mode": "patch", "idx": 2, "remove": 1,
+        "beats": [{"idx": 2, "scene": "内 夜 卧室", "action": f"细分{k}", "duration_sec": 4} for k in range(3)]}))
+    assert r["patched"] == {"idx": 2, "removed": 1, "added": 3}
+    assert r["beats"] == 42 and r["total_duration_sec"] == 480 and r["status"] == "draft"
+    assert "剧本过稀" in r["warning"]                             # 只拆一拍仍过稀，继续提示
+    c = jload(db.get(Script, sid).content_json)
+    assert [b["action"] for b in c["beats"][1:6]] == ["动作1", "细分0", "细分1", "细分2", "动作3"]
+    assert c["beats"][6:] == sparse[4:]                           # 未涉及节拍逐字保留
+    # 整体拆到位（80 拍 × 6 秒 = 下限）：不再提示
+    dense = [{"idx": i, "scene": "内 夜 卧室", "action": f"密{i}", "duration_sec": 6} for i in range(80)]
+    r = await registry.dispatch(db, session, _call("script_update", {"script_id": sid, "beats": dense}))
+    assert "warning" not in r and r["beats"] == 80
+    # 位置非法：idx 越界 / idx+remove 越界 / 缺 idx / remove 为负 → 拦截且不落库
+    before = jload(db.get(Script, sid).content_json)
+    for bad in ({"idx": 80, "remove": 1}, {"idx": 79, "remove": 2}, {"remove": 1}, {"idx": 0, "remove": -1}):
+        r = await registry.dispatch(db, session, _call("script_update", {
+            "script_id": sid, "mode": "patch",
+            "beats": [{"idx": 0, "scene": "x", "duration_sec": 4}], **bad}))
+        assert "patch 位置非法" in r["error"], bad
+    assert jload(db.get(Script, sid).content_json) == before
+    # 纯插入（remove=0）：不替换任何拍
+    r = await registry.dispatch(db, session, _call("script_update", {
+        "script_id": sid, "mode": "patch", "idx": 0, "remove": 0,
+        "beats": [{"idx": 0, "scene": "序场", "duration_sec": 4}]}))
+    assert r["patched"] == {"idx": 0, "removed": 0, "added": 1} and r["beats"] == 81
+    assert jload(db.get(Script, sid).content_json)["beats"][1] == dense[0]
+
+
+def test_script_density_contract():
+    """剧本密度口径多层一致：每拍 3-5 秒（上限 6 秒）、一场多拍（不是一场一句话）写进
+    工具描述 / 编剧提示词 / 自检轮 / Skill；工具层另有确定性检测兜底（不靠模型自觉）。"""
+    from backend.harness import skills, workers
+    from backend.tools import pipeline as pl
+    registry._ensure_loaded()
+    for text in (registry._TOOLS["script_create"]["description"],
+                 workers.WORKERS["screenwriter"]["system"],
+                 skills.load("screenwriting-craft")):
+        assert "3-5 秒" in text and "一场多拍" in text
+    assert "一场一句话" in skills.load("screenwriting-craft")     # 点名病态形态
+    assert "剧本密度" in workers.SCRIPT_CRITIQUE_PROMPT
+    assert "剧本密度" in skills.load("screenwriting-craft", ref="references/review-checklist.md")
+    assert "mode=patch" in registry._TOOLS["script_update"]["description"]
+    assert "mode=patch" in workers.SCRIPT_CRITIQUE_PROMPT
+    assert pl.BEAT_MAX_AVG_SEC == 6
+    props = registry.openai_schemas(["script_update"])[0]["function"]["parameters"]["properties"]
+    assert "patch" in props["mode"]["enum"] and {"idx", "remove"} <= set(props)
+
+
+async def test_script_batch_progress_note(db, session, project):
+    """分批落库完成度：首批只写了部分时长 → 工具结果明确提示「尚未写完、继续 append」（防首批写完就交接）；
+    写满后不再提示；超出简报时长另行提醒。"""
+    bid = await _brief(db, session)                             # 简报 12 秒
+    half = [{"idx": i, "scene": "内 夜 卧室", "action": f"动作{i}", "duration_sec": 3} for i in range(2)]   # 6 秒
+    r = await registry.dispatch(db, session, _call("script_create", {"brief_id": bid, "beats": half}))
+    assert "尚未写完" in r["note"] and "2 拍共 6 秒" in r["note"] and "mode=append" in r["note"]
+    r = await registry.dispatch(db, session, _call("script_update", {
+        "script_id": r["script_id"], "mode": "append",
+        "beats": [{"idx": i, "scene": "外 日 街道", "action": f"续{i}", "duration_sec": 3} for i in range(2)]}))
+    assert "尚未写完" not in r["note"] and r["total_duration_sec"] == 12
+    r = await registry.dispatch(db, session, _call("script_update", {
+        "script_id": r["script_id"], "mode": "append",
+        "beats": [{"idx": 4, "scene": "外 日 街道", "action": "多出的一拍", "duration_sec": 3}]}))
+    assert "超出简报" in r["note"]
+
+
 async def test_script_manifest_normalization(db, session, project):
     """资产清单归一化（用户实测前端只显示场的修复）：中文键名别名映射；
     对象条目外观/描述完整保留（身份锁源头不丢）；改稿不传 manifest 逐字保留。"""

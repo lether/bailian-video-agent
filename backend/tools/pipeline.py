@@ -79,6 +79,33 @@ def _shrink_warning(old_text: str, new_text: str) -> dict:
     return {}
 
 
+BEAT_MAX_AVG_SEC = 6   # 剧本密度下限：平均每拍不超过 6 秒（常规 3-5 秒）
+
+
+def _density_warning(beats) -> dict:
+    """剧本过稀提示（只卡下限、不设字数上限）：长片最常见的偷懒是把一拍拉到十几秒、一场只写一句话。"""
+    total = sum(b.get("duration_sec", 0) for b in beats) if isinstance(beats, list) else 0
+    if not beats or not total or len(beats) >= total / BEAT_MAX_AVG_SEC:
+        return {}
+    return {"warning": f"剧本过稀：{len(beats)} 拍 / {total} 秒（平均 {total / len(beats):.1f} 秒/拍，"
+                       f"上限 {BEAT_MAX_AVG_SEC} 秒/拍，常规 3-5 秒）。每拍只写一个动作或一句台词，"
+                       "把长拍拆成多个节拍、每场写成多拍的动作链与对话来回后再交接："
+                       "只改部分位置用 script_update(mode=patch, idx=起始拍序号, remove=被替换拍数, beats=新拍)，"
+                       "整体重写才用 mode=replace。"}
+
+
+def _progress_note(brief, beats, total) -> str:
+    """分批落库的完成度（确定性检查，防首批写完就交接）：节拍总时长明显少于简报总时长 = 还有批次没写。"""
+    want = jload(brief.content_json).get("total_duration") if brief is not None else None
+    if not isinstance(want, (int, float)) or isinstance(want, bool) or not want \
+            or abs(total - want) <= max(2, want * 0.05):
+        return ""
+    if total < want:
+        return (f" 尚未写完：现有 {len(beats)} 拍共 {total} 秒，简报总时长 {want} 秒；"
+                "请继续用 script_update(mode=append) 写下一批（每批不超过 30 拍），写满总时长后再交接。")
+    return f" 注意：节拍总时长 {total} 秒已超出简报的 {want} 秒，如非用户要求请先与用户确认。"
+
+
 async def story_update(ctx, args):
     b = ctx.db.get(Brief, args["brief_id"])
     if b is None or b.project_id != ctx.project.id:
@@ -154,8 +181,9 @@ async def script_create(ctx, args):
     ctx.db.add(s)
     ctx.db.flush()
     return {"script_id": s.id, "status": s.status, "beats": len(beats),
-            "total_duration_sec": total,
-            "note": "剧本为草稿：向用户展示节拍/台词/情绪曲线与资产清单，获同意后 script_confirm。"}
+            "total_duration_sec": total, **_density_warning(beats),
+            "note": "剧本为草稿：向用户展示节拍/台词/情绪曲线与资产清单，获同意后 script_confirm。"
+                    + _progress_note(brief, beats, total)}
 
 
 async def script_update(ctx, args):
@@ -166,27 +194,42 @@ async def script_update(ctx, args):
     if not beats:
         return {"error": "beats 不能为空"}
     c = jload(s.content_json)
-    old_beats = jdump(c.get("beats") or [])
+    old = c.get("beats") or []
+    old_beats = jdump(old)
+    mode = args.get("mode") or "replace"
     appended = 0
-    if args.get("mode") == "append":
+    patched = {}
+    if mode == "append":
         # 扩写追加：只传新节拍，现有节拍在库内逐字保留
         appended = len(beats)
-        beats = (c.get("beats") or []) + beats
+        beats = old + beats
+    elif mode == "patch":
+        # 局部改写：从第 idx 拍起用新拍替换连续 remove 拍（默认与新拍数相同），其余节拍在库内逐字保留
+        at, rm = args.get("idx"), args.get("remove", len(beats))
+        if type(at) is not int or type(rm) is not int or rm < 0 \
+                or not 0 <= at <= len(old) or at + rm > len(old):
+            return {"error": f"patch 位置非法：idx={at} remove={rm}（现有 {len(old)} 拍；idx 从 0 起，"
+                             "idx+remove 不得超过节拍数，remove 缺省等于新拍数）"}
+        patched = {"idx": at, "removed": rm, "added": len(beats)}
+        beats = old[:at] + beats + old[at + rm:]
     total = sum(b.get("duration_sec", 0) for b in beats)
     manifest = _normalize_manifest(args.get("manifest")) if args.get("manifest") is not None else c.get("manifest") or {}
     s.content_json = jdump({"beats": beats, "manifest": manifest, "total_duration_sec": total})
     s.status = "draft"
     stale = mark_storyboards_stale(ctx.db, ctx.project.id)
     canon.record_decision(ctx.db, ctx.project,
-                          f"剧本改稿（{args.get('mode') or 'replace'}）：现 {len(beats)} 节拍/{total}s，回草稿待重新确认")
+                          f"剧本改稿（{mode}）：现 {len(beats)} 节拍/{total}s，回草稿待重新确认")
     ctx.db.flush()
     return {"script_id": s.id, "status": s.status, "beats": len(beats), "total_duration_sec": total,
             **({"appended": appended} if appended else {}),
+            **({"patched": patched} if patched else {}),
             **({"stale_storyboards": stale} if stale else {}),
-            **(_shrink_warning(old_beats, jdump(beats)) if args.get("mode") != "append" else {}),
+            **(_shrink_warning(old_beats, jdump(beats)) if mode == "replace" else {}),
+            **_density_warning(beats),
             "note": "剧本已更新并回草稿：向用户展示修改后节拍，获同意后重新 script_confirm；"
                     "若分镜已存在，需据新剧本重新切镜；总时长变化时同步 brief.total_duration。"
-                    + (" 现有分镜已同步回草稿：按新剧本调整后需用户重新确认才会生成。" if stale else "")}
+                    + (" 现有分镜已同步回草稿：按新剧本调整后需用户重新确认才会生成。" if stale else "")
+                    + _progress_note(ctx.db.get(Brief, s.brief_id) if s.brief_id else None, beats, total)}
 
 
 def confirm_script(db, project, script_id: str, source: str = "user") -> dict:
@@ -380,11 +423,15 @@ registry.register(
 )
 registry.register(
     "script_create", "S2 剧本生成：按简报写场景节拍（scene/action/dialogue_or_narration/emotion/"
-    "duration_sec/shot_hints）与资产清单 manifest（characters/scenes/props）。草稿需用户确认。"
+    "duration_sec/shot_hints）与资产清单 manifest（characters/scenes/props）。"
+    "剧本密度：每拍 3-5 秒（上限 6 秒）、一拍一个动作或一句台词、一场多拍；"
+    "预计超过 30 拍时分批写（首批用本工具，后续 script_update mode=append）。草稿需用户确认。"
     "synopsis 直达模式（简报 synopsis=true）下可据概要简报直接产剧本，与概要一并确认。",
     {"type": "object", "properties": {
         "brief_id": {"type": "string"},
-        "beats": {"type": "array", "items": {"type": "object"}},
+        "beats": {"type": "array", "items": {"type": "object"},
+                  "description": "节拍数组：每拍 {scene, action, dialogue_or_narration, speaker, emotion, "
+                                "duration_sec, shot_hints}，单拍 3-5 秒（上限 6 秒）"},
         "manifest": {"type": "object", "description": "S3 资产清单（随剧本一并产出，定妆照/场景/道具准备依据）：键名用英文 "
                     "characters/scenes/props，条目为字符串或 {name, appearance/description} 对象；"
                     "角色外观逐字描述写入后成身份锁源头"},
@@ -393,15 +440,20 @@ registry.register(
 )
 registry.register(
     "script_update", "剧本扩写/改稿：mode=replace（默认，整体重写 beats，未涉及节拍逐字保留）；"
-    "mode=append（扩写追加：只传新节拍，现有节拍自动保留）。manifest 不传则逐字保留（身份锁源头）；"
+    "mode=append（扩写追加：只传新节拍，现有节拍自动保留）；"
+    "mode=patch（局部改写：idx 起用新拍替换连续 remove 拍，其余节拍自动保留；拆拍、把某场写细、改几拍用它）。"
+    "manifest 不传则逐字保留（身份锁源头）；"
     "总时长自动按 beats 重算。剧本回草稿需重新 script_confirm；已确认的分镜会同步回草稿，"
     "需据新剧本 storyboard_update 调整并让用户重新确认后才会生成。",
     {"type": "object", "properties": {
         "script_id": {"type": "string"},
-        "mode": {"type": "string", "enum": ["replace", "append"],
-                 "description": "replace=整体替换（默认）；append=只传新节拍追加到末尾"},
+        "mode": {"type": "string", "enum": ["replace", "append", "patch"],
+                 "description": "replace=整体替换（默认）；append=只传新节拍追加 到末尾；"
+                                "patch=只替换指定位置的节拍（配合 idx/remove）"},
         "beats": {"type": "array", "items": {"type": "object"},
-                  "description": "replace 时为全部节拍；append 时仅为新增节拍，至少 1 拍"},
+                  "description": "replace 时为全部节拍；append 时仅为新增节拍；patch 时为替换进去的新节拍；至少 1 拍"},
+        "idx": {"type": "integer", "description": "仅 patch：起始拍序号（从 0 起）"},
+        "remove": {"type": "integer", "description": "仅 patch：被替换的拍数，缺省等于新拍数（可为 0，即纯插入）"},
         "manifest": {"type": "object", "description": "可选：仅用户明确要求改设定时传，否则逐字保留"},
     }, "required": ["script_id", "beats"]},
     script_update,

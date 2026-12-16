@@ -975,7 +975,7 @@ class ScriptBeatsIn(BaseModel):
 
 @app.post("/api/scripts/{script_id}/beats")
 def save_script_beats(script_id: str, body: ScriptBeatsIn):
-    """直接改剧本：按场序合并文字白名单字段（不增删场、不改时长），保存后回草稿需重新确认。"""
+    """直接改剧本：按拍序合并文字白名单字段（不增删节拍、不改时长），保存后回草稿需重新确认。"""
     with session_scope() as db:
         s = db.get(Script, script_id)
         if s is None:
@@ -983,7 +983,7 @@ def save_script_beats(script_id: str, body: ScriptBeatsIn):
         c = jload(s.content_json)
         old = c.get("beats") or []
         if len(body.beats) != len(old):
-            raise HTTPException(400, "场数不一致：内联编辑不增删场次，增删请走对话 Agent")
+            raise HTTPException(400, "拍数不一致：内联编辑不增删节拍，增删请走对话 Agent")
         merged = []
         for i, (ob, nb) in enumerate(zip(old, body.beats)):
             mb = dict(ob)
@@ -994,7 +994,7 @@ def save_script_beats(script_id: str, body: ScriptBeatsIn):
                     if isinstance(mb[k], str):
                         mb[k] = mb[k].strip()
             if not (mb.get("action") or mb.get("dialogue_or_narration")):
-                raise HTTPException(400, f"第 {i + 1} 场动作与台词不能同时为空")
+                raise HTTPException(400, f"第 {i + 1} 拍动作与台词不能同时为空")
             merged.append(mb)
         c["beats"] = merged
         c["total_duration_sec"] = sum(b.get("duration_sec", 0) for b in merged)
@@ -1012,7 +1012,9 @@ def save_script_beats(script_id: str, body: ScriptBeatsIn):
 class BeatReviseIn(BaseModel):
     instruction: str
     beat: dict = {}
-    history: list[dict] = []   # 本场内联对话过往提案 [{instruction,beat}]，保多轮连贯
+    history: list[dict] = []   # 本场内联对话过往提案 [{instruction, beat | beats}]，保多轮连贯
+    count: int = 1             # 改稿范围：从 idx 起连续多少拍（一场多拍时整场重写）
+    beats: list[dict] = []     # count > 1 时：整场各拍的工作副本（含未保存编辑）
 
 
 _BEAT_REVISE_SYS = """你是剧本改稿编剧。只重写用户指定的当前场次，其余场次与资产清单一律不动。
@@ -1033,12 +1035,68 @@ def _beat_excerpt(b: dict) -> str:
     return "\n".join(parts)
 
 
+def _beats_excerpt(items) -> str:
+    """多拍摘录：items 为 [(场内序号, 拍), …]。"""
+    return "\n".join(f"第{k}拍（{b.get('duration_sec', '?')}秒）：{_beat_excerpt(b)}" for k, b in items)
+
+
+_SCENE_REVISE_SYS = """你是剧本改稿编剧。只重写用户指定的当前场次（连续多拍），其余场次与资产清单一律不动。
+硬约束：
+- 角色姓名/外观/身份与已确认决策以故事圣经（canon）逐字块为准，禁止转述改写；
+- 与上一场结尾、下一场开头自然衔接（邻场摘录已提供），不得制造矛盾；
+- 输出拍数与各拍 duration_sec 必须和输入完全一致（不增删拍、不改时长），本场总时长不变；台词量与时长匹配，不注水不删关键情节；
+- 每拍一个动作、最多一句台词一个说话人；保留本场核心事件与情绪弧光，只按修改诉求调整。
+严格输出 JSON（不要 markdown 围栏）：{"beats": [{"scene": "场景名", "action": "动作描述", "speaker": "角色名或旁白（无台词留空）", "emotion": "情绪提示（可空）", "dialogue_or_narration": "台词/旁白（可空）", "shot_hints": "镜头提示（可空）"}], "note": "一句话改动说明"}"""
+
+
+async def _revise_scene(cur_list: list, body: BeatReviseIn, canon_block: str, prev_txt: str,
+                        next_txt: str, scenes: str, total: int) -> dict:
+    """整场（连续多拍）改稿：拍数与各拍时长不变，只返回提案不写库。"""
+    messages = [{"role": "system", "content": _SCENE_REVISE_SYS}]
+    for h in (body.history or [])[-4:]:
+        done = h.get("beats") or ([h["beat"]] if h.get("beat") else [])
+        messages.append({"role": "user", "content": f"过往修改诉求：{h.get('instruction', '')}"})
+        messages.append({"role": "assistant", "content": f"过往提案：{_beats_excerpt(list(enumerate(done, 1)))[:2000]}"})
+    cur_txt = "\n".join(f"第{k}拍（{b.get('duration_sec', '?')}秒）：{_beat_excerpt(b)}\n情绪：{b.get('emotion') or ''}"
+                         f"\n镜头提示：{b.get('shot_hints') or ''}" for k, b in enumerate(cur_list, 1))
+    messages.append({"role": "user", "content": "\n\n".join(x for x in [
+        canon_block,
+        f"# 全剧场次（共{total}拍）\n{scenes}",
+        f"# 上一场摘录\n{prev_txt}" if prev_txt else "",
+        f"# 下一场摘录\n{next_txt}" if next_txt else "",
+        f"# 当前场（共 {len(cur_list)} 拍，只改这一场；拍数与各拍时长不变）\n{cur_txt}",
+        f"# 本次修改诉求\n{body.instruction.strip()}",
+    ] if x)})
+    resp = await llm.chat(messages, model=config.default_model("reasoning"), stream=False)
+    if resp.get("truncated"):
+        raise HTTPException(502, "AI 改稿输出因内容过长被截断，未形成完整提案；请缩小修改范围后重试")
+    raw = (resp.get("text") or "").strip()
+    if raw.startswith("```"):
+        raw = raw.strip("`")
+        if raw.lstrip().lower().startswith("json"):
+            raw = raw.lstrip()[4:]
+    try:
+        out = json.loads(raw[raw.index("{"):raw.rindex("}") + 1])
+        nbs = out["beats"]
+        if not isinstance(nbs, list) or len(nbs) != len(cur_list):
+            raise ValueError("count")
+        for nb in nbs:
+            if not isinstance(nb, dict) or not (str(nb.get("action") or "").strip()
+                                                or str(nb.get("dialogue_or_narration") or "").strip()):
+                raise ValueError("empty")
+    except (ValueError, KeyError, TypeError):
+        raise HTTPException(502, "AI 未返回有效改稿提案（需与本场拍数一致的 JSON），请重试或换种说法")
+    return {"beats": [{k: str(nb.get(k) or "").strip() for k in _BEAT_TEXT_FIELDS} for nb in nbs],
+            "note": str(out.get("note") or "").strip()}
+
+
 @app.post("/api/scripts/{script_id}/beats/{idx}/revise")
 async def revise_beat(script_id: str, idx: int, body: BeatReviseIn):
-    """场次内联对话改稿：聚焦 LLM 单场重写（canon 防偏移），只返回提案不写库；
-    前端应用后走 /beats 保存白名单，回草稿重新确认的流程不变。"""
+    """场次内联对话改稿：聚焦 LLM 重写当前场（canon 防偏移），只返回提案不写库；
+    count>1 时整场多拍一起重写（拍数与各拍时长不变）。前端应用后走 /beats 保存白名单，回草稿重新确认的流程不变。"""
     if not body.instruction.strip():
         raise HTTPException(400, "修改诉求不能为空")
+    count = max(1, body.count)
     with session_scope() as db:
         s = db.get(Script, script_id)
         if s is None:
@@ -1047,11 +1105,24 @@ async def revise_beat(script_id: str, idx: int, body: BeatReviseIn):
         c = jload(s.content_json)
         beats = c.get("beats") or []
         if idx < 0 or idx >= len(beats):
-            raise HTTPException(404, f"场次不存在: 第{idx + 1}场")
+            raise HTTPException(404, f"节拍不存在: 第{idx + 1} 拍")
+        if idx + count > len(beats):
+            raise HTTPException(404, f"节拍范围越界: 第{idx + 1} 拍起不足 {count} 拍")
         canon_block = canon.build_block(db, p)
         prev_txt = _beat_excerpt(beats[idx - 1])[-300:] if idx > 0 else ""
-        next_txt = _beat_excerpt(beats[idx + 1])[:300] if idx + 1 < len(beats) else ""
+        next_txt = _beat_excerpt(beats[idx + count])[:300] if idx + count < len(beats) else ""
         scenes = " / ".join(f"{i + 1}.{b.get('scene') or ''}" for i, b in enumerate(beats))
+        if count > 1:
+            # 整场多拍：各拍以前端工作副本优先（含未保存编辑），拍数与时长沿用库内值
+            cur_list = []
+            for j in range(count):
+                cur = dict(beats[idx + j])
+                src = body.beats[j] if j < len(body.beats) and isinstance(body.beats[j], dict) else {}
+                for k in _BEAT_TEXT_FIELDS:
+                    if isinstance(src.get(k), str):
+                        cur[k] = src[k]
+                cur_list.append(cur)
+            return await _revise_scene(cur_list, body, canon_block, prev_txt, next_txt, scenes, len(beats))
     cur = dict(beats[idx])
     for k in _BEAT_TEXT_FIELDS:   # 前端工作副本优先（含未保存编辑）
         if k in body.beat and isinstance(body.beat[k], str):

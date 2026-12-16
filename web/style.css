@@ -117,6 +117,10 @@ textarea.sp-in { display: block; resize: none; overflow: hidden; min-height: 1.9
 .screenplay .manifest { font-size: 13px }
 /* 连续长卷：资产清单置顶作“序章”，场景之间留白 + 细分隔线，滚动即翻场 */
 .script-beat + .script-beat { margin-top: 40px; padding-top: 34px; border-top: 1px solid var(--line2) }
+/* 一场多拍：同场的后续拍不重复场头，只留一行轻量拍标记；留白与分隔线只出现在场与场之间 */
+.script-beat.cont { margin-top: 26px; padding-top: 0; border-top: none }
+.screenplay .slug.cont { background: none; border-left: none; border-radius: 0; padding: 0; margin: 0 0 4px; font-weight: 400; font-size: 12.5px; color: var(--dim); letter-spacing: 0 }
+.slug.cont .sp-scene { font-weight: 400; font-size: 12.5px; color: var(--dim) }
 .screenplay .manifest .mf-title { font-weight: 700; color: var(--ink); margin-bottom: 10px; font-size: 13.5px }
 .screenplay .manifest b { color: #7c7c85 }
 .screenplay .manifest div { margin-bottom: 6px }
@@ -155,7 +159,8 @@ textarea.sp-in { display: block; resize: none; overflow: hidden; min-height: 1.9
 .novel-top { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px }
 .novel-title { width: 100%; border: none; outline: none; background: transparent; text-align: center; font-family: "Songti SC", "STSong", "Noto Serif SC", serif; font-size: 20px; font-weight: 700; color: var(--ink); margin-bottom: 18px; border-bottom: 1px dashed transparent }
 .novel-title:focus { border-bottom-color: var(--dim) }
-.novel-text { width: 100%; border: none; outline: none; resize: vertical; background: transparent; font-family: "Songti SC", "STSong", "Noto Serif SC", serif; font-size: 16px; line-height: 2.15; letter-spacing: .02em; color: #3f3f46; min-height: 160px; display: block }
+/* 正文输入区不设边框与内部滚动：高度由 JS 按内容设定（storyFitText），该多长就多长 */
+.novel-text { width: 100%; border: none; outline: none; resize: none; overflow: hidden; background: transparent; font-family: "Songti SC", "STSong", "Noto Serif SC", serif; font-size: 16px; line-height: 2.15; letter-spacing: .02em; color: #3f3f46; min-height: 160px; display: block }
 .ch-head { display: flex; align-items: center; gap: 10px; margin-bottom: 8px }
 .ch-n { font-size: 11px; font-weight: 700; color: var(--lime-ink); background: var(--lime-tint); border-radius: 999px; padding: 2px 9px; flex: none }
 /* 章节内联 AI 改稿对话块：正文下方 composer + 提案线程 */
@@ -341,7 +346,10 @@ textarea.sp-in { display: block; resize: none; overflow: hidden; min-height: 1.9
 .preview video, .preview img { width: 100%; height: 100%; max-width: 100%; max-height: 100%; object-fit: contain }
 .preview audio { width: min(520px, 86%) }
 /* 实时预览的字幕叠加层：白字黑边，字号与底边距由 JS 按画面实际大小设置（与成片烧录同口径） */
-#tl-preview { position: relative }
+#tl-preview { position: relative; overflow: hidden }
+/* 实时预览的转场混合：顶层画面 = 进入的下一片段，色罩 = 黑场/白场；两者都铺满预览区 */
+.tl-live-b { position: absolute; left: 0; top: 0; width: 100%; height: 100%; object-fit: contain }
+.tl-live-tint { position: absolute; inset: 0; pointer-events: none; opacity: 0; background: #000 }
 .tl-sublicon { position: absolute; left: 0; right: 0; z-index: 2; display: flex; flex-direction: column; align-items: center; gap: .2em; padding: 0 4%; pointer-events: none; color: #fff; font-weight: 600; line-height: 1.35; text-align: center; paint-order: stroke fill; -webkit-text-stroke: .09em rgba(0, 0, 0, .65); text-shadow: 0 1px 3px rgba(0, 0, 0, .55) }
 .tl-liveempty { color: #8b8b93; font-size: 13px; padding: 20px; text-align: center }
 .tl-empty { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; color: #8b8b93; font-size: 13px; text-align: center; padding: 20px; line-height: 1.7 }

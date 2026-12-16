@@ -13,6 +13,7 @@ beats/manifest 结构化数据审核；格式红线按字段校验，评级供�
 | 动作台词分离 | action 只写动作不写情绪；台词在 dialogue_or_narration，不混写 |
 | speaker 明确 | 每句台词有说话人；旁白标"旁白"且每秒 ≤4 字 |
 | 时长闭合 | 各拍 duration_sec 之和 = brief.total_duration |
+| 剧本密度 | 平均每拍 ≤6 秒（常规 3-5 秒）；一场（场景标题相同的连续拍）≥3 拍；一拍最多一句台词、一个说话人 |
 | 运镜术语 | shot_hints 术语来自 camera-hints.md 词库；跟拍声明几何模式；无"镜头跟着跑"式模糊表述 |
 | 人物出场 | 重要人物首次出场走预兆性引入链（拆拍），无直接全景亮相 |
 | 身份锁一致 | manifest.characters 外观与 canon/角色卡逐字一致；伏笔道具进 props |
@@ -47,7 +48,7 @@ beats/manifest 结构化数据审核；格式红线按字段校验，评级供�
 | C | 60-69 | 部分重写 |
 | D | <60 | 重新改编（回 Supervisor 决策，不自行重做） |
 
-本项目纪律：screenwriter 自检只修订一轮（script_update，无需改动的节拍逐字复制）；
+本项目纪律：screenwriter 自检只修订一轮（script_update：只动部分位置用 mode=patch，整体重写才用 replace 且未改动的节拍逐字复制）；
 reviewer 的审核结论交 Supervisor，改稿决策不归 Worker。
 
 ## 五、审核报告格式（reviewer 交接摘要用）

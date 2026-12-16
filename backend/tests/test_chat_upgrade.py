@@ -399,6 +399,57 @@ async def test_script_beats_save_and_revise(db, project, monkeypatch):
     assert client.post(f"/api/scripts/{sc.id}/beats/9/revise", json={"instruction": "x"}).status_code == 404
 
 
+async def test_script_scene_revise_multi_beats(db, project, monkeypatch):
+    """一场多拍整场改稿：count>1 时整场各拍一起重写（拍数与各拍时长不变），只返提案不写库；
+    未保存编辑的工作副本优先入上下文；拍数不符 502、范围越界 404。"""
+    from fastapi.testclient import TestClient
+    from backend.app import app
+    from backend.models import Script
+    client = TestClient(app)
+    sc = Script(project_id=project.id, brief_id="", status="draft", content_json=jdump({
+        "beats": [{"scene": "卧室", "action": "拍零", "duration_sec": 4},
+                  {"scene": "卧室", "action": "拍一", "speaker": "川川", "dialogue_or_narration": "旧台词", "duration_sec": 5},
+                  {"scene": "卧室", "action": "拍二", "duration_sec": 3, "emotion_curve": [0.1]},
+                  {"scene": "街道", "action": "邻场拍", "duration_sec": 6}],
+        "manifest": {}, "total_duration_sec": 18}))
+    db.add(sc)
+    db.commit()
+    seen = {}
+
+    async def fake_revise(messages, **kw):
+        seen["sys"], seen["user"] = messages[0]["content"], messages[-1]["content"]
+        seen["history"] = [m["content"] for m in messages[1:-1]]   # 过往诉求/提案在独立的历史消息里
+        return {"text": json.dumps({"beats": [{"scene": "卧室", "action": f"新动作{i}", "duration_sec": 999}
+                                              for i in range(3)], "note": "整场重写"}, ensure_ascii=False),
+                "tool_calls": [], "usage": {}}
+
+    monkeypatch.setattr(llm, "chat", fake_revise)
+    r = client.post(f"/api/scripts/{sc.id}/beats/0/revise", json={
+        "instruction": "整场加动作", "count": 3,
+        "beats": [{"scene": "卧室", "action": "拍零（未保存编辑）"}, {"action": "拍一"}, {}],
+        "history": [{"instruction": "上一轮诉求", "beats": [{"action": "上一轮提案"}]}]})
+    assert r.status_code == 200, r.text
+    out = r.json()
+    assert [b["action"] for b in out["beats"]] == ["新动作0", "新动作1", "新动作2"] and out["note"] == "整场重写"
+    assert "duration_sec" not in out["beats"][0]                # 提案只含文字字段，时长不可经此改
+    assert "只重写用户指定的当前场次（连续多拍）" in seen["sys"]
+    user = seen["user"]
+    assert "当前场（共 3 拍" in user and "整场加动作" in user
+    assert "拍零（未保存编辑）" in user and "旧台词" in user and "拍二" in user   # 工作副本（含未保存编辑）入上下文
+    assert "（4秒）" in user and "（5秒）" in user                            # 各拍时长随拍给出
+    assert "邻场拍" in user                                        # 邻场摘录入上下文
+    assert any("上一轮诉求" in m for m in seen["history"]) and any("上一轮提案" in m for m in seen["history"])   # 过往提案保持多轮连贯
+    db.expire_all()
+    assert jload(db.get(Script, sc.id).content_json)["beats"][1]["action"] == "拍一"   # 提案不落库
+
+    async def bad_count(messages, **kw):
+        return {"text": '{"beats": [{"action": "只有一拍"}]}', "tool_calls": [], "usage": {}}
+
+    monkeypatch.setattr(llm, "chat", bad_count)
+    assert client.post(f"/api/scripts/{sc.id}/beats/0/revise", json={"instruction": "x", "count": 3}).status_code == 502
+    assert client.post(f"/api/scripts/{sc.id}/beats/2/revise", json={"instruction": "x", "count": 3}).status_code == 404
+
+
 async def test_shot_prompt_direct_edit(db, project):
     """分镜视觉描述/提示词直改：改后优化/核查失效、旧优化草稿作废、产物保留；生成中拒改；空描述 400。"""
     from fastapi.testclient import TestClient

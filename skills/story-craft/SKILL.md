@@ -6,7 +6,7 @@ description: 故事创作三功能（故事创作/故事扩写/小说素材改�
 # 故事创作 Skill
 
 加载时机：story-writer Worker 接到 S1 故事创作 / 故事扩写 / 故事改稿任务时。
-分工：故事转剧本/剧本扩写见 screenwriting-craft（编剧 Worker）；产线地图与闸门见 longform-pipeline；本 Skill 只管文字故事层。
+分工：故事转剧本/剧本扩写见 screenwriting-craft（编剧 Worker）；阶段顺序与闸门以工具闸门报错（missing_stage）与 pipeline_get 阶段推导为准；本 Skill 只管文字故事层。
 工艺来源：分章故事工艺 + fanqie-story-writing 爆款故事法则（情绪金字塔/回报密度/人物铸造/去AI化）有机融合，参考层已按本项目工具链与短视频口径消化重写（原包存 .agents/skills/）。
 
 ## 参考文件使用指引（L3，load_skill(name="story-craft", ref="references/…")）

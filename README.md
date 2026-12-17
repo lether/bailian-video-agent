@@ -141,7 +141,7 @@ python -m pytest -v
 ```
 ├── docs/                    PRD + 技术规划
 ├── config/models.yaml       模型注册表（模型ID/能力/单价/限流，禁止硬编码）
-├── skills/                  内置 Skills（故事创作（含小说改编）/剧本创作/审查工艺/分镜提示词工艺（切镜 + 万相提示词公式）/百炼防坑/长视频一致性/九阶段产线）
+├── skills/                  内置 Skills（故事创作（含小说改编）/剧本创作/审查工艺/分镜提示词工艺（切镜 + 万相提示词公式）/百炼防坑/长视频一致性）
 ├── scripts/                 运维/验证脚本（E2E 自动唤醒）
 ├── backend/
 │   ├── harness/             Loop · Supervisor/Workers · canon 记忆 · 上下文 · 守护栏 · Skills · 事件总线

@@ -6,7 +6,7 @@ description: 编剧三模式（故事转剧本/剧本扩写/剧本直达）创�
 # 剧本创作 Skill
 
 加载时机：screenwriter Worker 接到 S2 剧本 / 剧本扩写 / 剧本改稿任务时。
-分工：文字故事创作与故事扩写见 story-craft（story-writer Worker）；产线地图与闸门见 longform-pipeline；分镜切镜与提示词见 wan-video-prompting；本 Skill 只管剧本层。
+分工：文字故事创作与故事扩写见 story-craft（story-writer Worker）；阶段顺序与闸门以工具闸门报错（missing_stage）与 pipeline_get 阶段推导为准；分镜切镜与提示词见 wan-video-prompting；本 Skill 只管剧本层。
 工艺来源：有机融合 novel-to-drama 短剧改编法则（高密度/强情绪/强钩子）+ screenplay-writer 剧本写作工艺
 （写剧本不是写小说/画面化写作/场景四问/台词潜台词）+ 剧本节拍工艺，
 参考层已消化重写为项目原生文件（映射 beats/manifest/shot_hints schema）；原包留存 .agents/skills/ 仅供溯源。

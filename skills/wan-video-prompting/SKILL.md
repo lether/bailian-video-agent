@@ -6,7 +6,7 @@ description: 分镜切镜工艺（剧本/小说双入口、段落类型→景别
 # 分镜提示词 Skill（切镜工艺 + HappyWan / 万相提示词公式）
 
 加载时机：storyboarder Worker 接到 S4 分镜任务时全文注入（据剧本切镜并一次写成可直接生成的提示词，无单独优化阶段）；写任何 generate_video / generate_image 提示词前、S7 不合格改写重生成前必读。
-分工：产线地图与闸门见 longform-pipeline；长视频接缝治理见 long-video-consistency；本 Skill 管切镜工艺与提示词写法。
+分工：阶段顺序与闸门以工具闸门报错（missing_stage）与 pipeline_get 阶段推导为准；长视频接缝治理见 long-video-consistency；本 Skill 管切镜工艺与提示词写法。
 工艺来源：HappyWan 官方 Prompt 指南 + 万相官方公式 + happywan-pe 提示词工程策略（因果链/起落幅/台词预算/排除项）融合。
 当前默认模型：`happywan`（标准版）/ `happywan-prime`（优速版，更快、单价约 1.5 倍）；
 万相 `wan3.0-video` 旧档仅供历史任务续跑，新任务不再默认使用。模型 ID/单价/时长上限以 config/models.yaml 为准，不要凭记忆猜。

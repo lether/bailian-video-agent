@@ -19,6 +19,18 @@ def test_l1_summary_stays_thin():
     assert "死区判定" not in s                            # 正文不进 L1
 
 
+def test_builtin_skills_all_bound():
+    """内置 Skill 必须注入到至少一个 Worker：无人绑定的内置 Skill 只占 System 目录、实际无人使用
+    （九阶段产线地图 longform-pipeline 即因此删除）。用户自定义 Skill 供 Supervisor 按需加载，不受此约束。"""
+    from backend.harness import workers
+
+    names = {s["name"] for s in skills.list_skills()}
+    bound = {name for spec in workers.WORKERS.values() for name in spec["skills"]}
+    assert bound <= names, f"Worker 引用了不存在的 Skill: {sorted(bound - names)}"
+    unbound = [s["name"] for s in skills.list_skills() if not s["custom"] and s["name"] not in bound]
+    assert not unbound, f"未被任何 Worker 使用的内置 Skill: {unbound}"
+
+
 def test_l2_appends_ref_index():
     text = skills.load("story-craft")
     assert "参考文件" in text

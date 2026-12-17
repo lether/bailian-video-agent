@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from sqlalchemy import select
 
+from .. import config
 from ..harness import canon, pipeline
 from ..media import ffmpeg
 from ..models import Asset, Brief, EditPlan, Script, Shot, Storyboard, jdump, jload
@@ -92,6 +93,56 @@ def _density_warning(beats) -> dict:
                        "把长拍拆成多个节拍、每场写成多拍的动作链与对话来回后再交接："
                        "只改部分位置用 script_update(mode=patch, idx=起始拍序号, remove=被替换拍数, beats=新拍)，"
                        "整体重写才用 mode=replace。"}
+
+
+SCENE_MIN_BEATS = 3   # 一场至少 3 拍（起—变—结果），一场一句话即过薄
+
+
+def _scene_cap() -> int:
+    """场时长上限 = 默认视频模型单次生成的最长时长（HappyWan 45 秒）：场与生成时长对齐，超长场必须拆。"""
+    return config.max_video_duration()
+
+
+def _scene_stats(beats) -> list:
+    """按场景标题相同的连续拍归场（与自检清单同口径），返回 [scene, 拍数, 秒数] 序列。"""
+    stats: list = []
+    for b in beats if isinstance(beats, list) else []:
+        if not isinstance(b, dict):
+            continue
+        name = str(b.get("scene") or "").strip()
+        sec = b.get("duration_sec") or 0
+        if name and stats and stats[-1][0] == name:
+            stats[-1][1] += 1
+            stats[-1][2] += sec
+        else:
+            stats.append([name, 1, sec])
+    return stats
+
+
+def _scene_warning(beats) -> dict:
+    """场次结构检查：一场过薄（不足 3 拍）或过长（超过单次生成时长上限）都在工具结果里确定性提示。"""
+    cap = _scene_cap()
+    stats = _scene_stats(beats)
+    long_scenes = [f"「{n}」{sec} 秒" for n, cnt, sec in stats if n and sec > cap]
+    thin_scenes = [f"「{n}」只有 {cnt} 拍" for n, cnt, sec in stats if n and cnt < SCENE_MIN_BEATS]
+    issues = []
+    if long_scenes:
+        issues.append(f"超长场 {len(long_scenes)} 个：{'、'.join(long_scenes[:5])}"
+                      f"（一场总时长不得超过 {cap} 秒 = 默认视频模型单次生成的最长时长）；"
+                      "把超长场拆成多个场：地点、时间或人物目标任一变化即另起一场，新场写清场景标题")
+    if thin_scenes:
+        issues.append(f"过薄场 {len(thin_scenes)} 个：{'、'.join(thin_scenes[:5])}"
+                      f"（一场至少 {SCENE_MIN_BEATS} 拍，走完起—变—结果）；"
+                      "把薄场写细成多拍的动作链与对话来回，或并入相邻场")
+    if not issues:
+        return {}
+    return {"warning": "；".join(issues) + "。"}
+
+
+def _quality_warning(beats) -> dict:
+    """密度（每拍秒数）与场次结构（一场多拍、场总时长不超过单次生成上限）两类问题合并成一条提示。"""
+    msgs = [w["warning"] for w in (_density_warning(beats), _scene_warning(beats)) if w]
+    return {"warning": " ".join(msgs)} if msgs else {}
 
 
 def _progress_note(brief, beats, total) -> str:
@@ -181,7 +232,7 @@ async def script_create(ctx, args):
     ctx.db.add(s)
     ctx.db.flush()
     return {"script_id": s.id, "status": s.status, "beats": len(beats),
-            "total_duration_sec": total, **_density_warning(beats),
+            "total_duration_sec": total, **_quality_warning(beats),
             "note": "剧本为草稿：向用户展示节拍/台词/情绪曲线与资产清单，获同意后 script_confirm。"
                     + _progress_note(brief, beats, total)}
 
@@ -225,7 +276,7 @@ async def script_update(ctx, args):
             **({"patched": patched} if patched else {}),
             **({"stale_storyboards": stale} if stale else {}),
             **(_shrink_warning(old_beats, jdump(beats)) if mode == "replace" else {}),
-            **_density_warning(beats),
+            **_quality_warning(beats),
             "note": "剧本已更新并回草稿：向用户展示修改后节拍，获同意后重新 script_confirm；"
                     "若分镜已存在，需据新剧本重新切镜；总时长变化时同步 brief.total_duration。"
                     + (" 现有分镜已同步回草稿：按新剧本调整后需用户重新确认才会生成。" if stale else "")
@@ -424,7 +475,8 @@ registry.register(
 registry.register(
     "script_create", "S2 剧本生成：按简报写场景节拍（scene/action/dialogue_or_narration/emotion/"
     "duration_sec/shot_hints）与资产清单 manifest（characters/scenes/props）。"
-    "剧本密度：每拍 3-5 秒（上限 6 秒）、一拍一个动作或一句台词、一场多拍；"
+    "剧本密度：每拍 3-5 秒（上限 6 秒）、一拍一个动作或一句台词、一场多拍（至少 3 拍）；"
+    f"一场总时长 ≤{config.max_video_duration()} 秒（默认视频模型单次生成的最长时长），超长场拆成多个场；"
     "预计超过 30 拍时分批写（首批用本工具，后续 script_update mode=append）。草稿需用户确认。"
     "synopsis 直达模式（简报 synopsis=true）下可据概要简报直接产剧本，与概要一并确认。",
     {"type": "object", "properties": {

@@ -85,6 +85,11 @@ def default_model(role: str) -> str:
     return registry()["defaults"][role]
 
 
+def max_video_duration(role: str = "video") -> int:
+    """默认视频模型单次生成的最长时长（秒）：剧本一场的总时长上限与它对齐，超长场需拆。"""
+    return int(get_model(default_model(role)).get("durations", [2, 30])[1])
+
+
 def current_model(model_id: str) -> str:
     """旧档继任：分镜建版时钉住的旧默认模型升级到注册表 superseded_by 指向的新一代模型。
 

@@ -5,6 +5,7 @@ import json
 
 import pytest
 
+from backend import config
 from backend.harness import pipeline, progress
 from backend.media import ffmpeg
 from backend.models import Asset, Brief, Script, Shot, jdump, jload
@@ -1098,8 +1099,8 @@ async def test_script_density_floor_and_patch(db, session, project):
     c = jload(db.get(Script, sid).content_json)
     assert [b["action"] for b in c["beats"][1:6]] == ["动作1", "细分0", "细分1", "细分2", "动作3"]
     assert c["beats"][6:] == sparse[4:]                           # 未涉及节拍逐字保留
-    # 整体拆到位（80 拍 × 6 秒 = 下限）：不再提示
-    dense = [{"idx": i, "scene": "内 夜 卧室", "action": f"密{i}", "duration_sec": 6} for i in range(80)]
+    # 整体拆到位（80 拍 × 6 秒 = 密度下限；每 7 拍一场 = 42 秒 ≤ 场上限）：不再提示
+    dense = [{"idx": i, "scene": f"内 夜 卧室{i // 7}", "action": f"密{i}", "duration_sec": 6} for i in range(80)]
     r = await registry.dispatch(db, session, _call("script_update", {"script_id": sid, "beats": dense}))
     assert "warning" not in r and r["beats"] == 80
     # 位置非法：idx 越界 / idx+remove 越界 / 缺 idx / remove 为负 → 拦截且不落库
@@ -1118,6 +1119,29 @@ async def test_script_density_floor_and_patch(db, session, project):
     assert jload(db.get(Script, sid).content_json)["beats"][1] == dense[0]
 
 
+async def test_script_scene_structure_gate(db, session, project):
+    """场次结构闸：一场总时长 ≤ 默认视频模型单次生成上限（HappyWan 45 秒），超长提示拆场；
+    一场不足 3 拍提示写细；只警告不拦截落库，拆场写细后不再提示。"""
+    bid = await _brief(db, session)
+    assert config.max_video_duration() == 45                  # 与注册表对齐：换模型只改 models.yaml
+    r = await registry.dispatch(db, session, _call("script_create", {"brief_id": bid, "beats":
+        [{"idx": i, "scene": "内 日 客厅", "action": "一个动作", "duration_sec": 5} for i in range(10)]   # 50 秒超长
+        + [{"idx": 10, "scene": "外 夜 天台", "action": "一个动作", "duration_sec": 4}]}))             # 只有 1 拍
+    assert "超长场 1 个" in r["warning"] and "「内 日 客厅」50 秒" in r["warning"] and "45 秒" in r["warning"]
+    assert "过薄场 1 个" in r["warning"] and "「外 夜 天台」只有 1 拍" in r["warning"]
+    assert "script_id" in r                                    # 只警告不拦截：草稿照常落库，自检轮按提示修订
+    # 拆场写细后达标：两场各 5 拍 × 5 秒 = 25 秒，一场 3 拍 × 4 秒 = 12 秒 → 不再提示
+    ok = ([{"scene": "内 日 客厅", "action": "一个动作", "duration_sec": 5}] * 5
+          + [{"scene": "内 日 厨房", "action": "一个动作", "duration_sec": 5}] * 5
+          + [{"scene": "外 夜 天台", "action": "一个动作", "duration_sec": 4}] * 3)
+    r = await registry.dispatch(db, session, _call("script_update", {"script_id": r["script_id"], "beats": ok}))
+    assert "warning" not in r and r["beats"] == 13 and r["total_duration_sec"] == 62
+    # 上限边界：一场恰好 45 秒（9 拍 × 5 秒）不提示
+    r = await registry.dispatch(db, session, _call("script_update", {"script_id": r["script_id"],
+        "beats": [{"scene": "内 日 客厅", "action": "一个动作", "duration_sec": 5}] * 9}))
+    assert "warning" not in r
+
+
 def test_screenwriting_visual_craft_contract():
     """画面化工艺（消化自 screenplay-writer）多处一致：编剧提示词 / Skill / 自检轮都要带上，
     不能只落在其中一处（只改 Skill 不改提示词 = 模型照样写成小说）。"""
@@ -1134,8 +1158,8 @@ def test_screenwriting_visual_craft_contract():
 
 
 def test_script_density_contract():
-    """剧本密度口径多层一致：每拍 3-5 秒（上限 6 秒）、一场多拍（不是一场一句话）写进
-    工具描述 / 编剧提示词 / 自检轮 / Skill；工具层另有确定性检测兜底（不靠模型自觉）。"""
+    """剧本密度口径多层一致：每拍 3-5 秒（上限 6 秒）、一场多拍（不是一场一句话）、一场总时长不超过
+    视频模型单次生成上限，写进工具描述 / 编剧提示词 / 自检轮 / Skill；工具层另有确定性检测兜底（不靠模型自觉）。"""
     from backend.harness import skills, workers
     from backend.tools import pipeline as pl
     registry._ensure_loaded()
@@ -1149,6 +1173,10 @@ def test_script_density_contract():
     assert "mode=patch" in registry._TOOLS["script_update"]["description"]
     assert "mode=patch" in workers.SCRIPT_CRITIQUE_PROMPT
     assert pl.BEAT_MAX_AVG_SEC == 6
+    assert pl.SCENE_MIN_BEATS == 3 and pl._scene_cap() == 45   # 场上限随注册表（HappyWan 45 秒）
+    for text in (registry._TOOLS["script_create"]["description"], workers.WORKERS["screenwriter"]["system"],
+                 workers.SCRIPT_CRITIQUE_PROMPT, skills.load("screenwriting-craft")):
+        assert "一场" in text and "45" in text                 # 场时长上限写进每一层
     props = registry.openai_schemas(["script_update"])[0]["function"]["parameters"]["properties"]
     assert "patch" in props["mode"]["enum"] and {"idx", "remove"} <= set(props)
 

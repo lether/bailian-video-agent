@@ -273,9 +273,10 @@ textarea.sp-in { display: block; resize: none; overflow: hidden; min-height: 1.9
 .mc-other { background: #fef3c7; color: #b45309 }
 /* 提示词常驻编辑框：富文本直改（芯片原子不可拆），失焦自动保存。
    尺寸与同行元素对齐：最小高度 = 一行引用缩略图（46 图 + 名称），高度随内容生长到上限，超出则框内滚动，
-   并撑满整行 —— 底边与多行引用图对齐，各行边框观感一致 */
-/* 提示词过长时框内滚动（竖拉条），长文不把整行撑高 */
-.desc-edit { width: 100%; flex: 1; border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; font-family: inherit; font-size: 13px; line-height: 1.75; color: var(--body); background: #fff; outline: none; min-height: 64px; max-height: 200px; overflow-y: auto; display: block; white-space: pre-wrap; cursor: text; transition: border-color .15s }
+   并撑满整行 —— 底边与右侧竖排的引用/音频/预览对齐 */
+/* 高度上限 480px（约 20 行）：行高已被右侧竖排的引用/音频/预览撑开，提示词框随内容生长并撑满到右束底边；
+   超过上限才框内滚动（竖拉条），避免超长提示词把整行无限撑高 */
+.desc-edit { width: 100%; flex: 1; border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; font-family: inherit; font-size: 13px; line-height: 1.75; color: var(--body); background: #fff; outline: none; min-height: 64px; max-height: 480px; overflow-y: auto; display: block; white-space: pre-wrap; cursor: text; transition: border-color .15s }
 /* 竖拉条：加宽并提高对比（原 6px 浅灰在白底上几乎看不出，文字被截断时无从察觉） */
 .desc-edit::-webkit-scrollbar { width: 10px }
 .desc-edit::-webkit-scrollbar-track { background: var(--gray-bg2); border-radius: 999px }

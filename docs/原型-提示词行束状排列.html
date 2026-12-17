@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>原型 · 提示词行「束状排列」</title>
+<style>
+:root { --page:#f4f4f5; --card:#fff; --line:#e4e4e7; --line2:#ececee; --ink:#18181b; --body:#52525b; --sub:#71717a; --dim:#a1a1aa; --faint:#d4d4d8; --gray-bg:#ebebeb; --gray-bg2:#f4f4f5; --black:#15171d; --lime:#9ae600; --lime-tint:#eaf7c8; --lime-ink:#3f6212 }
+* { box-sizing:border-box; margin:0; padding:0 }
+html, body { height:100% }
+body { font:13px/1.6 -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", sans-serif; color:var(--body); background:var(--page); display:flex; flex-direction:column }
+
+/* 原型工具条 */
+.proto-bar { flex:none; display:flex; align-items:center; gap:14px; padding:10px 16px; border-bottom:1px solid var(--line2); background:var(--card) }
+.proto-bar b { color:var(--ink); font-size:14px }
+.proto-bar .note { color:var(--dim); font-size:12px }
+.switch { display:flex; border:1px solid var(--line); border-radius:999px; overflow:hidden }
+.switch button { border:0; background:#fff; padding:5px 12px; font:inherit; font-size:12px; color:var(--sub); cursor:pointer }
+.switch button.on { background:var(--lime-tint); color:var(--lime-ink); font-weight:700 }
+.proto-bar label { font-size:12px; color:var(--sub); cursor:pointer }
+.readout { margin-left:auto; font-size:12px; color:var(--sub); font-variant-numeric:tabular-nums }
+.readout b { color:var(--ink) }
+
+/* 页面骨架与现有工作台同宽：左目录 + 中表格 + 右对话栏占位 */
+.body { flex:1; min-height:0; display:grid; grid-template-columns:1fr 400px; gap:10px; padding:10px }
+.body.nochat { grid-template-columns:1fr }
+.body.nochat .chat-ph { display:none }
+.panel { background:var(--card); border:1px solid var(--line); border-radius:12px; min-height:0; display:flex; flex-direction:column; overflow:hidden }
+.chat-ph { align-items:center; justify-content:center; color:var(--dim); font-size:12.5px }
+.pw-top { padding:14px 22px 4px; font-size:12.5px; color:var(--sub) }
+.story-wrap { flex:1; min-height:0; display:flex }
+.story-toc { width:168px; flex:none; border-right:1px solid var(--line2); padding:14px 8px 40px }
+.toc-h { font-size:11.5px; font-weight:700; color:var(--dim); padding:0 10px 10px }
+.toc-item { display:flex; gap:8px; align-items:baseline; padding:8px 10px; border-radius:8px; color:var(--sub); font-size:13px }
+.toc-item.on { background:var(--lime-tint); color:var(--lime-ink); font-weight:600 }
+.toc-item i { margin-left:auto; font-style:normal; font-size:10.5px; font-weight:400; background:#fff; border:1px solid var(--line2); border-radius:999px; padding:0 7px }
+.board-main { flex:1; min-width:0; display:flex; flex-direction:column }
+.list { flex:1; overflow-y:auto; padding:4px 22px 40px }
+.scene-h { position:sticky; top:0; z-index:2; display:flex; align-items:center; gap:10px; margin:14px 0 2px; padding:7px 12px; background:var(--gray-bg2); border:1px solid var(--line2); border-radius:10px; font-size:12.5px }
+.scene-h b { font-size:11px; letter-spacing:.04em; color:var(--lime-ink); background:var(--lime-tint); border-radius:999px; padding:1px 9px }
+.scene-h .n { font-weight:700; color:var(--ink) }
+.scene-h .m { margin-left:auto; font-size:11.5px; color:var(--dim); font-variant-numeric:tabular-nums }
+
+/* 束：六列各自成束 = 小标题 + 内容 */
+.row { padding:16px 0 18px; border-bottom:1px solid var(--line2) }
+.bd { min-width:0; background:#fafafa; border:1px solid var(--line2); border-radius:10px; padding:6px 8px 8px }
+.bd-h { display:block; font-size:10.5px; color:var(--dim); margin-bottom:4px; letter-spacing:.04em }
+.bd-seg { width:76px; text-align:center }
+.num { width:34px; height:34px; border-radius:8px; background:#fff; border:1px solid var(--line2); display:inline-flex; align-items:center; justify-content:center; font-weight:700; color:var(--body); color:var(--ink) }
+.dur { display:block; font-size:10.5px; color:var(--dim); margin-top:4px }
+.bd-time .tm { display:flex; flex-direction:column; align-items:center; color:var(--sub); font-variant-numeric:tabular-nums; font-size:11.5px }
+.bd-time .tm i { font-style:normal; color:var(--dim); font-size:8px; line-height:1 }
+.bd-prompt { background:none; border:0; padding:0; display:flex; flex-direction:column }
+.desc-edit { flex:1; border:1px solid var(--line); border-radius:10px; padding:10px 12px; background:#fff; font-size:13px; line-height:1.75; color:var(--body); white-space:pre-wrap; max-height:200px; overflow-y:auto }
+.desc-edit::-webkit-scrollbar { width:6px }
+.desc-edit::-webkit-scrollbar-thumb { background:var(--line); border-radius:999px }
+.meta { margin-top:6px; font-size:11px; color:var(--dim) }
+.mc { display:inline; border-radius:4px; padding:0 4px; font-weight:600; white-space:nowrap }
+.mc-char { background:#f3e8ff; color:#7c3aed }
+.mc-scene { background:#dcfce7; color:#15803d }
+.mc-prop { background:#fee2e2; color:#b91c1c }
+.rimgs { display:grid; grid-template-columns:repeat(3, 56px); gap:8px; justify-content:start }
+.refchip { display:flex; flex-direction:column; align-items:center; gap:3px; width:56px; font-size:10px; color:var(--sub) }
+.refchip .ph { width:46px; height:46px; border-radius:10px; border:1px solid var(--line2) }
+.refchip span:last-child { max-width:56px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+.rc-char .ph { border-color:#c4b5fd; box-shadow:0 0 0 2px #ede9fe }
+.rc-scene .ph { border-color:#86efac; box-shadow:0 0 0 2px #dcfce7 }
+.rc-prop .ph { border-color:#fca5a5; box-shadow:0 0 0 2px #fee2e2 }
+.noref { color:var(--dim); font-size:12px }
+.achips { display:flex; flex-wrap:wrap; gap:6px }
+.achip { display:inline-flex; align-items:center; gap:4px; max-width:100%; background:#fff; border:1px solid var(--line2); border-radius:6px; padding:3px 7px; color:var(--lime-ink); font-size:10.5px; font-weight:700 }
+.achip span { font-weight:400; color:var(--sub); overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+.pv { position:relative; display:flex; align-items:center; justify-content:center; aspect-ratio:16/9; border-radius:10px; overflow:hidden; background:linear-gradient(135deg,#26282e,#101114); color:#8b8b93; font-size:11px }
+.pv .fill { position:absolute; inset:0; background:linear-gradient(90deg,#c0c0c0 0 14%,#c0c000 0 28%,#00c0c0 0 43%,#00c000 0 57%,#c000c0 0 71%,#c00000 0 86%,#0000c0 0),linear-gradient(135deg,transparent 47%,#fff 47% 51%,transparent 51%) }
+.st { position:relative; font-size:9.5px; border-radius:999px; padding:0 6px; font-weight:700 }
+.pv .st { position:absolute; right:4px; top:4px }
+.st.ok { background:var(--lime); color:var(--black) }
+.st.wait { background:var(--gray-bg); color:var(--sub) }
+.st.warn { background:#fdf0dc; color:#b7791f }
+.st.err { background:#fee2e2; color:#b91c1c }
+
+/* 方案一 上下束：片段 / 时间 / 引用音频 / 预览 四个小束横排在上一行，提示词束与引用素材束在下一行 */
+.v1 .strip { display:flex; align-items:stretch; gap:8px; margin-bottom:8px }
+.v1 .strip .sp { flex:1 }
+.v1 .bd-audio { width:150px }
+.v1 .bd-pv { width:126px }
+.v1 .main { display:flex; align-items:stretch; gap:10px }
+.v1 .bd-prompt { flex:1 }
+.v1 .bd-refs { flex:none; width:200px }
+
+/* 方案二 左右束：片段 + 时间 成左束，引用素材 / 引用音频 / 预览 成右束，提示词束居中占满余宽 */
+.v2 { display:flex; align-items:stretch; gap:10px }
+.v2 .side { flex:none; width:100px; display:flex; flex-direction:column; gap:8px }
+.v2 .side.right { width:200px }
+.v2 .bd-prompt { flex:1 }
+</style>
+</head>
+<body>
+<header class="proto-bar">
+  <b>原型 · 提示词行「束状排列」</b>
+  <span class="note">独立原型，未改动现有代码 · 数据取自 Mock 示例项目</span>
+  <div class="switch"><button data-v="v1" class="on">方案一 · 上下束</button><button data-v="v2">方案二 · 左右束</button></div>
+  <label><input type="checkbox" id="nochat"> 隐藏对话栏</label>
+  <span class="readout">提示词框宽度 <b id="w">—</b> px</span>
+</header>
+
+<div class="body" id="body">
+  <div class="panel">
+    <div class="pw-top">S4 分镜提示词 · 按场分组 · 每行六列各成一束</div>
+    <div class="story-wrap">
+      <aside class="story-toc">
+        <div class="toc-h">目录 · 3 场</div>
+        <div class="toc-item on">01 内 夜 灯塔底层 <i>4/7</i></div>
+        <div class="toc-item">02 内 夜 塔顶灯室 <i>2/4</i></div>
+        <div class="toc-item">03 外 夜 旧码头 <i>0/3</i></div>
+      </aside>
+      <div class="board-main"><div class="list" id="list"></div></div>
+    </div>
+  </div>
+  <div class="panel chat-ph">对话栏（占位 400px）</div>
+</div>
+
+<script>
+// 示例数据：来自 Mock 示例项目（3 场 14 镜）；引用音频为演示补的样例
+const K = { "栓伯": "char", "小满": "char", "孩子": "char", "邮递员": "char", "灯塔底层": "scene", "塔顶灯室": "scene", "旧码头": "scene" };
+const R = (...ns) => ns.map((n) => [n, K[n]]);
+const DATA = { scenes: [["内 夜 灯塔底层", [0, 1, 2, 3, 4, 5, 6]], ["内 夜 塔顶灯室", [7, 8, 9, 10]], ["外 夜 旧码头", [11, 12, 13]]], shots: [
+  { i: 0, d: 5, s: 0, st: "已过检", pv: 1, r: R("栓伯", "小满"), a: [], p: "深夜灯塔底层石屋门口，暗青冷色调，雨雾湿气弥漫。一只湿透的墨绿色邮袋角先撞进门框，穿墨绿色雨衣、戴同色大檐帽的中年男人抖着雨衣上的水走进来，帽檐滴水，脸上带着赶夜路的疲惫。他从斜挎的旧帆布邮袋里掏出一只泛黄牛皮纸信封拍在木桌上，手指点一点邮戳位置——十年前的日期清晰入镜。他开口：'老邮局拆柜，卡了十年。叔，签字。'中景固定机位，起幅拍门框与邮袋入画，落幅停在桌面信封与邮戳。暗青冷色打底，煤油灯暖光只从画面右侧照亮桌面一角，暗冷与暖光强对比。写实电影感，胶片颗粒质感。保留雨声、风穿门缝的哨音与脚步声；台词'老邮局拆柜，卡了十年。叔，签字。'由画面中人开口，口型跟随。无配乐。" },
+  { i: 1, d: 3, s: 5, st: "核查未过", pv: 1, r: R("栓伯", "小满", "孩子", "邮递员", "灯塔底层", "塔顶灯室", "旧码头"), a: [], p: "灯塔底层石屋木桌前，暗青冷色调。一只花白短寸发老人的左手入镜，手抖得压不住笔，笔尖在签收单上划出颤线。镜头沿手臂缓慢上摇，露出六十岁上下黝黑粗糙带海风晒痕的脸——他抬眼扫过信封上的笔迹，捏单子的指节慢慢收紧，认出那是女儿的笔迹。特写手持机位微晃，起幅拍握笔发抖的手部，落幅停在面部近景。煤油灯暖光从侧下方照亮皱纹深刻的皮肤纹理，四周阴影压迫。写实电影感，胶片颗粒质感。保留笔尖划纸的沙沙声与远处雨声；无对白，无配乐。" },
+  { i: 2, d: 4, s: 8, st: "待核查", pv: 1, r: R("栓伯", "小满", "孩子", "邮递员", "灯塔底层", "塔顶灯室"), a: ["读信配音"], p: "灯塔底层石屋，暗青冷色调，煤油灯暖光只照亮桌面一角。他把泛黄牛皮纸信封压在旧铁扳手底下，起身走到角落给煤油灯上油，回来坐下，又起身走了一趟，再坐下——双手来回搓着扳手，坐立不安。他终于拿起旧拆信刀挑开封口，抽出一页信纸展开。画外传来一个年轻女人克制清亮缓缓读信的声音：'爸，我今晚到码头。灯要是亮着，我就不上船。'中景固定机位，起幅拍他压信封，落幅停在信纸展开。暗青冷色打底，煤油灯暖光只照亮桌面一角，四周阴影压迫。写实电影感，胶片颗粒质感。保留脚步声、拆信刀挑封口的轻响；画外音读信'爸，我今晚到码头。灯要是亮着，我就不上船。'15字≈3.3s装入4s；无配乐。" },
+  { i: 3, d: 4, s: 12, st: "已过检", pv: 1, r: R("栓伯", "小满", "孩子", "邮递员", "灯塔底层"), a: [], p: "灯塔底层石屋，煤油灯暖光。他捏信纸的手停在半空，视线下移——落款日期底下一行小字。他猛地抬头看向墙上挂着的日历。镜头从近景急推向墙上日历，落在今夜那格的大特写——一个圆圈标记，正是满月。起幅拍他捏信停住的手与侧脸，落幅停在日历今夜格。煤油灯暖光打在他皱纹深刻的侧脸上，前半暗青冷色，日历入画后暖光吃满。写实电影感，胶片颗粒质感。画外读信声：'十年后满月那晚，我回来看灯。'12字≈2.7s装入4s留1.3s给急推运镜；保留雨声与老挂钟滴答声；无配乐。" },
+  { i: 4, d: 5, s: 16, st: "失败重试", pv: 0, r: R("栓伯", "小满", "孩子", "邮递员"), a: [], p: "灯塔底层石屋，煤油灯暖光只照亮桌面一角，四周阴影压迫。他粗糙的手指翻开一本脆黄页掉渣的旧航海日志，纸页边缘碎裂掉落。指尖逐页往前翻，停在一页——他自己的字迹：'机芯卡死，灯灭一刻钟，修复。'镜头从手部特写缓推至字迹大特写，定格。起幅拍手指翻开日志，落幅停在那行字的大特写。煤油灯暖光只照亮这一页，四周深黑阴影，暗青冷色重新压回。写实电影感，胶片颗粒质感。保留纸页翻动的脆响与碎裂声；无对白，无配乐。" },
+  { i: 5, d: 4, s: 21, st: "待生成", pv: 0, r: R("栓伯", "小满", "孩子"), a: ["夜雨环境声"], p: "灯塔底层石屋，煤油灯暖光。他把信纸翻到背面，背面还有半行先前没看见的字。画外传来女儿更低沉更克制的声音：'我在码头站到灯灭。爸，我知道了。'捏纸的手慢慢垂下去，信纸边缘在灯光下微微发颤。留半秒静默，只有雨声。特写固定机位，起幅拍信纸翻面，落幅停在信纸边缘发颤与手指垂落。煤油灯暖光只照亮信纸，四周深黑阴影，暗青冷色回归。写实电影感，胶片颗粒质感。画外音'我在码头站到灯灭。爸，我知道了。'12字≈2.7s装入4s留1.3s给手垂落与静默；后半秒纯雨声静默；无配乐。" },
+  { i: 6, d: 5, s: 25, st: "待生成", pv: 0, r: R("栓伯", "小满"), a: [], p: "灯塔底层石屋，暗青冷色调。栓伯一屁股坐在通往塔顶的铁梯上，旧铁扳手从膝盖滑落，当啷砸在台阶上弹了两级，他没捡。窗外，云正把月亮一口口吞掉，海平线黑得没有一条缝。他忽然站起抓起扳手，沿铁梯往塔顶攀爬，铁梯被踩得咚咚响，镜头仰拍跟随他向上。" },
+  { i: 7, d: 5, s: 30, st: "已过检", pv: 1, r: R("栓伯", "小满", "孩子", "邮递员", "灯塔底层", "塔顶灯室", "旧码头"), a: [], p: "风暴中的塔顶灯室，暗青冷色吃到最满。铁门被风猛地顶开撞在墙上又弹回来，雨横着扫进来。他花白短寸发被雨水打湿贴在额头，划着火柴凑向煤油灯——灯苗刚起，一阵风压进来，火苗瞬间熄灭。只剩火柴头最后一丝红光在黑暗中消亡。近景手持机位剧烈微晃，起幅拍铁门被撞开雨横扫，落幅停在火柴红光消亡后的全黑。暗青冷色吃满画面，火柴红光是唯一暖点。写实电影感，胶片颗粒质感。保留铁门撞击的巨响、风穿灯室的哨音、火柴划着的嗤声与熄灭的轻响；无对白，无配乐。" },
+  { i: 8, d: 5, s: 35, st: "已过检", pv: 1, r: R("栓伯", "小满", "孩子", "邮递员", "灯塔底层", "塔顶灯室"), a: [], p: "塔顶灯室，风暴更烈。他第二次点着煤油灯，风从玻璃灯罩裂缝钻进去，火苗歪成一条线，又灭。他脱掉深藏青工装外套裹住灯罩，用胸口死死顶着被风撞的铁门。单手划火柴——第一根断了，第二根断了，第三根划着，火苗终于稳住。暖黄光映在他皱纹深刻的脸上。近景固定机位，起幅拍他脱外套裹灯罩顶门，落幅停在第三根火柴着后暖黄光照亮面部。暖黄光从灯苗透出与暗青冷色对比，光线在皱纹间投下深影。写实电影感，胶片颗粒质感。保留火柴断的清脆声、第三根划着的嗤声、风穿门缝的哨音；无对白，无配乐。" },
+  { i: 9, d: 4, s: 40, st: "待生成", pv: 0, r: R("栓伯", "小满", "孩子", "邮递员", "灯塔底层"), a: [], p: "塔顶灯室，暖黄光开始压过暗青冷色。他用脱下的深藏青工装外套一圈圈缠紧玻璃灯罩的裂缝，袖口燎出一圈焦边，手背烫起一道红痕，他没松手。镜头缓慢环绕他的动作，起幅拍他缠灯罩的侧面，落幅停在暖黄光从外套缝隙渗出、逐渐吃满画面。暖黄光逐渐压过暗青冷色，光线从缝隙渗出形成明暗对比。写实电影感，胶片颗粒质感。保留布料摩擦声、火燎焦边的滋滋声；弦乐从低频起渐强；无对白。" },
+  { i: 10, d: 4, s: 44, st: "待生成", pv: 0, r: R("栓伯", "小满", "孩子", "邮递员"), a: [], p: "塔顶灯室，暖黄光束已亮。他攥住锈死机芯的手摇柄徒手摇动，一圈，两圈，嘴里数出声。左手这会儿不抖了，虎口磨破，血蹭在摇柄上。暖黄光束一圈圈扫过窗外黑沉沉的风暴海面，切开雨幕——暗冷与暖光最强对比。镜头从中景跟拍他摇柄的手与数数的侧脸，切到窗外光束扫过海面的远景固定。起幅拍他攥摇柄徒手摇，落幅停在光束扫过黑海。暖黄光束切开雨幕与黑海，暗冷与暖光最强对比。写实电影感，胶片颗粒质感。保留他嘴里数'一、二、三……'的低沉声音、浪声里挤进一声长长的汽笛；弦乐推到顶点。" },
+  { i: 11, d: 4, s: 48, st: "待生成", pv: 0, r: R("栓伯", "小满", "孩子"), a: [], p: "雨夜旧码头栈桥，雨渐收小，冷青夜色。小满牵着孩子走下船舷，旧帆布旅行袋先落在湿漉漉的栈桥上，她牵着孩子的手走进灯塔暖黄光束扫下的那圈光里。她停下脚步仰头看灯，看了很久，雨水顺着下巴滴落。中景缓推至全景，起幅拍旅行袋落地与两人牵手走下栈桥，落幅停在两人站在光束中仰头看灯。冷青夜色打底，暖黄光束扫过之处泛暖，暗冷与暖光强对比。写实电影感，克制留白，胶片颗粒质感。保留雨声渐小、脚步踩湿栈桥的回响；无对白，无配乐。" },
+  { i: 12, d: 4, s: 52, st: "待生成", pv: 0, r: R("栓伯", "小满"), a: ["海浪声"], p: "旧码头灯塔铁梯前，暖黄光束一圈圈扫过。他从铁梯下来，在离她三级台阶的地方停住。两只手在裤腿上蹭了又蹭——油、血、灰，蹭不干净。他抬手在铁栏杆上敲了三下，沙哑开口：\"灯亮着，门开着。\"她停一拍，声音比十年前低：\"灯亮着。\"两人隔三级台阶，在光束里克制对望。近景固定机位，起幅拍他停在三级台阶外蹭手与敲栏杆，落幅停在两人隔台阶对望。暖黄光束周期性扫过两人，照亮台阶间的距离，背景冷青夜色，暗冷与暖光强对比。写实电影感，克制留白，胶片颗粒质感。他说\"灯亮着，门开着。\"6字≈1.3s；她答\"灯亮着。\"3字≈0.7s；合计约2s装入4s留2s给敲栏杆、停顿与对望静默；保留敲栏杆的金属声；对话后留静默只余海浪；无配乐。" },
+  { i: 13, d: 4, s: 56, st: "待生成", pv: 0, r: R("栓伯", "小满", "孩子", "邮递员", "灯塔底层", "塔顶灯室", "旧码头"), a: [], p: "旧码头暖黄光束下。孩子从兜里掏出一张蜡笔画递上去——画面上是一座灯塔，涂了满页的黄。他蹲下去接画，左手抖得厉害，这回他没藏。镜头从三人身上缓缓摇开，摇回灯塔底层木桌——泛黄牛皮纸信封还压在旧铁扳手底下，邮戳停在十年前。塔顶的光一圈圈扫过桌面，照亮信封与画，灯转着，一夜没停。特写起幅拍孩子递画与他蹲下接画时不藏的抖手，落幅停在桌面信封邮戳与光束扫过。暖黄光束周期性扫过桌面，与冷青夜色对比。写实电影感，克制留白，余味，胶片颗粒质感。保留海浪声轻柔铺底；两声稀疏钢琴收尾；无其他配乐，无对白。" },
+] };
+
+const esc = (x) => String(x).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const fmt = (t) => `${String(Math.floor(t / 60)).padStart(2, "0")}:${String(Math.round(t % 60)).padStart(2, "0")}`;
+const CLS = { "已过检": "ok", "待核查": "wait", "核查未过": "warn", "失败重试": "err", "待生成": "wait" };
+// 提示词里的素材名高亮成芯片（角色紫 / 场景绿 / 道具红），与现有工作台一致
+const PROPS = ["信封", "信纸", "煤油灯", "航海日志", "拆信刀", "蜡笔画", "旅行袋", "铁扳手", "火柴", "日历", "邮袋"];
+const TERMS = [...Object.keys(K), ...PROPS].sort((a, b) => b.length - a.length);
+const RX = new RegExp(TERMS.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|"), "g");
+const rich = (p) => esc(p).replace(RX, (m) => `<span class="mc mc-${K[m] || "prop"}">${m}</span>`);
+
+// 六个束
+const bSeg = (s) => `<div class="bd bd-seg"><span class="bd-h">片段</span><span class="num">${String(s.i + 1).padStart(2, "0")}</span><span class="dur">${s.d} 秒</span></div>`;
+const bTime = (s) => `<div class="bd bd-time"><span class="bd-h">时间</span><span class="tm">${fmt(s.s)}<i>▼</i>${fmt(s.s + s.d)}</span></div>`;
+const bPrompt = (s, scene) => `<div class="bd bd-prompt"><span class="bd-h">提示词（可直接生成）</span><div class="desc-edit">${rich(s.p)}</div><span class="meta">${esc(scene)}</span></div>`;
+const bRefs = (s) => `<div class="bd bd-refs"><span class="bd-h">引用素材</span><div class="rimgs">${s.r.length ? s.r.map(([n, k]) => `<span class="refchip rc-${k}"><span class="ph"></span><span>${esc(n)}</span></span>`).join("") : '<span class="noref">—</span>'}</div></div>`;
+const bAudio = (s) => `<div class="bd bd-audio"><span class="bd-h">引用音频</span><div class="achips">${s.a.length ? s.a.map((n) => `<span class="achip">♪<span>${esc(n)}</span></span>`).join("") : '<span class="noref">—</span>'}</div></div>`;
+const bPv = (s) => `<div class="bd bd-pv"><span class="bd-h">预览</span><span class="pv">${s.pv ? '<span class="fill"></span>' : `<span>${s.st === "失败重试" ? "生成失败" : "未生成"}</span>`}<span class="st ${CLS[s.st]}">${s.st}</span></span></div>`;
+
+let variant = "v1";
+const row = (s, scene) => variant === "v1"
+  // 方案一：上一行 = 片段 / 时间 / 引用音频 …… 预览；下一行 = 提示词（通栏）+ 引用素材
+  ? `<div class="row v1"><div class="strip">${bSeg(s)}${bTime(s)}${bAudio(s)}<span class="sp"></span>${bPv(s)}</div><div class="main">${bPrompt(s, scene)}${bRefs(s)}</div></div>`
+  // 方案二：左束 = 片段 + 时间；中间 = 提示词；右束 = 引用素材 + 引用音频 + 预览
+  : `<div class="row v2"><div class="side">${bSeg(s)}${bTime(s)}</div>${bPrompt(s, scene)}<div class="side right">${bRefs(s)}${bAudio(s)}${bPv(s)}</div></div>`;
+
+function render() {
+  document.getElementById("list").innerHTML = DATA.scenes.map(([name, ids], k) => {
+    const ss = DATA.shots.filter((s) => ids.includes(s.i));
+    const done = ss.filter((s) => s.pv).length;
+    const head = `<div class="scene-h"><b>场景 ${k + 1}</b><span class="n">${esc(name)}</span><span class="m">${ss.length} 镜 · ${fmt(ss[0].s)}–${fmt(ss[ss.length - 1].s + ss[ss.length - 1].d)}</span></div>`;
+    return head + ss.map((s) => row(s, name)).join("");
+  }).join("");
+  measure();
+}
+function measure() {
+  const el = document.querySelector(".bd-prompt .desc-edit");
+  if (el) document.getElementById("w").textContent = Math.round(el.getBoundingClientRect().width);
+}
+function setVariant(v) {
+  variant = v;
+  document.querySelectorAll("[data-v]").forEach((b) => b.classList.toggle("on", b.dataset.v === v));
+  render();
+}
+document.querySelectorAll("[data-v]").forEach((b) => b.addEventListener("click", () => setVariant(b.dataset.v)));
+document.getElementById("nochat").addEventListener("change", (e) => {
+  document.getElementById("body").classList.toggle("nochat", e.target.checked);
+  requestAnimationFrame(measure);
+});
+new ResizeObserver(measure).observe(document.getElementById("list"));
+render();
+</script>
+</body>
+</html>

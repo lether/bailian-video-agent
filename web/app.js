@@ -1465,6 +1465,22 @@ async function confirmArtifact(kind, id) {
 }
 
 /* ---------- 提示词视图（S4 分镜提示词 / S6 生成 / S7 核查） ---------- */
+/* 按场分组（与剧本页分场同口径）：每镜 params.beat_idx 关联剧本节拍，场景标题相同的连续节拍为一场；
+   同一场的连续镜头归为一组、顺序不变。对不上当前剧本节拍的镜头（剧本改版 / 直接生成）记为 null 场 */
+function promptScenes(shots) {
+  const beats = (state.script && state.script.content && state.script.content.beats) || [];
+  const sc = scriptScenes(beats);
+  const groups = [];
+  let cur = null;
+  shots.forEach((s, i) => {
+    const raw = s.params ? s.params.beat_idx : null;
+    const bi = raw === null || raw === undefined || raw === "" ? NaN : Number(raw);
+    const si = Number.isInteger(bi) && beats[bi] ? sc.sceneOf[bi] : null;
+    if (!cur || cur.si !== si) { cur = { si, name: si === null ? "" : sc.name[si], idx: [] }; groups.push(cur); }
+    cur.idx.push(i);
+  });
+  return groups;
+}
 function renderPrompts() {
   const box = $("#prompt-list");
   const sb = state.sb;
@@ -1485,7 +1501,12 @@ function renderPrompts() {
     <span>${done}/${sb.shots.length} 完成 · <span title="按单价表估算并含 10% 余量，仅作报价参考；实际记账按单价表（不含余量）">预估 ${yuan(sb.est_total_cents)}（含余量）</span></span><span class="spacer"></span>
     ${sb.status === "draft" ? `<button class="gbtn pri" id="btn-confirm-sb">✓ 确认提示词</button>` : ""}</div>`;
   const mentions = boardMentions();
-  const rows = sb.shots.map((s, i) => {
+  // 按场分组：一场 = 场标题条 + 该场的镜头行（镜头顺序与全局编号不变）；对不上剧本节拍时平铺不分组
+  const groups = promptScenes(sb.shots);
+  const grouped = groups.some((g) => g.si !== null);
+  const sceneOf = {};   // 镜 → 所属场：文字框下的小字显示场名
+  groups.forEach((g) => g.idx.forEach((i) => { sceneOf[i] = g; }));
+  const rowHtml = (s, i) => {
     const t = shotTimes(sb.shots, i);
     const [cls, label] = shotStatus(s);
     // 引用 = 本镜生成所依据的素材图：缩略图芯片按素材类型着色环+角标，点击开预览
@@ -1505,18 +1526,33 @@ function renderPrompts() {
       ? state.tasks.find((t2) => t2.shot_id === s.shot_id && t2.error_code) : null;
     const errBadge = failedTask
       ? `<button class="errbadge" data-tid="${failedTask.task_id}" title="查看失败详情">⚠ ${esc(failedTask.error_code)}</button>` : "";
-    const p = s.params || {};
-    // 景别/运镜/接缝：信息内化进提示词单元格 meta 行
-    const meta = [p.shot_size, p.camera].filter(Boolean).join(" · ") + (p.seam_to_next ? ` · 缝：${p.seam_to_next}` : "");
+    // 文字框下的小字 = 本镜所属的场名（对不上剧本节拍时如实提示）
+    const g = sceneOf[i];
+    const meta = g && g.si !== null ? (g.name || `场景 ${g.si + 1}`) : "未关联场次";
+    // 束状行：左束（片段 + 时间）| 提示词束 | 右束（引用素材 / 引用音频 / 预览），提示词框占满余宽
     return `<div class="sb-row pw-row" id="pw-row-${i}">
-      <span class="idx"><span class="num">${String(s.idx + 1).padStart(2, "0")}</span><span class="dur">${t.dur || "?"} 秒</span></span>
-      <span class="tm"><span>${t.start}</span><span class="sep">▼</span><span>${t.end}</span></span>
-      <div class="desc"><div class="desc-edit rich" contenteditable="true" data-i="${i}" data-ph="提示词：直接输入修改">${richPrompt(s.prompt, mentions)}</div>
-        <span class="meta">${esc(meta)}${errBadge}${s.chosen_asset_id ? `<button class="gbtn pvbtn" data-aid="${s.chosen_asset_id}">▶ 预览</button>` : ""}</span></div>
-      <span class="refs">${refs || '<span class="noref">—</span>'}</span>
-      <span class="refs arefs">${arefs || '<span class="noref">—</span>'}</span>
-      <span class="pv" data-aid="${s.chosen_asset_id || ""}">${pv}<span class="st ${cls}">${label}</span></span></div>`;
-  }).join("");
+      <span class="bd pw-left"><span class="bd-h">片段 · 时间</span>
+        <span class="idx"><span class="num">${String(s.idx + 1).padStart(2, "0")}</span><span class="dur">${t.dur || "?"} 秒</span>
+          <span class="tm"><span>${t.start}</span><span class="sep">▼</span><span>${t.end}</span></span></span></span>
+      <div class="desc"><span class="bd-h">提示词（可直接生成）</span><div class="desc-edit rich" contenteditable="true" data-i="${i}" data-ph="提示词：直接输入修改">${richPrompt(s.prompt, mentions)}</div>
+        <span class="meta">${esc(meta)}${errBadge}</span></div>
+      <span class="pw-right">
+        <span class="bd"><span class="bd-h">引用素材</span><span class="refs">${refs || '<span class="noref">—</span>'}</span></span>
+        <span class="bd"><span class="bd-h">引用音频</span><span class="refs arefs">${arefs || '<span class="noref">—</span>'}</span></span>
+        <span class="bd"><span class="bd-h">预览</span><span class="pv" data-aid="${s.chosen_asset_id || ""}">${pv}<span class="st ${cls}">${label}</span></span></span>
+      </span></div>`;
+  };
+  let rows = "";
+  groups.forEach((g, k) => {
+    let head = "";
+    if (grouped) {
+      const t0 = shotTimes(sb.shots, g.idx[0]), t1 = shotTimes(sb.shots, g.idx[g.idx.length - 1]);
+      head = `<div class="pw-scene-h"><b>${g.si === null ? "其他" : `场景 ${g.si + 1}`}</b>` +
+        `<span class="pw-scene-name">${esc(g.si === null ? "未关联场次" : (g.name || `场景 ${g.si + 1}`))}</span>` +
+        `<span class="pw-scene-meta">${g.idx.length} 镜 · ${t0.start}–${t1.end}${g.si === null ? " · 未对应到当前剧本的场" : ""}</span></div>`;
+    }
+    rows += `<section class="pw-scene" id="pw-scene-${k}">${head}${g.idx.map((i) => rowHtml(sb.shots[i], i)).join("")}</section>`;
+  });
   box.innerHTML = bar + rows;
   const cb = $("#btn-confirm-sb");
   if (cb) cb.onclick = () => confirmArtifact("storyboard", sb.storyboard_id);
@@ -1544,11 +1580,22 @@ function renderPrompts() {
     });
     el.addEventListener("blur", () => savePromptDesc(i, el));
   });
-  // 左侧目录：逐镜定位 + 生成/核查状态角标
-  mountToc($("#prompt-toc"), box, `目录 · ${sb.shots.length} 镜`, sb.shots.map((s) => {
-    const [cls, label] = shotStatus(s);
-    return { n: String(s.idx + 1).padStart(2, "0"), t: s.prompt || `镜 ${s.idx + 1}`, st: { cls, label } };
-  }), [...box.querySelectorAll(".pw-row")]);
+  // 左侧目录：按场定位（一场多镜只列一场，角标 = 该场已完成镜数）；无场可对应时退回逐镜 + 状态角标
+  if (grouped) {
+    mountToc($("#prompt-toc"), box, `目录 · ${groups.length} 场`, groups.map((g) => {
+      const list = g.idx.map((i) => sb.shots[i]);
+      const nd = list.filter((s) => s.status === "done").length;
+      const cls = list.some((s) => s.status === "failed") ? "rej"
+        : list.some((s) => s.status === "generating") ? "gen" : nd === list.length ? "ok" : "wait";
+      return { n: g.si === null ? "--" : String(g.si + 1).padStart(2, "0"),
+        t: g.si === null ? "未关联场次" : (g.name || `场景 ${g.si + 1}`), st: { cls, label: `${nd}/${list.length}` } };
+    }), [...box.querySelectorAll(".pw-scene")]);
+  } else {
+    mountToc($("#prompt-toc"), box, `目录 · ${sb.shots.length} 镜`, sb.shots.map((s) => {
+      const [cls, label] = shotStatus(s);
+      return { n: String(s.idx + 1).padStart(2, "0"), t: s.prompt || `镜 ${s.idx + 1}`, st: { cls, label } };
+    }), [...box.querySelectorAll(".pw-row")]);
+  }
   requestAnimationFrame(syncHBar);   // 行宽变化后同步横拉条thumb
 }
 /* 提示词常驻编辑框保存：innerText 序列化（芯片原子不可拆）；提示词落库即可生成，旧核查作废，产物保留 */
@@ -3372,6 +3419,8 @@ function closePreview() {
 }
 
 /* ---------- 项目 / 会话（项目切换 UI 已删：自动选定上次项目，新建项目仍可用） ---------- */
+/* 深链 ?pid=项目&view=视图：直开指定项目（示例项目 / 分享链接） */
+const linkParam = (k) => new URLSearchParams(location.search).get(k);
 async function loadProjects(selectPid) {
   const projects = await api("/api/projects");
   if (!projects.length) {
@@ -3380,12 +3429,15 @@ async function loadProjects(selectPid) {
   }
   // 记忆上次项目：刷新页面直接回到上次工作台
   const saved = localStorage.getItem("bv_pid");
-  const want = selectPid || (projects.some((p) => p.project_id === saved) ? saved : null) || projects[0].project_id;
-  await selectProject(want);
+  const link = linkParam("pid");
+  const want = selectPid || (projects.some((p) => p.project_id === link) ? link : null)
+    || (projects.some((p) => p.project_id === saved) ? saved : null) || projects[0].project_id;
+  // 链接打开的项目不写入「上次项目」记忆：下次普通刷新仍回到自己的项目
+  await selectProject(want, !selectPid && link !== null);
 }
-async function selectProject(pid) {
+async function selectProject(pid, viaLink = false) {
   state.pid = pid;
-  localStorage.setItem("bv_pid", pid);
+  if (!viaLink) localStorage.setItem("bv_pid", pid);
   const sessions = await api(`/api/projects/${pid}/sessions`);
   const sel = $("#session-select");
   sel.innerHTML = sessions.map((s) => `<option value="${s.session_id}">${esc(s.title)}</option>`).join("");
@@ -3486,6 +3538,9 @@ async function init() {
   $("#preview-modal").onclick = (e) => { if (e.target === $("#preview-modal")) closePreview(); };
 
   await loadProjects();
+  // 深链指定初始视图（如 ?view=prompt）：项目加载后再切换，隐藏期间量不到版面
+  const v = linkParam("view");
+  if (v && $("#v-" + v)) go(v);
 }
 
 init().catch((err) => toast("初始化失败：" + err.message, "err"));

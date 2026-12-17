@@ -65,14 +65,26 @@ svg { display: block }
 /* ===== 分镜提示词（S4 一次写成 / S6 生成 / S7 核查） ===== */
 .pw-top { padding: 14px 22px 4px; font-size: 12.5px; color: var(--sub) }
 .pw-scroll { flex: 1; overflow-y: auto; overflow-x: hidden; padding: 10px 22px 40px }
-.pw-inner { min-width: 980px } /* 六列比四列宽：窗口窄时走整体横拉条，不挤遮引用/预览 */
-.pw-head { display: grid; grid-template-columns: 84px 64px 1fr 150px 120px 110px; gap: 10px; padding: 12px 22px; border-bottom: 1px solid var(--line2); color: var(--sub); font-size: 12.5px }
-.sb-row.pw-row { grid-template-columns: 84px 64px 1fr 150px 120px 110px } /* 双类提特异性：防后文的 .sb-row 四列栅格覆盖 */
+/* 束状行（原型：docs/原型-提示词行束状排列 · 左右束）：六列不再横向平铺，而是三个束组 ——
+   左束（片段 + 时间）| 提示词束 | 右束（引用素材 / 引用音频 / 预览），提示词框占满余宽 */
+.sb-inner.pw-inner { min-width: 760px } /* 提示词框不窄于约 400px；更窄的窗口整表走底部横拉条。双类提特异性：压过后文 .sb-inner 的 min-width */
+.sb-row.pw-row { display: flex; align-items: flex-start; gap: 10px } /* 双类提特异性：覆盖 .sb-row 的四列栅格 */
+.bd { min-width: 0; background: #fafafa; border: 1px solid var(--line2); border-radius: 10px; padding: 6px 8px 8px } /* 束 = 小标题 + 内容 */
+.bd-h { display: block; font-size: 10.5px; color: var(--dim); margin-bottom: 4px; letter-spacing: .04em }
+.pw-left { flex: none; width: 100px }
+.pw-row .desc { flex: 1 }
+.pw-right { flex: none; width: 200px; display: flex; flex-direction: column; gap: 8px }
+/* 按场分组：场标题条吸顶（长列表滚动时始终知道当前在哪一场），场内镜头行紧随其后 */
+.pw-scene-h { position: sticky; top: 0; z-index: 2; display: flex; align-items: center; gap: 10px; margin: 18px 0 2px; padding: 7px 12px; background: var(--gray-bg2); border: 1px solid var(--line2); border-radius: 10px; font-size: 12.5px }
+.sb-bar + .pw-scene .pw-scene-h { margin-top: 4px }
+.pw-scene-h b { flex: none; font-size: 11px; letter-spacing: .04em; color: var(--lime-ink); background: var(--lime-tint); border-radius: 999px; padding: 1px 9px }
+.pw-scene-name { min-width: 0; font-weight: 700; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.pw-scene-meta { flex: none; margin-left: auto; font-size: 11.5px; color: var(--dim); font-variant-numeric: tabular-nums }
 .pstat { font-size: 10.5px; border-radius: 999px; padding: 1px 9px; font-weight: 700 }
 .pstat.ok { background: var(--lime-tint); color: var(--lime-ink) }
 .pstat.draft { background: var(--gray-bg); color: var(--sub) }
 .pstat.warn { background: #fdf0dc; color: #b7791f }
-.sb-row .pv { aspect-ratio: 16/9; border-radius: 7px; background: linear-gradient(135deg, #26282e, #101114); display: flex; align-items: center; justify-content: center; color: #8b8b93; font-size: 15px; position: relative; overflow: hidden; cursor: pointer }
+.sb-row .pv { aspect-ratio: 16/9; border-radius: 10px; background: linear-gradient(135deg, #26282e, #101114); display: flex; align-items: center; justify-content: center; color: #8b8b93; font-size: 15px; position: relative; overflow: hidden; cursor: pointer }
 .sb-row .pv img { width: 100%; height: 100%; object-fit: cover }
 .sb-row .pv .st { position: absolute; right: 4px; top: 4px; font-size: 9.5px; border-radius: 999px; padding: 0 6px; font-weight: 700 }
 .sb-row .achip { display: flex; align-items: center; gap: 4px; max-width: 110px; background: var(--gray-bg2); border: 1px solid var(--line2); border-radius: 6px; padding: 3px 7px; color: var(--lime-ink); font-size: 10.5px; font-weight: 700; cursor: pointer }
@@ -230,7 +242,7 @@ textarea.sp-in { display: block; resize: none; overflow: hidden; min-height: 1.9
 .stylechip .ds { font-size: 11.5px; color: var(--dim); line-height: 1.5 }
 .charblock { border: 1px solid var(--line2); background: #fbfbfc; border-radius: 10px; padding: 10px 14px; font-size: 12px; color: var(--sub); line-height: 1.7; margin-bottom: 12px; white-space: pre-wrap }
 
-/* ===== 分镜提示词表（栅格 / 横拉条 / 状态条；.sb-row 四列基础由 .pw-row 六列覆盖） ===== */
+/* ===== 分镜提示词表（栅格 / 横拉条 / 状态条；.sb-row 四列基础由 .pw-row 束状行覆盖） ===== */
 .board-main { flex: 1; min-width: 0; display: flex; flex-direction: column } /* 表头与逐镜行对齐，目录在左侧独立滚动 */
 /* 整体横拉条：窗口窄/内容宽时表头与行一起横滚，引用多也不挤遮 */
 .sb-hscroll { flex: 1; min-height: 0; overflow-x: auto; overflow-y: hidden; scrollbar-width: none }
@@ -246,9 +258,9 @@ textarea.sp-in { display: block; resize: none; overflow: hidden; min-height: 1.9
 .sb-bar { display: flex; align-items: center; gap: 10px; padding: 4px 0 12px; font-size: 12.5px; color: var(--sub) }
 .sb-row { display: grid; grid-template-columns: 84px 64px 1fr 176px; gap: 10px; align-items: start; padding: 18px 0; border-bottom: 1px solid var(--line2); font-size: 12.5px }
 .sb-row .idx { display: flex; flex-direction: column; align-items: center; gap: 4px }
-.sb-row .idx .num { width: 34px; height: 34px; border-radius: 8px; background: var(--gray-bg2); border: 1px solid var(--line2); display: flex; align-items: center; justify-content: center; font-weight: 700; color: var(--ink) }
-.sb-row .idx .dur { font-size: 10.5px; color: var(--dim) }
-.sb-row .tm { display: flex; flex-direction: column; align-items: center; gap: 2px; padding-top: 5px; color: var(--sub); font-variant-numeric: tabular-nums; font-size: 11.5px }
+.sb-row .idx .num { width: 34px; height: 34px; border-radius: 8px; background: var(--gray-bg2); border: 1px solid var(--line2); display: inline-flex; align-items: center; justify-content: center; font-weight: 700; color: var(--ink) }
+.sb-row .idx .dur { display: block; font-size: 10.5px; color: var(--dim) }
+.sb-row .tm { display: flex; flex-direction: column; align-items: center; gap: 2px; margin-top: 2px; color: var(--sub); font-variant-numeric: tabular-nums; font-size: 11.5px }
 .sb-row .tm .sep { color: var(--dim); font-size: 8px; line-height: 1 }
 .sb-row .desc { cursor: default }
 .sb-row .desc .txt { color: var(--body); line-height: 1.75; display: block; cursor: text; border-radius: 6px; padding: 2px 5px; margin: -2px -5px; transition: background .15s }
@@ -259,24 +271,34 @@ textarea.sp-in { display: block; resize: none; overflow: hidden; min-height: 1.9
 .mc-scene { background: #dcfce7; color: #15803d }
 .mc-prop { background: #fee2e2; color: #b91c1c }
 .mc-other { background: #fef3c7; color: #b45309 }
-/* 视觉描述常驻编辑框：富文本直改（芯片原子不可拆），失焦自动保存 */
-.desc-edit { width: 100%; border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; font-family: inherit; font-size: 12.5px; line-height: 1.75; color: var(--body); background: #fff; outline: none; min-height: 64px; max-height: 320px; overflow-y: auto; resize: vertical; display: block; white-space: pre-wrap; cursor: text; transition: border-color .15s }
+/* 提示词常驻编辑框：富文本直改（芯片原子不可拆），失焦自动保存。
+   尺寸与同行元素对齐：最小高度 = 一行引用缩略图（46 图 + 名称），高度随内容生长到上限，超出则框内滚动，
+   并撑满整行 —— 底边与多行引用图对齐，各行边框观感一致 */
+/* 提示词过长时框内滚动（竖拉条），长文不把整行撑高 */
+.desc-edit { width: 100%; flex: 1; border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; font-family: inherit; font-size: 13px; line-height: 1.75; color: var(--body); background: #fff; outline: none; min-height: 64px; max-height: 200px; overflow-y: auto; display: block; white-space: pre-wrap; cursor: text; transition: border-color .15s }
+/* 竖拉条：加宽并提高对比（原 6px 浅灰在白底上几乎看不出，文字被截断时无从察觉） */
+.desc-edit::-webkit-scrollbar { width: 10px }
+.desc-edit::-webkit-scrollbar-track { background: var(--gray-bg2); border-radius: 999px }
+.desc-edit::-webkit-scrollbar-thumb { background: var(--dim); border-radius: 999px; border: 2px solid var(--gray-bg2) }
+.desc-edit::-webkit-scrollbar-thumb:hover { background: var(--sub) }
+.pw-row .desc { display: flex; flex-direction: column; align-self: stretch; min-width: 0 } /* 提示词框撑满整行，meta 行留在框下 */
 .desc-edit:hover { border-color: var(--dim) }
 .desc-edit:focus { border-color: var(--ink); box-shadow: 0 0 0 3px rgba(0,0,0,.04) }
 .desc-edit:empty:before { content: attr(data-ph); color: var(--faint) }
 .desc-edit .mc { user-select: none }
 .sb-row .desc .meta { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 6px; color: var(--dim); font-size: 11px }
-.sb-row .meta .pvbtn { padding: 2px 9px; font-size: 10.5px }
 .sb-row .refs { display: flex; gap: 8px; flex-wrap: wrap }
-/* 分镜引用单行横排：图多时单元格内出小横拉条，不堆高不遮盖 */
-.pw-scroll .refs { flex-wrap: nowrap; overflow-x: auto; padding-bottom: 4px }
-.pw-scroll .refs::-webkit-scrollbar { height: 6px }
-.pw-scroll .refs::-webkit-scrollbar-thumb { background: var(--line); border-radius: 999px }
-.pw-scroll .refs::-webkit-scrollbar-thumb:hover { background: var(--faint) }
-.pw-scroll .refchip { flex: none }
+/* 引用素材按行换排：一行三张，多出的往下排（右束内宽 184 = 3×56 + 2×8），不横滚不挤占提示词 */
+.pw-scroll .refs:not(.arefs) { display: grid; grid-template-columns: repeat(3, 56px); gap: 8px; justify-content: start; align-content: start }
+/* 引用音频仍单行横排：条数多时单元格内出小横拉条 */
+.pw-scroll .arefs { flex-wrap: nowrap; overflow-x: auto; padding-bottom: 4px }
+.pw-scroll .arefs::-webkit-scrollbar { height: 6px }
+.pw-scroll .arefs::-webkit-scrollbar-thumb { background: var(--line); border-radius: 999px }
+.pw-scroll .arefs::-webkit-scrollbar-thumb:hover { background: var(--faint) }
+.pw-scroll .arefs .achip { flex: none }
 .sb-row .refchip { display: flex; flex-direction: column; align-items: center; gap: 3px; width: 56px; background: none; border: 0; padding: 0; cursor: pointer }
 .sb-row .refchip .rc-img { position: relative; display: block }
-.sb-row .refchip img { width: 46px; height: 46px; object-fit: cover; border-radius: 9px; border: 1px solid var(--line2); background: var(--gray-bg2); display: block }
+.sb-row .refchip img { width: 46px; height: 46px; object-fit: cover; border-radius: 10px; border: 1px solid var(--line2); background: var(--gray-bg2); display: block }
 .sb-row .refchip .rc-b { position: absolute; right: -4px; bottom: -4px; font-style: normal; font-size: 9px; line-height: 1.5; background: #fff; border-radius: 4px; padding: 0 2px; box-shadow: 0 1px 3px rgba(0,0,0,.18) }
 /* 引用环色与描述芯片同源：素材类型一眼可辨 */
 .sb-row .refchip.rc-char img { border-color: #c4b5fd; box-shadow: 0 0 0 2px #ede9fe }
@@ -723,7 +745,5 @@ textarea.sp-in { display: block; resize: none; overflow: hidden; min-height: 1.9
 @media (max-width: 1100px) {
   .body { grid-template-columns: 1fr 330px }
   .sb-row { grid-template-columns: 56px 56px 1fr 120px }
-  .pw-head, .sb-row.pw-row { grid-template-columns: 56px 56px 1fr 110px }
-  .pw-row .arefs, .pw-head .h-aref, .pw-row .pv, .pw-head .h-pv { display: none }
   .tl-wrap { grid-template-columns: 220px 1fr }
 }

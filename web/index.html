@@ -56,16 +56,12 @@
 
         <!-- 分镜提示词（S4 切镜并一次写成生成提示词 / S6 生成 / S7 核查）：唯一的镜头视图 -->
         <div class="view" id="v-prompt">
-          <div class="pw-top">S4 分镜提示词 · Agent 据剧本切镜并一次写成每镜可直接生成的提示词 · 全局风格与身份锁逐字注入每镜 · 逐镜审阅后确认整份分镜进入生成</div>
+          <div class="pw-top">S4 分镜提示词 · Agent 据剧本按场切镜，一次写成每镜可直接生成的提示词 · 全局风格与身份锁逐字注入每镜 · 按场分组、逐镜审阅后确认整份分镜进入生成</div>
           <div class="story-wrap">
             <aside class="story-toc slim hidden" id="prompt-toc"></aside>
             <div class="board-main">
               <div class="sb-hscroll" id="pw-hscroll">
                 <div class="sb-inner pw-inner">
-                  <div class="pw-head">
-                    <span>片段</span><span>时间</span><span>提示词（可直接生成）</span><span>引用素材</span>
-                    <span class="h-aref">引用音频</span><span class="h-pv">预览</span>
-                  </div>
                   <div class="pw-scroll" id="prompt-list"></div>
                 </div>
               </div>

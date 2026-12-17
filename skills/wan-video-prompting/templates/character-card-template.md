@@ -2,8 +2,8 @@
 
 消化自 xiaoshuojubenzhuanfenjing 的 character-card-template（原包 CHAR_xxx 编号+英文立绘 prompt），
 重写为本项目角色卡工艺：编号转译为 canon 本名+asset_tag；英文立绘 prompt 转译为中文画面描述
-（万相中文友好，生成提示词 S5 优化）；落盘文件转译为 DB 资产链。
-分镜师职责是**核对**角色卡与 characters 逐字块一致，外观设定源头在 canon/manifest（编剧负责）。
+（万相中文友好，可直接作为生成提示词）；落盘文件转译为 DB 资产链。
+提示词师职责是**核对**角色卡与 characters 逐字块一致，外观设定源头在 canon/manifest（编剧负责）。
 
 ## 角色卡要素清单（asset_tag 角色卡应包含）
 
@@ -49,7 +49,7 @@
 示例：『废弃工厂外景，傍晚，锈蚀铁架剪影，暖橙逆光，深蓝紫暗调，神秘氛围，电影感』。
 全片色调统一在 brief.style 之下；相邻镜头光线连续（接缝不跳光）。
 
-## 核对纪律（分镜师）
+## 核对纪律（提示词师）
 
 - [ ] characters 逐字块与角色卡/manifest/canon 完全一致（一字不差）？
 - [ ] 每个出场角色有定妆照角色卡？缺卡交接 Supervisor 补 S3，不要凭空生视频。

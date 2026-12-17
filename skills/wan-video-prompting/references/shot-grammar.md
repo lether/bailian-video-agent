@@ -2,7 +2,7 @@
 
 消化自 xiaoshuojubenzhuanfenjing 的 style-guide / script-to-storyboard / direct-storyboard / fault-handling，
 口径适配本项目：原包落盘文件（storyboard.md/json）转译为 storyboard_create 落库；
-原包英文 image_prompt/video_prompt 分工转译为「prompt 字段中文画面描述 + S5 prompt_optimize 生成提示词」；
+原包英文 image_prompt/video_prompt 分工转译为「prompt 字段中文生成提示词：一次写成，落库即可生成」；
 CHAR_xxx 编号转译为 canon 本名 + asset_tag 角色卡 + characters 逐字块。
 
 ## 景别代码对照（原包代码 → 产线 shot_size）
@@ -46,7 +46,7 @@ shot_size 字段只填「远/全/中/近/特」；OTS/POV 等修饰写进 prompt
 - 追逐/动作 → 中–全+跟（手持增强临场），动作因果链不断
 - 预兆性引入链（剧本 shot_hints 已标）→ 按预兆/过渡/揭示拆 2-3 镜，逐镜落实
 
-## prompt 七段完整性自查（画面描述，不是生成指令）
+## prompt 七段完整性自查（生成提示词，不是生成指令）
 
 原包七段结构转译为 prompt 字段要素清单（中文自然语言，缺项补全）：
 1. 画风 → 不逐镜写，统一进 style 全局块（全片只声明一次）
@@ -55,7 +55,7 @@ shot_size 字段只填「远/全/中/近/特」；OTS/POV 等修饰写进 prompt
 4. 动作/状态 → 本镜具体动作与表情
 5. 镜头语言 → 景别+运镜（来自 shot_size/camera 与剧本 shot_hints）
 6. 光线/氛围 → 按氛围映射表（见 SKILL.md），相邻镜头光线连续
-7. 质量标签 → 不写进 prompt，S5 prompt_optimize 统一处理
+7. 质量标签 → 不写进 prompt（少堆「高清」「不变形」类笼统词，写成可见的具体特征）
 
 示例：『废弃工厂内，傍晚光从破窗斜入，林晨手持手电缓步前行扫视墙壁，神色警惕，中景跟拍，戏剧性明暗对比』。
 禁止『生成一个…视频2s』式指令/参数写法（工具拦截）；时长/分辨率走 duration/resolution 字段。
@@ -63,7 +63,7 @@ shot_size 字段只填「远/全/中/近/特」；OTS/POV 等修饰写进 prompt
 ## 画面与运动分工（原包 image/video prompt 原则的产线转译）
 
 - 原包"image_prompt 静态画面 / video_prompt 只写运动不重复外貌"的原理在本项目依然成立：
-  i2v/r2v 以首帧参考图定人物外貌，S5 生成提示词的运动部分不得重复外貌描写，
+  i2v/r2v 以首帧参考图定人物外貌，生成提示词的运动部分不得重复外貌描写，
   否则与参考图打架导致身份漂移（一致性原理见 long-video-consistency）。
 - 分镜图（首帧）→ 视频片段：anchors/refs 绑定参考图，生成时自动升级 r2v；
   参考图为空就跑生成会失败——先出定妆照/分镜图再出视频（S3 前置闸门）。
@@ -80,5 +80,5 @@ shot_size 字段只填「远/全/中/近/特」；OTS/POV 等修饰写进 prompt
 - 小说无场景标头：按章节/段落切分，地点时间关键词推断场景；场景归属不明的拍在交接摘要列明。
 - 别名/昵称（"林晨/小林/他"）：canon 中统一为本名，禁止逐镜换名；归一化拿不准交 Supervisor 确认。
 - 旁白/OS/VO 不算角色：speaker 标"旁白"，不进 characters 逐字块与角色卡。
-- 长文本分批：按章节/场景分批切镜落库，不丢段；主线覆盖核对见 relay-contracts.md。
+- 长文本分批：按章节/场景分批切镜落库（首批 storyboard_create，后续批次传 append_to 续写到同一草稿，每批不超过 20 镜），不丢段；主线覆盖核对见 relay-contracts.md。
 - 隐晦描写（外貌/性格关键词提取不到）：以 canon 与 manifest 为准，缺项交接补 S3，不要凭空编外观。

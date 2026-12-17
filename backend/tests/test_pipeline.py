@@ -4,11 +4,12 @@ from __future__ import annotations
 import json
 
 import pytest
+from sqlalchemy import select
 
 from backend import config
 from backend.harness import pipeline, progress
 from backend.media import ffmpeg
-from backend.models import Asset, Brief, Script, Shot, jdump, jload
+from backend.models import Asset, Brief, Script, Shot, Storyboard, jdump, jload
 from backend.tools import registry
 
 
@@ -60,12 +61,8 @@ async def test_skip_stage_gates(db, session, project):
     sb = await _sb(db, session)
     shot_id = sb["shots"][0]["shot_id"]
     r = await registry.dispatch(db, session, _call("generate_video", {"shot_id": shot_id}))
-    assert r.get("missing_stage") == "S5"                      # 未优化提示词
-    r = await registry.dispatch(db, session, _call("prompt_optimize", {
-        "shot_id": shot_id, "prompt": "优化稿：猫缓慢转头", "rationale": "动作平稳"}))
-    assert r["optimized"] is True and r["prompt_draft"] == "镜0"
-    r = await registry.dispatch(db, session, _call("generate_video", {"shot_id": shot_id}))
-    assert "task_id" in r, r                                   # 优化后放行
+    assert "task_id" in r, r                                   # 提示词落库即可生成（S5 已并入 S4，无优化闸门）
+    assert "prompt_optimize" not in {s["function"]["name"] for s in registry.openai_schemas()}
     r = await registry.dispatch(db, session, _call("compose_video", {"storyboard_id": sb["storyboard_id"]}))
     assert r.get("missing_stage") == "S8"                      # 无剪辑计划合成
 
@@ -73,47 +70,73 @@ async def test_skip_stage_gates(db, session, project):
 async def test_direct_mode_bypasses_gates(db, session, project):
     sb = await _sb(db, session, n=2)                           # 2 镜 8s：直接模式
     r = await registry.dispatch(db, session, _call("generate_video", {"shot_id": sb["shots"][0]["shot_id"]}))
-    assert "task_id" in r, r                                   # 未 optimize 也放行
+    assert "task_id" in r, r                                   # 提示词落库即可生成
     r = await registry.dispatch(db, session, _call("compose_video", {"storyboard_id": sb["storyboard_id"]}))
     assert "missing_stage" not in r                            # 走旧逻辑（产物缺失错误而非阶段闸门）
 
 
-async def test_update_resets_optimization(db, session, project):
+async def test_create_quality_gates(db, session, project):
+    """创建即生成提示词：预算算式/指令式整单拦截（不留半成品分镜），四要素分段稿落库即可生成。"""
     bid = await _brief(db, session)
     await _script(db, session, bid)
-    sb = await _sb(db, session)
-    sid = sb["shots"][0]["shot_id"]
-    await registry.dispatch(db, session, _call("prompt_optimize", {"shot_id": sid, "prompt": "优化稿"}))
-    r = await registry.dispatch(db, session, _call("storyboard_update", {
-        "storyboard_id": sb["storyboard_id"], "shots": [{"idx": 0, "prompt": "改稿"}]}))
-    new0 = r["shots"][0]
-    assert new0["optimized"] is False                          # 改稿重置优化闭环
-    assert r["shots"][1]["optimized"] is False                 # 未改镜头原本也未优化
-
-
-async def test_prompt_optimize_quality_gates(db, session, project):
-    """优化稿质量门：预算算式/指令式拦截，四要素分段稿放行（核算只写 rationale）。"""
-    bid = await _brief(db, session)
-    await _script(db, session, bid)
-    sb = await _sb(db, session)
-    sid = sb["shots"][0]["shot_id"]
-    # 预算算式入正文会被视频模型当画面内容读 → 拦截
-    r = await registry.dispatch(db, session, _call("prompt_optimize", {
-        "shot_id": sid, "prompt": "他说'灯亮着。'3字≈0.7s装入4s 留3.3s给静默"}))
+    r = await registry.dispatch(db, session, _call("storyboard_create", {
+        "shots": [{"prompt": "他说'灯亮着。'3字≈0.7s装入4s 留3.3s给静默"}]}))
     assert "error" in r and "核算" in r["error"]
-    # 指令式优化稿同样拦截
-    r = await registry.dispatch(db, session, _call("prompt_optimize", {
-        "shot_id": sid, "prompt": "生成一个5s视频：猫转头"}))
-    assert "error" in r
-    assert db.get(Shot, sid).optimized is False              # 拦截不落库
-    # 四要素分段稿放行；核算过程写 rationale 不受限
+    r = await registry.dispatch(db, session, _call("storyboard_create", {
+        "shots": [{"prompt": "猫蹲在窗台"}, {"prompt": "生成一个5s视频：猫转头"}]}))
+    assert "error" in r and "画面描述" in r["error"] and "[1]" in r["error"]   # 报出问题镜号
+    assert db.scalars(select(Storyboard).where(Storyboard.project_id == project.id)).first() is None
     good = ("【主体】橘猫蹲在窗台，尾巴垂在窗沿。【动作事件】猫缓慢转头看向镜头，耳朵轻抖。"
             "【镜头控制】中景固定机位，起幅拍窗台全貌，落幅停在猫脸。【声音】只留窗外风声，无配乐。")
-    r = await registry.dispatch(db, session, _call("prompt_optimize", {
-        "shot_id": sid, "prompt": good,
-        "rationale": "无对白；4s全给动作，核算无需压缩"}))
-    assert r.get("optimized") is True, r
-    assert db.get(Shot, sid).prompt == good
+    r = await registry.dispatch(db, session, _call("storyboard_create", {
+        "shots": [{"prompt": good, "duration": 4, "beat_idx": i} for i in range(3)]}))
+    assert "storyboard_id" in r and "warning" not in r, r       # 覆盖全部 3 拍：无需续写
+    shot = db.get(Shot, r["shots"][0]["shot_id"])
+    assert shot.prompt == good                                  # 提示词原样落库，无需再优化
+    await registry.dispatch(db, session, _call("storyboard_confirm", {"storyboard_id": r["storyboard_id"]}))
+    r = await registry.dispatch(db, session, _call("generate_video", {"shot_id": shot.id}))
+    assert "task_id" in r, r                                    # 确认后直接进入生成
+
+
+async def test_update_quality_gate_before_write(db, session, project):
+    """改稿同样过质量门：整单拦截，不留下半成品新版本。"""
+    bid = await _brief(db, session)
+    await _script(db, session, bid)
+    sb = await _sb(db, session)
+    r = await registry.dispatch(db, session, _call("storyboard_update", {
+        "storyboard_id": sb["storyboard_id"],
+        "shots": [{"idx": 0, "prompt": "他说'灯亮着。'3字≈0.7s装入4s"}]}))
+    assert "error" in r and "核算" in r["error"]
+    r = await registry.dispatch(db, session, _call("storyboard_update", {
+        "storyboard_id": sb["storyboard_id"], "shots": [{"idx": 0, "prompt": "生成一个5s视频：猫转头"}]}))
+    assert "error" in r and "画面描述" in r["error"]
+    assert len(db.scalars(select(Storyboard).where(Storyboard.project_id == project.id)).all()) == 1
+
+
+async def test_append_to_continues_draft(db, session, project):
+    """分批落库：首批未覆盖全部节拍 → warning 提示续写；append_to 续写并入同一草稿
+    （idx 续排、总预估按整份重算）；已确认的分镜不可续写；不带 beat_idx（直接模式）不判。"""
+    bid = await _brief(db, session)
+    await _script(db, session, bid)
+    r = await registry.dispatch(db, session, _call("storyboard_create", {
+        "total_duration": 12,
+        "shots": [{"prompt": f"镜{i}", "duration": 4, "resolution": "480P", "beat_idx": i} for i in range(2)]}))
+    sb_id = r["storyboard_id"]
+    assert "尚未写完" in r["warning"] and f'append_to="{sb_id}"' in r["warning"]
+    r2 = await registry.dispatch(db, session, _call("storyboard_create", {
+        "append_to": sb_id, "total_duration": 12,
+        "shots": [{"prompt": "镜尾", "duration": 4, "resolution": "480P", "beat_idx": 2}]}))
+    assert r2["storyboard_id"] == sb_id and r2["version"] == 1          # 同一草稿版本
+    assert [s["idx"] for s in r2["shots"]] == [0, 1, 2] and "warning" not in r2
+    assert r2["est_total_cents"] > r["est_total_cents"]                 # 含此前批次整份重算
+    sb = db.get(Storyboard, sb_id)
+    assert sb.status == "draft" and jload(sb.spec_json)["total_duration"] == 12
+    await registry.dispatch(db, session, _call("storyboard_confirm", {"storyboard_id": sb_id}))
+    r3 = await registry.dispatch(db, session, _call("storyboard_create", {
+        "append_to": sb_id, "shots": [{"prompt": "镜四"}]}))
+    assert "error" in r3                                              # 已确认的版本不可续写
+    r = await registry.dispatch(db, session, _call("storyboard_create", {"shots": [{"prompt": "无节拍镜"}]}))
+    assert "storyboard_id" in r and "warning" not in r                 # 不带 beat_idx 不判完成度
 
 
 # ---- 剪辑计划校验与 compose v2 ----
@@ -222,8 +245,9 @@ async def test_stage_mode_field(db, session, project):
     assert pipeline.stage_of(db, project)["mode"] == "longform"
 
 
-async def test_restore_draft_endpoint(db, session, project):
-    """S5 恢复草稿 REST：正常恢复 / 无草稿 409 / 已有产物 409。"""
+async def test_prompt_endpoint_guards(db, session, project):
+    """提示词直改与工具层同口径：指令式/核算算式 400 且不落库；正常改写 200 并作废旧核查；
+    恢复草稿接口随优化闭环一并取消。"""
     from fastapi.testclient import TestClient
     from backend.app import app
 
@@ -231,19 +255,16 @@ async def test_restore_draft_endpoint(db, session, project):
     await _script(db, session, bid)
     sb = await _sb(db, session)
     sid = sb["shots"][0]["shot_id"]
-    await registry.dispatch(db, session, _call("prompt_optimize", {"shot_id": sid, "prompt": "优化稿"}))
     db.commit()                                   # REST 另开连接，先提交可见
     client = TestClient(app)
-    r = client.post(f"/api/shots/{sid}/restore-draft")
-    assert r.status_code == 200, r.text
-    db.expire_all()
-    shot = db.get(Shot, sid)
-    assert shot.prompt == "镜0" and shot.optimized is False and shot.prompt_draft is None
-    assert client.post(f"/api/shots/{sid}/restore-draft").status_code == 409   # 无草稿
-    await registry.dispatch(db, session, _call("prompt_optimize", {"shot_id": sid, "prompt": "再优化"}))
-    shot.status = "done"
-    db.commit()
-    assert client.post(f"/api/shots/{sid}/restore-draft").status_code == 409   # 已有产物
+    r = client.post(f"/api/shots/{sid}/prompt", json={"prompt": "生成一个5s视频：猫转头"})
+    assert r.status_code == 400 and "画面描述" in r.json()["detail"]
+    assert client.post(f"/api/shots/{sid}/prompt",
+                       json={"prompt": "他说'灯亮着。'3字≈0.7s装入4s"}).status_code == 400
+    assert db.get(Shot, sid).prompt == "镜0"                       # 拦截不落库
+    assert client.post(f"/api/shots/{sid}/restore-draft").status_code in (404, 405)
+    r = client.post(f"/api/shots/{sid}/prompt", json={"prompt": "橘猫从窗台跃上屋顶，尾巴轻扫，中景缓慢推近"})
+    assert r.status_code == 200 and r.json()["changed"] is True and "optimized" not in r.json()
 
 
 async def test_story_update_tool(db, session, project):

@@ -1,4 +1,4 @@
-"""真实 API 创作链路实测（零生图生视频）：S1 故事 → 闸口审查 → S2 剧本(含资产清单) → S4 分镜 → S5 提示词优化。
+"""真实 API 创作链路实测（零生图生视频）：S1 故事 → 闸口审查 → S2 剧本(含资产清单) → S4 分镜提示词（一次写成，落库即可生成）。
 
 安全双保险：①项目预算 1 分钱，任何计费生成被预算闸门硬拦；②任务书明令禁止 generate_image/generate_video。
 用法：先以真实 DASHSCOPE_API_KEY 启动服务，再 .venv/bin/python scripts/real_creative_test.py
@@ -29,8 +29,9 @@ def send(sid, text):
 
 
 def idle(pid, sid):
+    """回合是否已结束（空闲或停在确认闸口）：闸口挂起时工件已落库，同样可以核验。"""
     sess = [s for s in req("GET", f"/api/projects/{pid}/sessions") if s["session_id"] == sid][0]
-    return sess["status"] == "idle"
+    return sess["status"] != "running"
 
 
 def wait_for(pid, sid, cond, timeout, label):
@@ -52,7 +53,7 @@ def main():
     sid = req("POST", f"/api/projects/{pid}/sessions", {"title": "real-creative"})["session_id"]
     print(f"project={pid[:8]} session={sid[:8]} budget=1分（计费生成硬拦）")
     send(sid, f"做一个60秒的长视频：{THEME}，悬疑温情向。"
-              "本次只做文字创作：故事、剧本、分镜、提示词优化。"
+              "本次只做文字创作：故事、剧本、分镜提示词。"
               "严禁生成任何图片和视频，不要调用 generate_image / generate_video。")
 
     # ---- S1 故事 + 闸口审查 ----
@@ -79,33 +80,15 @@ def main():
     print("资产清单 manifest:", json.dumps(mf, ensure_ascii=False)[:800])
     assert mf.get("characters") or mf.get("scenes"), "manifest 为空：资产清单丢失"
     req("POST", f"/api/scripts/{script['script_id']}/confirm", {})
-    send(sid, f"我已在界面确认剧本（script_id={script['script_id']}），请继续切分镜并逐镜优化提示词，"
-              "不要生成任何图片和视频，优化完成后停下汇报。")
+    send(sid, f"我已在界面确认剧本（script_id={script['script_id']}），请继续切分镜：一次写成每镜可直接生成的视频提示词，"
+              "不要生成任何图片和视频，分镜提示词落库后停下汇报。")
 
-    # ---- S4 分镜 + S5 提示词优化（分镜草稿需确认：空闲时自动确认并催促优化） ----
-    sb_confirmed = False
-    deadline = time.time() + 720
-    sb = None
-    while time.time() < deadline:
-        time.sleep(5)
-        if not idle(pid, sid):
-            continue
-        sbs = req("GET", f"/api/projects/{pid}/storyboards")
-        if not sbs:
-            continue
-        cur = sbs[0]
-        if cur["shots"] and all(s.get("optimized") for s in cur["shots"]):
-            sb = cur
-            break
-        if cur["status"] == "draft" and not sb_confirmed:
-            req("POST", f"/api/storyboards/{cur['storyboard_id']}/confirm", {})
-            sb_confirmed = True
-            send(sid, f"我已在界面确认分镜（storyboard_id={cur['storyboard_id']}），请逐镜优化提示词，"
-                      "不要生成任何图片和视频，优化完成后停下汇报。")
-    if sb is None:
-        print("TIMEOUT[S4分镜+S5优化]")
-        raise SystemExit(1)
-    print(f"S4S5_OK 镜头={len(sb['shots'])} 全部已优化=True 分镜状态={sb['status']}")
+    # ---- S4 分镜提示词（一次写成，落库即可生成）：回合结束即核验；不确认分镜、不触发生成 ----
+    sbs = wait_for(pid, sid, lambda: (lambda l: l if l and l[0]["shots"] else None)(
+        req("GET", f"/api/projects/{pid}/storyboards")), 720, "S4分镜提示词")
+    sb = sbs[0]
+    assert all(s.get("prompt") for s in sb["shots"]), "存在空提示词的镜头"
+    print(f"S4_OK 镜头={len(sb['shots'])} 提示词全部落库=True 分镜状态={sb['status']}")
 
     # ---- 零计费核验 ----
     tasks = req("GET", f"/api/projects/{pid}/tasks")

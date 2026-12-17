@@ -1,6 +1,6 @@
 """长视频产线：模式判定 / 阶段推导 / 阶段硬闸门（Pre 钩子）。
 
-九阶段：S1 主题规划 → S2 剧本 → S3 资产准备 → S4 分镜 → S5 提示词优化
+九阶段：S1 主题规划 → S2 剧本 → S3 资产准备 → S4 分镜提示词 → S5（已并入 S4：提示词落库即可生成）
 → S6 逐镜生成 → S7 核查选片 → S8 剪辑 → S9 交付。
 长视频模式（brief 存在 / 分镜>=3 镜 / 总时长>15s）才启用阶段闸门；
 单镜直接生成路径不受影响。闸门返回结构化错误（missing_stage）供 LLM 自纠补阶段。
@@ -117,17 +117,15 @@ def stage_of(db, project) -> dict:
     if needs_assets and has_image is None:
         return st("S3", "资产准备", "按剧本 manifest generate_image 产角色定妆照/场景锚点图")
     if sb is None:
-        return st("S4", "分镜", "storyboard_create 按剧本 beats 切镜，anchors 绑定设定图（填景别/运镜/接缝预设）")
+        return st("S4", "分镜", "storyboard_create 按剧本 beats 切镜并一次写成可直接生成的提示词，anchors 绑定设定图（填景别/运镜/接缝预设）")
     if sb.status == "draft":
         if jload(sb.spec_json).get("stale"):
             # 剧本改稿后分镜被同步回草稿：需按新剧本调整后再确认
-            return st("S4", "分镜修订", "剧本已改稿：storyboard_update 按新剧本调整分镜，展示后 storyboard_confirm")
-        return st("S4", "分镜", "向用户展示分镜与总预估，获同意后 storyboard_confirm")
+            return st("S4", "分镜修订", "剧本已改稿：storyboard_update 按新剧本调整分镜提示词，展示后 storyboard_confirm")
+        return st("S4", "分镜", "向用户展示分镜提示词与总预估，获同意后 storyboard_confirm")
     if not jload(sb.spec_json).get("anchors"):
         return st("S4", "分镜", "绑定设定图回填 anchors（尚无设定图则先 generate_image）")
-    unoptimized = [s.idx for s in shots if not s.optimized]
-    if unoptimized:
-        return st("S5", "提示词优化", f"对镜头 {unoptimized} 执行 prompt_optimize 闭环")
+
     pending = [s.idx for s in shots if s.status != "done"]
     if pending:
         return st("S6", "逐镜生成", f"生成镜头 {pending}（关键镜 candidates=2-3）")
@@ -164,11 +162,7 @@ def _stage_pre(ctx, name, args):
                 return _err("S2", "长视频产线缺剧本：先 script_create 产出场景节拍与资产清单。")
             if script.status != "confirmed":
                 return _err("S2", "剧本尚未获用户确认：展示后 script_confirm 再拆分镜。")
-    elif name == "generate_video" and args.get("shot_id"):
-        shot = db.get(Shot, args["shot_id"])
-        if shot is not None and _sb_is_longform(db, db.get(Storyboard, shot.storyboard_id)):
-            if not shot.optimized:
-                return _err("S5", f"镜{shot.idx} 提示词未走优化闭环：先 prompt_optimize 再生成。")
+
     elif name == "compose_video":
         sb = db.get(Storyboard, args["storyboard_id"]) if args.get("storyboard_id") \
             else latest_storyboard(db, pid)

@@ -778,9 +778,8 @@ def list_storyboards(pid: str):
                                  "params": params, "status": s.status,
                                  "chosen_asset_id": s.chosen_asset_id,
                                  "refs": list(dict.fromkeys(jload(s.refs_json, []) + latest_refs.get(s.id, []))),
-                                 "optimized": s.optimized,
                                  "audio_refs": jload(s.audio_refs_json, []),
-                                 "prompt_draft": s.prompt_draft, "attempts": s.attempts,
+                                 "attempts": s.attempts,
                                  "last_review": jload(s.last_review_json, {})})
             out.append({"storyboard_id": sb.id, "version": sb.version, "status": sb.status,
                         "title": spec.get("title"), "est_total_cents": est_total,
@@ -1179,47 +1178,32 @@ def confirm_script(script_id: str):
         return r
 
 
-@app.post("/api/shots/{shot_id}/restore-draft")
-def restore_shot_draft(shot_id: str):
-    """S5 恢复优化前草稿（确定性操作，与 prompt_optimize 的留存语义对称）。"""
-    with session_scope() as db:
-        shot = db.get(Shot, shot_id)
-        if shot is None:
-            raise HTTPException(404, "镜头不存在")
-        if shot.status == "done":
-            raise HTTPException(409, "镜头已有产物：改提示词请走对话改稿流程")
-        if not shot.prompt_draft:
-            raise HTTPException(409, "该镜头没有留存的优化前草稿")
-        shot.prompt, shot.prompt_draft = shot.prompt_draft, None
-        shot.optimized = False
-        return {"ok": True, "shot_id": shot_id, "prompt": shot.prompt, "optimized": False}
-
-
 class ShotPromptIn(BaseModel):
     prompt: str
 
 
 @app.post("/api/shots/{shot_id}/prompt")
 def save_shot_prompt(shot_id: str, body: ShotPromptIn):
-    """分镜视觉描述/提示词直改（就地白名单写）：改后优化闭环失效需重新 prompt_optimize，
-    旧优化草稿作废（防提示词页回退旧稿），旧核查作废；已生成产物保留（用户可自行重生成），生成中的镜头拒改。"""
+    """分镜提示词直改（就地白名单写）：提示词落库即可生成，旧核查作废；已生成产物保留
+    （用户可自行重生成），生成中的镜头拒改。指令式写法/时长核算算式与工具层同口径拦截。"""
+    from .tools import storyboard
     text = body.prompt.strip()
     if not text:
-        raise HTTPException(400, "视觉描述不能为空")
+        raise HTTPException(400, "提示词不能为空")
+    err = storyboard._prompt_error([(0, text)], who="该镜头")
+    if err:
+        raise HTTPException(400, err["error"])
     with session_scope() as db:
         shot = db.get(Shot, shot_id)
         if shot is None:
             raise HTTPException(404, "镜头不存在")
         if shot.status == "generating":
-            raise HTTPException(409, "该镜正在生成，完成后再改描述")
+            raise HTTPException(409, "该镜正在生成，完成后再改提示词")
         changed = text != shot.prompt
         if changed:
             shot.prompt = text
-            shot.prompt_draft = None
-            shot.optimized = False
             shot.last_review_json = jdump({})
-        return {"shot_id": shot.id, "changed": changed,
-                "optimized": shot.optimized, "status": shot.status}
+        return {"shot_id": shot.id, "changed": changed, "status": shot.status}
 
 
 class UiSelectIn(BaseModel):

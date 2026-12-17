@@ -6,7 +6,7 @@ description: 一句话到长视频的九阶段产线地图：工件 schema、阶
 # 长视频产线 Skill
 
 加载时机：接到长视频/多镜头成片任务（>15s 或 >=3 镜）时。
-分工：提示词写法见 wan-video-prompting；拆镜细节见 storyboard-craft；一致性原理见 long-video-consistency；审查量规见 review-craft。
+分工：切镜与提示词写法见 wan-video-prompting；一致性原理见 long-video-consistency；审查量规见 review-craft。
 
 ## 九阶段地图（工件 = 阶段事实源，硬闸门禁止跳阶段）
 
@@ -15,14 +15,14 @@ description: 一句话到长视频的九阶段产线地图：工件 schema、阶
 | S1 主题规划 | brief_create | chapters(分章文字故事 [{title,text}]，每章一个叙事段落，剧本据此改编)/story(各章拼接全文)/theme/logline/narrative_arc(hook-conflict-turn-resolution 各 time_sec)/style/audience/tone/total_duration/aspect/audio_plan；改故事用 story_update(mode=replace 整体重写 chapters，回草稿)；新增章节：用户给主题，story_update(mode=append) 只传新章（现有章自动保留）；可选 total_duration 同步总时长；用户不想写故事：synopsis 直达（content.synopsis=true，chapters 为幕概要）；用户提供小说素材：novel 直达（content.novel=true，挖点保主线分章，名场面逐字保留） | brief_confirm（用户同意；改稿后需重新确认；synopsis/novel 模式与剧本一并确认） |
 | S2 剧本生成 | script_create / script_update | 据故事改编：beats[idx/scene(内/外 日/夜 地点)/action/dialogue_or_narration/emotion/duration_sec/shot_hints] + manifest(characters/scenes/props)；扩写/改稿用 script_update(mode=append 只追加新拍 / patch 局部改写指定拍 / replace 整体重写，manifest 默认逐字保留)；synopsis 直达时据概要简报直接产剧本；novel 直达时据小说改编简报产剧本（保主线与名场面） | script_confirm（用户同意；改稿后需重新确认） |
 | S3 资产准备 | generate_image + asset_tag | 据剧本 manifest 产定妆照/场景锚点/道具图；草稿档验构图→精品档定稿 | 锚点预检（见下） |
-| S4 分镜 | storyboard_create | 据剧本 beats 切镜（小说素材核对 canon 章节主线覆盖）；每镜 beat_idx/shot_size/camera/seam_to_next；style/characters 全片一次；anchors 绑定设定图 | storyboard_confirm |
-| S5 提示词优化 | prompt_optimize | 逐镜 refine（自检清单见 wan-video-prompting）；草稿自动留存 | optimized=True 才许生成 |
+| S4 分镜提示词 | storyboard_create | 据剧本 beats 切镜并一次写成可直接生成的提示词（万相公式/四要素；小说素材核对 canon 章节主线覆盖）；每镜 beat_idx/shot_size/camera/seam_to_next；style/characters 全片一次；anchors 绑定设定图；镜头多时分批落库（append_to 续写） | storyboard_confirm（提示词落库即可生成） |
+| S5（已并入 S4） | — | 提示词优化已并入分镜：不再逐镜 refine，分镜确认后直接进入生成（阶段码保留以兼容进度档案） | — |
 | S6 逐镜生成 | generate_video | 测试镜先行（480P/快速档）；关键镜 candidates=2-3；chain 接缝传 chain_from_shot_id | 分镜确认闸口 |
 | S7 核查选片 | review_video / select_shot_asset / review_continuity | 身份比对+首中尾帧（裁决归 reviewer，生成/审查分离）；逐缝裁决表见 long-video-consistency | 核查闸门 |
 | S8 剪辑 | edit_plan_create → compose_video(edit_plan_id) | seams/trims/color/audio（见下） | 核查闸门+计划必备 |
 | S9 交付 | review_video(成片) | reviewer 终检节奏/接缝/色调/声音 → 交付+花费结算 | — |
 
-闸门报错带 missing_stage：补对应阶段工件再重试，不要绕过。单镜 <=15s 简单请求走直接生成豁免 S1-S5。
+闸门报错带 missing_stage：补对应阶段工件再重试，不要绕过。单镜 <=15s 简单请求走直接生成豁免 S1-S4。
 读工件用 pipeline_get(kind=stage/brief/script/edit_plan)；阶段态也在尾部状态注入里。
 
 ## 剧本工艺（S2）

@@ -340,7 +340,7 @@ async def test_storyboard_gate_approval_confirms_storyboard(db, project, session
     sb = Storyboard(project_id=project.id, version=1, status="draft", spec_json=jdump({"style": "电影感"}))
     db.add(sb)
     db.flush()
-    db.add(Shot(storyboard_id=sb.id, idx=0, prompt="海边日落，镜头缓慢推近", optimized=True))
+    db.add(Shot(storyboard_id=sb.id, idx=0, prompt="海边日落，镜头缓慢推近"))
     db.flush()
 
     async def fake_chat(messages, **kw):
@@ -536,6 +536,51 @@ async def test_screenwriter_script_critique_round(db, project, session, monkeypa
     assert "[系统检测] 剧本过稀" in seen_last_user[1]   # 1 拍 12 秒：工具层密度检测随自检一并下达
     assert seen_last_user[2].startswith("[自检修订轮]")
     assert [a["tool"] for a in r["artifacts"]] == ["script_create", "script_update"]
+
+
+async def test_storyboarder_one_pass_critique_round(db, project, session, monkeypatch):
+    """分镜合入提示词：storyboarder 一次写成可生成的提示词（工具面不再有 prompt_optimize）；
+    storyboard_create 落库后注入自检修订轮，分批未写完的 warning 随自检下达，修订后不重复注入。"""
+    def _call(name, args, cid):
+        return {"id": cid, "name": name, "arguments": json.dumps(args, ensure_ascii=False)}
+
+    r = await registry.dispatch(db, session, _call("brief_create", {"content": {
+        "theme": "海边", "total_duration": 12}}, "b0"))
+    bid = r["brief_id"]
+    await registry.dispatch(db, session, _call("brief_confirm", {"brief_id": bid}, "b1"))
+    r = await registry.dispatch(db, session, _call("script_create", {"brief_id": bid, "beats": [
+        {"idx": i, "scene": "外 日 海边", "duration_sec": 4} for i in range(3)]}, "s1"))
+    await registry.dispatch(db, session, _call("script_confirm", {"script_id": r["script_id"]}, "s2"))
+    seen_last_user = []
+    state = {"n": 0}
+
+    async def fake_chat(messages, **kw):
+        state["n"] += 1
+        users = [m["content"] for m in messages if m["role"] == "user"]
+        seen_last_user.append(users[-1])
+        if state["n"] == 1:
+            return {"text": "", "usage": {}, "tool_calls": [
+                {"id": "c1", "name": "storyboard_create", "arguments": json.dumps({
+                    "shots": [{"prompt": "海浪推上沙滩又缓缓退去，远景固定机位",
+                               "duration": 4, "beat_idx": 0}]})}]}
+        if state["n"] == 2:
+            sbid = json.loads(messages[-2]["content"])["storyboard_id"]
+            return {"text": "", "usage": {}, "tool_calls": [
+                {"id": "c2", "name": "storyboard_update", "arguments": json.dumps({
+                    "storyboard_id": sbid,
+                    "shots": [{"idx": 0, "prompt": "海浪推上沙滩又缓缓退去，远景固定机位，起幅全景落幅停在浪尖"}]})}]}
+        return {"text": "分镜提示词完成，交接", "tool_calls": [], "usage": {}}
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    r = await workers.run_worker(db, session, project, "storyboarder", "S4 据剧本切镜")
+    assert r["summary"] == "分镜提示词完成，交接"
+    assert "prompt_optimize" not in workers.WORKERS["storyboarder"]["tools"]
+    assert workers.WORKERS["storyboarder"]["skills"] == ["wan-video-prompting"]
+    assert workers._CRITIQUE_RULES["storyboarder"][2] is workers.STORYBOARD_CRITIQUE_PROMPT
+    assert seen_last_user[1].startswith("[自检修订轮]")
+    assert "[系统检测] 尚未写完" in seen_last_user[1]         # 首批只覆盖 1/3 拍：续写提示随自检下达
+    assert seen_last_user[2].startswith("[自检修订轮]")      # 修订后不重复注入
+    assert [a["tool"] for a in r["artifacts"]] == ["storyboard_create", "storyboard_update"]
 
 
 async def test_screenwriter_critique_patch_dense(db, project, session, monkeypatch):

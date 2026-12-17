@@ -6,7 +6,7 @@ description: 独立审查官量规：闸口文稿（故事/剧本/分镜）硬�
 # 审查工艺 Skill
 
 加载时机：reviewer Worker 接到闸口审查 / S7 核查选片 / S9 终检任务时。
-分工：创作工艺见 story-craft / screenwriting-craft / storyboard-craft（量规来源）；一致性原理与逐缝裁决表见 long-video-consistency；本 Skill 只管审查口径与报告纪律。
+分工：创作工艺见 story-craft / screenwriting-craft / wan-video-prompting（量规来源）；一致性原理与逐缝裁决表见 long-video-consistency；本 Skill 只管审查口径与报告纪律。
 
 ## 独立纪律（最高优先级）
 1. **生成/审查分离**：你不共享创作上下文，只以 canon 逐字块 + 工件快照（DB 事实）+ 本量规为基准；创作过程的合理化叙事不是你的输入。
@@ -36,11 +36,11 @@ description: 独立审查官量规：闸口文稿（故事/剧本/分镜）硬�
 - [ ] beats 总时长 = brief.total_duration？每 beat 标注来源章节？
 - [ ] manifest 与 canon 逐字一致？伏笔道具进 props？情绪曲线有起伏？
 
-### storyboard（对照 storyboard-craft）
+### storyboard（对照 wan-video-prompting）
 - [ ] beat 全覆盖（小说素材核对 canon 章节主线，漏名场面即硬伤）？一镜一个动作/信息点？
 - [ ] style/characters 逐字复用 canon 身份锁？anchors 绑定设定图（缺卡提醒补 S3）？
 - [ ] 景别/运镜与段落类型匹配？接缝预设合理？总时长对齐 brief？
-- [ ] prompt 是画面描述不是生成指令？身份锁块逐字在场？
+- [ ] 每镜 prompt 是可直接生成的提示词（公式/四要素齐，无指令式写法与核算算式）？身份锁块逐字在场？
 
 ## S7 核查选片（裁决口径）
 - review_video：首/中/尾帧 + 定妆图身份比对；身份漂移/肢体畸变/画面崩坏 = 不合格，suggestion 必须具体到提示词改法。

@@ -1,4 +1,4 @@
-"""分镜工具：创建 / 版本化更新 / 确认。改稿产生新版本，可回滚。"""
+"""分镜提示词工具：创建（切镜并一次写成可生成的提示词）/ 分批续写 / 版本化更新 / 确认。改稿产生新版本，可回滚。"""
 from __future__ import annotations
 
 import re
@@ -11,7 +11,7 @@ from ..media import ffmpeg
 from ..models import Asset, Script, Shot, Storyboard, jdump, jload
 from . import registry
 
-# 分镜 prompt 必须是画面描述而非生成指令：指令式/参数式写法硬拦截，逼 LLM 改写
+# 分镜 prompt 就是提交给视频模型的生成提示词：指令式/参数式写法硬拦截，逼 LLM 按公式改写
 _INSTRUCTION_RE = re.compile(r"(生成|制作|帮我|请|给我).{0,20}(视频|短片|片子)|视频\s*\d+\s*s|\d+\s*s\s*视频")
 
 # 时长预算核算算式（字≈秒/装入Ns/字每秒）是给 Supervisor 的核算过程，只许写 rationale；
@@ -19,14 +19,24 @@ _INSTRUCTION_RE = re.compile(r"(生成|制作|帮我|请|给我).{0,20}(视频|�
 _BUDGET_MATH_RE = re.compile(r"\d+\s*字\s*[≈约=]|[≈约]\s*\d+(?:\.\d+)?\s*s|\d+(?:\.\d+)?\s*s\s*装入|字\s*/\s*秒|留\s*\d+(?:\.\d+)?\s*s\s*给")
 
 
-def _instruction_error(shots) -> dict | None:
-    bad = [i + 1 for i, s in enumerate(shots)
-           if _INSTRUCTION_RE.search(str(s.get("prompt") or ""))]
-    if not bad:
-        return None
-    return {"error": f"镜 {bad} 的 prompt 是生成指令而非画面描述：请改写为「主体+场景+动作+镜头语言」的自然语言"
-                     "（如『橘猫从窗台跃上屋顶，尾巴轻扫，中景缓慢推近』）；时长/分辨率走 duration/resolution 字段，"
-                     "生成提示词在 S5 由 prompt_optimize 产出。"}
+def _prompt_error(items, who: str = "") -> dict | None:
+    """生成提示词质量门（创建/续写/改稿/界面直改共用）。items: [(镜 idx, prompt)]；
+    who：单镜场景（界面直改）的主语，传入时不带镜号。"""
+    items = [(lb, str(p or "")) for lb, p in items]
+
+    def subj(bad):
+        return f"{who}的提示词" if who else f"镜 {bad} 的提示词"
+
+    bad = [lb for lb, p in items if _INSTRUCTION_RE.search(p)]
+    if bad:
+        return {"error": f"{subj(bad)}是生成指令而非可生成的画面描述：请按公式写成「主体+场景+运动+镜头语言」"
+                         "的自然语言（如『橘猫从窗台跃上屋顶，尾巴轻扫，中景缓慢推近』）；"
+                         "时长/分辨率走 duration/resolution 字段，不写进提示词。"}
+    bad = [lb for lb, p in items if _BUDGET_MATH_RE.search(p)]
+    if bad:
+        return {"error": f"{subj(bad)}含时长预算核算算式（字≈秒/装入Ns/字每秒）：会被视频模型当画面内容读。"
+                         "核算过程写进交接摘要，提示词只留台词原话、演法与声音安排；装不下先减台词或加时长。"}
+    return None
 
 
 def _shot_summary(s: Shot) -> dict:
@@ -34,8 +44,7 @@ def _shot_summary(s: Shot) -> dict:
     return {"shot_id": s.id, "idx": s.idx, "prompt": s.prompt,
             "params": jload(s.params_json), "refs": jload(s.refs_json, []),
             "audio_refs": jload(s.audio_refs_json, []),
-            "status": s.status, "chosen_asset_id": s.chosen_asset_id,
-            "optimized": s.optimized}
+            "status": s.status, "chosen_asset_id": s.chosen_asset_id}
 
 
 def _shot_brief(s: Shot) -> dict:
@@ -47,7 +56,7 @@ def _shot_brief(s: Shot) -> dict:
             "prompt": s.prompt[:30] + ("…" if len(s.prompt) > 30 else ""),
             "duration": jload(s.params_json).get("duration"),
             "refs": jload(s.refs_json, []), "audio_refs": jload(s.audio_refs_json, []),
-            "chosen_asset_id": s.chosen_asset_id, "optimized": s.optimized}
+            "chosen_asset_id": s.chosen_asset_id}
 
 
 def _audio_refs_error(ctx, arefs: list, where: str = "") -> dict | None:
@@ -60,34 +69,52 @@ def _audio_refs_error(ctx, arefs: list, where: str = "") -> dict | None:
 
 
 async def storyboard_create(ctx, args):
+    shots_in = args.get("shots") or []
     # 全部质量门前置：校验通过才落库（逐镜边建边查会在中途报错时留下半成品分镜）
-    err = _instruction_error(args.get("shots") or [])
+    err = _prompt_error((i, s.get("prompt")) for i, s in enumerate(shots_in))
     if err:
         return err
-    # 设定锚点质量门：定妆图/场景图必须是本项目图片素材（防上游资产错误级联到所有镜头）
-    anchors = args.get("anchors", [])
-    for aid in anchors:
-        a = ctx.db.get(Asset, aid)
-        if a is None or a.project_id != ctx.project.id or a.kind != "image":
-            return {"error": f"设定参考图不存在或不是本项目图片素材: {aid}"}
-    for i, shot in enumerate(args["shots"]):
-        err = _audio_refs_error(ctx, shot.get("audio_refs") or [], f"镜{i + 1} ")
-        if err:
-            return err
     last = ctx.db.scalars(
         select(Storyboard).where(Storyboard.project_id == ctx.project.id)
         .order_by(Storyboard.version.desc()).limit(1)
     ).first()
-    sb = Storyboard(
-        project_id=ctx.project.id,
-        version=(last.version + 1) if last else 1,
-        spec_json=jdump({k: args.get(k) for k in
-                         ("title", "style", "total_duration", "characters", "anchors")}),
-    )
-    ctx.db.add(sb)
-    ctx.db.flush()
-    est_total = 0
-    for i, shot in enumerate(args["shots"]):
+    base = None
+    if args.get("append_to"):
+        # 分批续写：长视频镜头多，一次写完易超单次输出上限；后续批次并入同一草稿版本
+        base = ctx.db.get(Storyboard, args["append_to"])
+        if base is None or base.project_id != ctx.project.id:
+            return {"error": f"分镜不存在: {args['append_to']}"}
+        if base.status != "draft" or (last is not None and last.id != base.id):
+            return {"error": "只能向最新的草稿分镜续写镜头：该分镜已确认或已被新版本取代，改稿请走 storyboard_update"}
+    # 设定锚点质量门：定妆图/场景图必须是本项目图片素材（防上游资产错误级联到所有镜头）
+    # 续写沿用草稿已有的 anchors（生成时全片统一绑定），首批取入参
+    anchors = (jload(base.spec_json).get("anchors") or []) if base is not None else args.get("anchors", [])
+    for aid in anchors:
+        a = ctx.db.get(Asset, aid)
+        if a is None or a.project_id != ctx.project.id or a.kind != "image":
+            return {"error": f"设定参考图不存在或不是本项目图片素材: {aid}"}
+    start = 0 if base is None else len(
+        ctx.db.scalars(select(Shot).where(Shot.storyboard_id == base.id)).all())
+    for i, shot in enumerate(shots_in):
+        err = _audio_refs_error(ctx, shot.get("audio_refs") or [], f"镜{start + i} ")
+        if err:
+            return err
+    if base is not None:
+        sb = base
+        if args.get("total_duration"):   # 续写时同步全片总时长
+            spec = jload(sb.spec_json)
+            spec["total_duration"] = args["total_duration"]
+            sb.spec_json = jdump(spec)
+    else:
+        sb = Storyboard(
+            project_id=ctx.project.id,
+            version=(last.version + 1) if last else 1,
+            spec_json=jdump({k: args.get(k) for k in
+                             ("title", "style", "total_duration", "characters", "anchors")}),
+        )
+        ctx.db.add(sb)
+        ctx.db.flush()
+    for i, shot in enumerate(shots_in):
         params = {
             "duration": shot.get("duration", 5),
             "resolution": shot.get("resolution", "720P"),
@@ -99,20 +126,27 @@ async def storyboard_create(ctx, args):
             if k in shot:
                 params[k] = shot[k]
         arefs = shot.get("audio_refs") or []
-        s = Shot(storyboard_id=sb.id, idx=i, prompt=shot["prompt"],
+        s = Shot(storyboard_id=sb.id, idx=start + i, prompt=shot["prompt"],
                  # 锚点确定性绑定每镜 refs（显式 refs 优先）：生成时有参考图自动升级 r2v，前端引用列可见
                  refs_json=jdump(list(dict.fromkeys(list(shot.get("refs") or []) + anchors))),
                  audio_refs_json=jdump(arefs),
                  params_json=jdump(params))
         ctx.db.add(s)
-        est_total += config.estimate_video_cost_cents(params["model"], params["duration"], params["resolution"])
     ctx.db.flush()
     shots = ctx.db.scalars(select(Shot).where(Shot.storyboard_id == sb.id).order_by(Shot.idx)).all()
-    return {"storyboard_id": sb.id, "version": sb.version, "status": sb.status,
-            "shots": [_shot_brief(s) for s in shots],
-            "est_total_cents": est_total,
-            "note": "分镜为草稿，向用户展示并确认后（storyboard_confirm）才能执行生成。"
-                    "shots 为摘要（提示词只留开头），全文已落库，用 storyboard_get 查看。"}
+    est_total = 0
+    for s in shots:   # 续写后按整份分镜重算（含此前批次）
+        p = jload(s.params_json)
+        est_total += config.estimate_video_cost_cents(p["model"], p["duration"], p["resolution"])
+    out = {"storyboard_id": sb.id, "version": sb.version, "status": sb.status,
+           "shots": [_shot_brief(s) for s in shots],
+           "est_total_cents": est_total,
+           "note": "每镜提示词已可直接用于生成；分镜为草稿，向用户展示并确认后（storyboard_confirm）才能执行生成。"
+                   "shots 为摘要（提示词只留开头），全文已落库，用 storyboard_get 查看。"}
+    warn = _coverage_note(ctx, shots)
+    if warn:
+        out["warning"] = warn   # 随自检修订轮一并下达（workers._CRITIQUE_RULES）
+    return out
 
 
 async def storyboard_update(ctx, args):
@@ -123,7 +157,7 @@ async def storyboard_update(ctx, args):
     old_shots = ctx.db.scalars(select(Shot).where(Shot.storyboard_id == old.id).order_by(Shot.idx)).all()
     anchors = jload(old.spec_json).get("anchors") or []
     updates = {u["idx"]: u for u in args["shots"]}
-    err = _instruction_error([u for u in args["shots"] if u.get("prompt")])
+    err = _prompt_error((u["idx"], u.get("prompt")) for u in args["shots"] if u.get("prompt"))
     if err:
         return err
     # 质量门前置：全部校验通过才落库，避免中途报错留下半成品新版本
@@ -154,9 +188,7 @@ async def storyboard_update(ctx, args):
             # 未改动的镜头保留已选产物，改稿只重生成受影响镜头
             chosen_asset_id=None if changed else s.chosen_asset_id,
             status="pending" if changed else s.status,
-            # 提示词改动后优化闭环失效，需重新 prompt_optimize
-            optimized=False if changed else s.optimized,
-            prompt_draft=s.prompt_draft,
+            # 改动的镜头按新提示词重新生成（提示词落库即可生成，无需再优化）
         )
         ctx.db.add(ns)
     ctx.db.flush()
@@ -255,40 +287,37 @@ def _scene_transitions(ctx, shots) -> list:
     return out
 
 
-async def prompt_optimize(ctx, args):
-    """S5 提示词优化闭环：草稿落 prompt_draft 可恢复，优化稿置 optimized 解锁生成。"""
-    shot = ctx.db.get(Shot, args["shot_id"])
-    if shot is None:
-        return {"error": f"镜头不存在: {args['shot_id']}"}
-    sb = ctx.db.get(Storyboard, shot.storyboard_id)
-    if sb.project_id != ctx.project.id:
-        return {"error": "镜头不属于本项目"}
-    if shot.status == "done":
-        return {"error": f"镜{shot.idx} 已有产物：改提示词请走 storyboard_update 改稿流程"}
-    # 优化稿质量门：指令式写法与时长预算算式不得入正文（核算写 rationale）
-    new_prompt = str(args["prompt"] or "")
-    if _INSTRUCTION_RE.search(new_prompt):
-        return {"error": "优化稿是生成指令而非画面描述：按公式/四要素写可直接生成的自然语言，规格只放 params。"}
-    if _BUDGET_MATH_RE.search(new_prompt):
-        return {"error": "时长预算核算算式（字≈秒/装入Ns/字每秒）不得写进正文：会被视频模型当画面内容读。"
-                         "核算过程写进 rationale，正文只留台词原话、演法与声音安排；装不下先减台词或加时长。"}
-    shot.prompt_draft = shot.prompt
-    shot.prompt = new_prompt
-    shot.optimized = True
-    ctx.db.flush()
-    return {"ok": True, "shot_id": shot.id, "optimized": True,
-            "prompt_draft": shot.prompt_draft,
-            "note": "优化稿已锁定。自检：简单镜公式一段（主体+场景+运动+美学+风格化+景别运镜）；"
-                    "复杂镜按【主体】【动作事件】【镜头控制】【声音】分段；一镜一条运镜路径不镜内切镜；"
-                    "身份锁逐字不复述外观；台词预算核算只在 rationale——详见 wan-video-prompting Skill。"}
+def _coverage_note(ctx, shots) -> str:
+    """分批落库的完成度（确定性检查，防首批写完就交接）：带 beat_idx 的分镜，最后一个已覆盖节拍之后
+    还有剧本节拍没有镜头 = 还有批次没写。不带 beat_idx 的分镜（直接模式/旧数据）不判。"""
+    covered = []
+    for sh in shots:
+        bi = jload(sh.params_json).get("beat_idx")
+        if isinstance(bi, int):
+            covered.append(bi)
+    if not covered:
+        return ""
+    s = ctx.db.scalars(select(Script).where(Script.project_id == ctx.project.id)
+                       .order_by(Script.created_at.desc()).limit(1)).first()
+    if s is None:
+        return ""
+    n = len((jload(s.content_json) or {}).get("beats") or [])
+    missing = [i for i in range(max(covered) + 1, n)]
+    if not missing:
+        return ""
+    return (f"尚未写完：剧本共 {n} 拍，镜头只覆盖到第 {max(covered)} 拍（其后还有 {len(missing)} 拍没有镜头）；"
+            f"请继续用 storyboard_create(append_to=\"{shots[0].storyboard_id}\") 续写后续镜头，覆盖全部节拍后再交接。")
 
 
 registry.register(
-    "storyboard_create", "把创作需求拆解为结构化分镜脚本（草稿）。每镜 prompt 为画面描述（主体+场景+动作+镜头语言），"
-    "不是生成指令；另含时长/分辨率/模式/参考素材。"
-    "style/characters 为全局连续性块（逐字注入每镜提示词，防身份/风格漂移）；anchors 为定妆图/场景图（自动绑定每镜参考）。",
+    "storyboard_create", "把创作需求拆解为结构化分镜脚本（草稿）。每镜 prompt 是可直接提交视频模型的生成提示词（一次写成，无需再优化）："
+    "简单镜按万相公式写成一段（主体+场景+运动+美学控制+风格化，叠加景别运镜），多主体/声画同步/镜内变化镜按"
+    "【主体】【动作事件】【镜头控制】【声音】四要素分段；不是生成指令，不含时长核算算式；另含时长/分辨率/模式/参考素材。"
+    "style/characters 为全局连续性块（逐字注入每镜提示词，防身份/风格漂移，每镜不重复外观）；"
+    "anchors 为定妆图/场景图（自动绑定每镜参考）。镜头多时分批落库：首批本工具，后续批次传 append_to 续写。",
     {"type": "object", "properties": {
         "title": {"type": "string"},
+        "append_to": {"type": "string", "description": "续写：传入本草稿分镜的 storyboard_id，新镜头追加到其后（长视频分批落库用）"},
         "style": {"type": "string", "description": "全局风格/光线/色调，全片只声明一次"},
         "characters": {"type": "string", "description": "角色外观设定逐字块（发型/服装/体型），每镜原文复用"},
         "anchors": {"type": "array", "items": {"type": "string"},
@@ -296,9 +325,10 @@ registry.register(
                                    "系统自动绑定每镜 refs，生成时自动升级 r2v 参考模式"},
         "total_duration": {"type": "integer"},
         "shots": {"type": "array", "items": {"type": "object", "properties": {
-            "prompt": {"type": "string", "description": "本镜画面描述：主体+场景+动作+镜头语言的自然语言"
-                       "（如『橘猫从窗台跃上屋顶，尾巴轻扫，中景缓慢推近』）；禁止『生成一个…视频』『视频Ns』等"
-                       "指令/参数式写法（会被拦截）；生成提示词在 S5 由 prompt_optimize 产出"},
+            "prompt": {"type": "string", "description": "本镜生成提示词（可直接提交视频模型）：简单镜写成一段"
+                       "（主体+场景+运动+美学控制+风格化+景别运镜，如『橘猫从窗台跃上屋顶，尾巴轻扫，中景缓慢推近』）；"
+                       "多主体/声画同步/镜内变化镜按【主体】【动作事件】【镜头控制】【声音】四要素分段；"
+                       "禁止『生成一个…视频』『视频Ns』等指令/参数式写法与时长核算算式（会被拦截）"},
             "duration": {"type": "integer", "description": "秒，2-30"},
             "resolution": {"type": "string", "enum": ["480P", "720P", "1080P"]},
             "mode": {"type": "string", "enum": ["t2v", "i2v", "r2v"]},
@@ -321,7 +351,7 @@ registry.register(
         "storyboard_id": {"type": "string"},
         "shots": {"type": "array", "items": {"type": "object", "properties": {
             "idx": {"type": "integer"},
-            "prompt": {"type": "string", "description": "改稿后的画面描述（主体+场景+动作+镜头语言，非生成指令）"},
+            "prompt": {"type": "string", "description": "改稿后的生成提示词（可直接提交视频模型，非生成指令、不含核算算式）"},
             "duration": {"type": "integer"}, "resolution": {"type": "string"},
             "mode": {"type": "string"}, "model": {"type": "string"},
             "refs": {"type": "array", "items": {"type": "string"}},
@@ -338,7 +368,7 @@ registry.register(
     select_shot_asset,
 )
 registry.register(
-    "storyboard_confirm", "用户确认分镜后调用，解锁该分镜的视频生成。",
+    "storyboard_confirm", "用户确认分镜提示词后调用，解锁该分镜的视频生成。",
     {"type": "object", "properties": {"storyboard_id": {"type": "string"}}, "required": ["storyboard_id"]},
     storyboard_confirm,
 )
@@ -346,16 +376,4 @@ registry.register(
     "storyboard_get", "查看当前（或指定）分镜脚本与各镜头状态。",
     {"type": "object", "properties": {"storyboard_id": {"type": "string"}}},
     storyboard_get,
-)
-registry.register(
-    "prompt_optimize", "S5 提示词优化闭环：按万相官方公式（主体+场景+运动+美学控制+风格化，叠加景别/运镜）"
-    "与 wan-video-prompting 自检清单 refine 镜头提示词：简单镜公式写成一段；复杂镜（多主体/声画同步/镜内变化）"
-    "按【主体】【动作事件】【镜头控制】【声音】四要素分段；i2v/chain 只写运动+运镜。"
-    "时长预算核算只写 rationale 不入正文（算式入正文会被拦截）；草稿自动留存可恢复。长视频模式下未 optimize 的镜头禁止生成。",
-    {"type": "object", "properties": {
-        "shot_id": {"type": "string"},
-        "prompt": {"type": "string", "description": "优化后的完整提示词（可直接用于生成的正文，不含预算核算算式与规格）"},
-        "rationale": {"type": "string", "description": "优化理由（采纳了哪些规则/核查建议；台词时长预算核算过程写这里）"},
-    }, "required": ["shot_id", "prompt"]},
-    prompt_optimize,
 )

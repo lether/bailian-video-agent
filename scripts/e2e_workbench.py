@@ -89,9 +89,9 @@ def run_longform():
     sb = req("GET", f"/api/projects/{pid}/storyboards")[0]
     assert len(sb["shots"]) == 3
     for s in sb["shots"]:
-        assert s["optimized"] and s["status"] == "done", s
+        assert s["status"] == "done" and s.get("prompt"), s
         assert s["last_review"]["pass"] is True, s
-        assert s["prompt_draft"], "S5 草稿应留存"
+        assert "optimized" not in s and "prompt_draft" not in s, "S5 优化闭环字段应已下线"
     plan = req("GET", f"/api/projects/{pid}/edit-plan")
     assert plan and len(plan["content"]["seams"]) == 2, plan
     ledger = req("GET", f"/api/projects/{pid}/ledger")
@@ -100,12 +100,12 @@ def run_longform():
     assert all(t["status"] == "ARCHIVED" for t in tasks), tasks
     pend = req("GET", f"/api/sessions/{sid}/pending")
     assert pend["status"] == "idle" and pend["pending"] is None, pend
-    # done 镜头恢复草稿应被拒（改稿走对话流程）
+    # 提示词直改质量门：指令式写法应 400 拦截（与 storyboard 工具层同口径）
     try:
-        req("POST", f"/api/shots/{sb['shots'][0]['shot_id']}/restore-draft", {})
-        raise AssertionError("done 镜头 restore-draft 应 409")
+        req("POST", f"/api/shots/{sb['shots'][0]['shot_id']}/prompt", {"prompt": "生成一个5秒的视频"})
+        raise AssertionError("指令式提示词应 400")
     except urllib.error.HTTPError as e:
-        assert e.code == 409, e.code
+        assert e.code == 400, e.code
     print("LONGFORM_OK composed=", composed_asset(pid)["asset_id"][:8],
           "ledger=", len(ledger["entries"]), "tasks=", len(tasks))
     return pid

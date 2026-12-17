@@ -25,10 +25,6 @@
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" /></svg>
           素材
         </button>
-        <button class="tab" data-view="board">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1" /><rect x="14" y="3" width="7" height="7" rx="1" /><rect x="3" y="14" width="7" height="7" rx="1" /><rect x="14" y="14" width="7" height="7" rx="1" /></svg>
-          分镜<span class="badge hidden" id="badge-board"></span>
-        </button>
         <button class="tab" data-view="prompt">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3l2 5 5 2-5 2-2 5-2-5-5-2 5-2z" /></svg>
           提示词<span class="badge hidden" id="badge-prompt"></span>
@@ -58,22 +54,22 @@
       <!-- 主工作区（左）：harness 中间产物投影 -->
       <div class="panel main">
 
-        <!-- 提示词（S5） -->
+        <!-- 分镜提示词（S4 切镜并一次写成生成提示词 / S6 生成 / S7 核查）：唯一的镜头视图 -->
         <div class="view" id="v-prompt">
-          <div class="pw-top">S5 提示词优化 · 身份锁逐字注入 · 优化前草稿保留可恢复 · 未优化镜头禁止进入生成</div>
+          <div class="pw-top">S4 分镜提示词 · Agent 据剧本切镜并一次写成每镜可直接生成的提示词 · 全局风格与身份锁逐字注入每镜 · 逐镜审阅后确认整份分镜进入生成</div>
           <div class="story-wrap">
             <aside class="story-toc slim hidden" id="prompt-toc"></aside>
             <div class="board-main">
               <div class="sb-hscroll" id="pw-hscroll">
                 <div class="sb-inner pw-inner">
                   <div class="pw-head">
-                    <span>片段</span><span>时间</span><span>提示词描述</span><span>引用素材</span>
+                    <span>片段</span><span>时间</span><span>提示词（可直接生成）</span><span>引用素材</span>
                     <span class="h-aref">引用音频</span><span class="h-pv">预览</span>
                   </div>
                   <div class="pw-scroll" id="prompt-list"></div>
                 </div>
               </div>
-              <div class="sb-hbar" id="pw-hbar" data-for="pw-hscroll" title="横拉条：拖动/点槽左右滚动提示词表"><i></i></div>
+              <div class="sb-hbar" id="pw-hbar" data-for="pw-hscroll" title="横拉条：拖动/点槽左右滚动分镜提示词表"><i></i></div>
             </div>
           </div>
         </div>
@@ -108,24 +104,6 @@
               <input type="file" id="upload-input" hidden multiple accept=".jpg,.jpeg,.png,.webp,.mp4,.mov,.webm,.mp3,.wav,.m4a" />
             </div>
             <div id="asset-sections"></div>
-          </div>
-        </div>
-
-        <!-- 分镜（S4/S6/S7） -->
-        <div class="view" id="v-board">
-          <div class="story-wrap">
-            <aside class="story-toc slim hidden" id="board-toc"></aside>
-            <div class="board-main">
-              <div class="sb-hscroll" id="sb-hscroll">
-                <div class="sb-inner">
-                  <div class="sb-head">
-                    <span>片段</span><span>时间</span><span>视觉描述</span><span>引用</span>
-                  </div>
-                  <div class="sb-scroll" id="board-body"></div>
-                </div>
-              </div>
-              <div class="sb-hbar" id="sb-hbar" data-for="sb-hscroll" title="横拉条：拖动/点槽左右滚动分镜表"><i id="sb-hthumb"></i></div>
-            </div>
           </div>
         </div>
 

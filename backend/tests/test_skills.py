@@ -24,7 +24,7 @@ def test_l2_appends_ref_index():
     assert "参考文件" in text
     assert "references/chapter-craft.md" in text         # 索引含相对路径
     assert "references/ideation.md" in text
-    refs = skills.list_refs("storyboard-craft")
+    refs = skills.list_refs("wan-video-prompting")
     assert "references/shot-grammar.md" in refs
     assert "templates/storyboard-template.md" in refs    # templates 也在 L3
     plain = skills.load("bailian-pitfalls")

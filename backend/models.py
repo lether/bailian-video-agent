@@ -112,8 +112,8 @@ class Shot(Base):
     status: Mapped[str] = mapped_column(String(20), default="pending")  # pending/generating/done/failed
     attempts: Mapped[int] = mapped_column(Integer, default=0)
     last_review_json: Mapped[str] = mapped_column(Text, default="{}")  # 最近核查结论（compose 闸门依据）
-    optimized: Mapped[bool] = mapped_column(default=False)  # 提示词优化闭环（长视频生成硬闸门）
-    prompt_draft: Mapped[Optional[str]] = mapped_column(Text, nullable=True)  # 优化前草稿（可恢复）
+    optimized: Mapped[bool] = mapped_column(default=False)  # 历史列（提示词优化已并入分镜：提示词落库即可生成），仅兼容既有库，不再读写
+    prompt_draft: Mapped[Optional[str]] = mapped_column(Text, nullable=True)  # 历史列（优化前草稿），仅兼容既有库，不再读写
 
 
 class Brief(Base):

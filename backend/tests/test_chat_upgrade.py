@@ -451,7 +451,8 @@ async def test_script_scene_revise_multi_beats(db, project, monkeypatch):
 
 
 async def test_shot_prompt_direct_edit(db, project):
-    """分镜视觉描述/提示词直改：改后优化/核查失效、旧优化草稿作废、产物保留；生成中拒改；空描述 400。"""
+    """分镜提示词直改：改后旧核查作废、产物保留；生成中拒改；空描述 400；
+    指令式写法/核算算式与工具层同口径 400 且不落库。"""
     from fastapi.testclient import TestClient
     from backend.app import app
     from backend.models import Shot, Storyboard
@@ -459,20 +460,24 @@ async def test_shot_prompt_direct_edit(db, project):
     sb = Storyboard(project_id=project.id, version=1, spec_json=jdump({"title": "测试"}))
     db.add(sb)
     db.flush()
-    sh = Shot(storyboard_id=sb.id, idx=0, prompt="旧描述", status="done", optimized=True,
-              prompt_draft="优化前草稿", chosen_asset_id="a1", last_review_json=jdump({"pass": True}))
+    sh = Shot(storyboard_id=sb.id, idx=0, prompt="旧提示词", status="done",
+              chosen_asset_id="a1", last_review_json=jdump({"pass": True}))
     gen = Shot(storyboard_id=sb.id, idx=1, prompt="生成中", status="generating")
     db.add_all([sh, gen])
     db.commit()
-    r = client.post(f"/api/shots/{sh.id}/prompt", json={"prompt": "新描述：川川抬头"})
+    r = client.post(f"/api/shots/{sh.id}/prompt", json={"prompt": "新提示词：川川抬头"})
     assert r.status_code == 200 and r.json()["changed"] is True
     db.expire_all()
     sh = db.get(Shot, sh.id)
-    assert sh.prompt == "新描述：川川抬头"
-    assert sh.optimized is False and jload(sh.last_review_json) == {}   # 优化闭环/旧核查失效
-    assert sh.prompt_draft is None                                      # 旧优化草稿作废，防提示词页回退旧稿
-    assert sh.status == "done" and sh.chosen_asset_id == "a1"           # 产物保留
-    assert client.post(f"/api/shots/{sh.id}/prompt", json={"prompt": "新描述：川川抬头"}).json()["changed"] is False
+    assert sh.prompt == "新提示词：川川抬头"
+    assert jload(sh.last_review_json) == {}                       # 旧核查作废（提示词落库即可生成）
+    assert sh.status == "done" and sh.chosen_asset_id == "a1"     # 产物保留
+    assert client.post(f"/api/shots/{sh.id}/prompt", json={"prompt": "新提示词：川川抬头"}).json()["changed"] is False
     assert client.post(f"/api/shots/{sh.id}/prompt", json={"prompt": "  "}).status_code == 400
+    assert client.post(f"/api/shots/{sh.id}/prompt", json={"prompt": "生成一个5s视频：川川抬头"}).status_code == 400
+    assert client.post(f"/api/shots/{sh.id}/prompt",
+                       json={"prompt": "他说'灯亮着。'3字≈0.7s装入4s"}).status_code == 400
+    db.expire_all()
+    assert db.get(Shot, sh.id).prompt == "新提示词：川川抬头"       # 拦截不落库
     assert client.post(f"/api/shots/{gen.id}/prompt", json={"prompt": "x"}).status_code == 409
     assert client.post("/api/shots/nope/prompt", json={"prompt": "x"}).status_code == 404

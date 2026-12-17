@@ -3,7 +3,7 @@
 消化自 xiaoshuojubenzhuanfenjing 的 storyboard-template（原包镜号/英文 prompt 分镜表），
 重写为本项目 storyboard_create 载荷与人读分镜表。
 承接 script-template.md 的悬疑示例（30s/4 拍），每 beat 拆 1-2 镜。
-原包英文 image/video prompt 不在此阶段写：prompt 是中文画面描述，生成提示词 S5 prompt_optimize 产出。
+原包英文 image/video prompt 合并为 prompt 字段：中文生成提示词在分镜阶段一次写成（落库即可生成）。
 
 ## storyboard_create 载荷示例
 
@@ -59,7 +59,8 @@
 
 ## 自检（落库前逐条过）
 
-- [ ] 每镜 prompt 是画面描述（主体+场景+动作+镜头语言），无指令/参数式写法？
+- [ ] 每镜 prompt 是可直接生成的提示词（公式/四要素齐，含景别与运镜起落幅），无指令/参数式写法与核算算式？
+- [ ] 镜头多时已分批落库（后续批次传 append_to 续写到同一草稿，工具无「尚未写完」warning）？
 - [ ] beat_idx 覆盖全部节拍？名场面/关键转折无漏拍（小说入口对照 canon 核对）？
 - [ ] style/characters 全局块与 manifest/canon 逐字一致？anchors 是本项目图片素材？
 - [ ] duration 2-30s、总时长与 brief 对齐？台词镜按 4.5 字/秒核算？

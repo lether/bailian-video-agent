@@ -13,7 +13,7 @@ C 是直达接力（story-writer 落库小说 → screenwriter 改编 → storyb
 | 角色唯一稳定（姓名→CHAR_xxx 映射） | canon 本名全链路唯一；manifest.characters 外观逐字块 → 定妆照 → asset_tag 角色卡 → storyboard.characters 逐字注入每镜 |
 | 场景/镜头编号连续（S01_01…） | beat_idx 关联剧本节拍；镜头 idx 由 storyboard_create 自动顺序编号，改稿只动指定 idx |
 | 画风前缀全片只填一次 | style 全局块只声明一次，系统逐字注入每镜；禁止逐镜各写一套画风 |
-| 提示词分工（静态画面/运动不重复外貌） | prompt 写画面描述；S5 生成提示词运动部分不重复外貌（首帧参考图定身份） |
+| 提示词分工（静态画面/运动不重复外貌） | prompt 即生成提示词；i2v/r2v 运动部分不重复外貌（首帧/参考图定身份） |
 
 ## 原包字段 → 产线字段对齐表（读原包/外部素材时对照）
 
@@ -23,8 +23,8 @@ C 是直达接力（story-writer 落库小说 → screenwriter 改编 → storyb
 | character_index / CHAR_xxx | characters 逐字块 + asset_tag | 本名+外观，不用编号 |
 | shots[].shot_id / scene_id | idx + beat_idx | 镜号自动编号，节拍关联显式填 |
 | shots[].duration | shots[].duration | 2-30s 整数 |
-| shots[].description_cn | shots[].prompt | 中文画面描述（主体+场景+动作+镜头语言） |
-| shots[].image_prompt / video_prompt | S5 prompt_optimize 产物 | 分镜阶段不写生成提示词 |
+| shots[].description_cn | shots[].prompt | 中文生成提示词（按万相公式/四要素一次写成，落库即可生成） |
+| shots[].image_prompt / video_prompt | shots[].prompt（一次写成） | 分镜阶段直接写生成提示词，无单独优化阶段 |
 | shots[].characters | anchors/refs 绑定 + characters 注入 | 参考图 asset_id |
 | shots[].reference_image | refs / anchors | 初始为空=先出图再出视频（S3 闸门） |
 | shots[].mood/color_tone/light/sound | prompt 光线氛围 + audio_plan/audio_refs | 按氛围映射表推断 |
@@ -52,7 +52,7 @@ C 是直达接力（story-writer 落库小说 → screenwriter 改编 → storyb
 ## 下游桥接（原包"交下游生成工具"的产线等价物）
 
 原包不调 API、产 JSON 交下游；本项目产线内置生成链：
-storyboard_confirm → S5 逐镜 prompt_optimize（硬闸门）→ 测试镜 → 批量生成 →
+storyboard_confirm（提示词落库即可生成）→ 测试镜 → 批量生成 →
 review_video 核查 → select_shot_asset 选片 → review_continuity 接缝裁决 →
 edit_plan_create（seams/trims/subtitles/color/audio）→ compose_video。
-分镜师职责止于分镜草稿与改稿；生成执行归 gen-supervisor，剪辑计划裁决结论写入 seams。
+提示词师职责止于分镜草稿与改稿；生成执行归 gen-supervisor，剪辑计划裁决结论写入 seams。

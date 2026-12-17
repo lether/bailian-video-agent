@@ -1,4 +1,4 @@
-"""真实 API 续跑实测：复用已确认故事的会话（跨重启续跑），推进 S2 剧本(含 manifest) → S4 分镜 → S5 优化。
+"""真实 API 续跑实测：复用已确认故事的会话（跨重启续跑），推进 S2 剧本(含 manifest) → S4 分镜提示词（一次写成，落库即可生成）。
 
 零生图生视频：项目预算 1 分钱硬拦 + 任务书约束（暂停误判 bug 已修：恢复指令优先）。
 用法：.venv/bin/python -u scripts/real_creative_resume.py
@@ -30,8 +30,9 @@ def send(text):
 
 
 def idle():
+    """回合是否已结束（空闲或停在确认闸口）：闸口挂起时工件已落库，同样可以核验。"""
     sess = [s for s in req("GET", f"/api/projects/{PID}/sessions") if s["session_id"] == SID][0]
-    return sess["status"] == "idle"
+    return sess["status"] != "running"
 
 
 def tail(n=2):
@@ -63,11 +64,10 @@ def main():
     print("资产清单 manifest:", json.dumps(mf, ensure_ascii=False)[:900])
     assert mf.get("characters") or mf.get("scenes"), "manifest 为空：资产清单丢失"
     req("POST", f"/api/scripts/{script['script_id']}/confirm", {})
-    send(f"我已在界面确认剧本（script_id={script['script_id']}），请继续切分镜并逐镜优化提示词，"
-         "不要生成任何图片和视频，优化完成后停下汇报。")
+    send(f"我已在界面确认剧本（script_id={script['script_id']}），请继续切分镜：一次写成每镜可直接生成的视频提示词，"
+         "不要生成任何图片和视频，分镜提示词落库后停下汇报。")
 
-    # ---- S4 分镜 + S5 优化（分镜草稿需确认：空闲时自动确认并催促） ----
-    sb_confirmed = False
+    # ---- S4 分镜提示词（一次写成，落库即可生成）：回合结束即核验；不确认分镜、不触发生成 ----
     deadline = time.time() + 720
     sb = None
     while time.time() < deadline:
@@ -75,21 +75,14 @@ def main():
         if not idle():
             continue
         sbs = req("GET", f"/api/projects/{PID}/storyboards")
-        if not sbs:
-            continue
-        cur = sbs[0]
-        if cur["shots"] and all(s.get("optimized") for s in cur["shots"]):
-            sb = cur
+        if sbs and sbs[0]["shots"]:
+            sb = sbs[0]
             break
-        if cur["status"] == "draft" and not sb_confirmed:
-            req("POST", f"/api/storyboards/{cur['storyboard_id']}/confirm", {})
-            sb_confirmed = True
-            send(f"我已在界面确认分镜（storyboard_id={cur['storyboard_id']}），请逐镜优化提示词，"
-                 "不要生成任何图片和视频，优化完成后停下汇报。")
     if sb is None:
-        print("TIMEOUT[S4分镜+S5优化]", json.dumps(tail(), ensure_ascii=False))
+        print("TIMEOUT[S4分镜提示词]", json.dumps(tail(), ensure_ascii=False))
         raise SystemExit(1)
-    print(f"S4S5_OK 镜头={len(sb['shots'])} 全部已优化=True 分镜状态={sb['status']}")
+    assert all(s.get("prompt") for s in sb["shots"]), "存在空提示词的镜头"
+    print(f"S4_OK 镜头={len(sb['shots'])} 提示词全部落库=True 分镜状态={sb['status']}")
 
     # ---- 零计费核验 ----
     tasks = req("GET", f"/api/projects/{PID}/tasks")

@@ -83,20 +83,23 @@ WORKERS: dict[str, dict] = {
         "max_steps": 8,
     },
     "storyboarder": {
-        "title": "分镜师（S4 分镜 + S5 提示词优化）",
-        "system": "你是分镜师 Worker，两种入口：①剧本转分镜（主路径）：据剧本 beats 切镜；②小说转分镜（直达接力）："
-                  "小说已经故事/剧本 Worker 改编为 beats，切镜时对照 canon 小说章节核对主线覆盖，漏名场面即交接补拍。"
-                  "切镜工艺（shot_size/camera/seam_to_next/beat_idx）：按段落类型定景别运镜（环境→大全景/全景，"
-                  "进场→中远，对白→中近/特写，表情细节→大特写，动作→跟拍）；氛围推断色调/光线/音效；"
+        "title": "提示词师（S4 分镜提示词）",
+        "system": "你是提示词师 Worker，一次写成可直接生成的分镜提示词。两种入口：①剧本转分镜（主路径）：据剧本 beats 切镜；"
+                  "②小说转分镜（直达接力）：小说已经故事/剧本 Worker 改编为 beats，切镜时对照 canon 小说章节核对主线覆盖，漏名场面即交接补拍。"
+                  "切镜（shot_size/camera/seam_to_next/beat_idx）：按段落类型定景别运镜（环境→大全景/全景，"
+                  "进场→中远，对白→中近/特写，表情细节→大特写，动作→跟拍），一镜一个动作/信息点；"
                   "时长按场景类型（动作 0.5-2s/对白 3-6s/情绪 2-4s/环境 3-8s）。"
-                  "每镜 prompt 为画面描述（主体+场景+动作+镜头语言）；style/characters 逐字复用 canon 身份锁，"
-                  "anchors 绑定设定图。S5 逐镜 prompt_optimize：简单镜按万相公式写成一段；多主体/声画同步镜必须按"
-                  "【主体】【动作事件】【镜头控制】【声音】四要素分段；一镜一条运镜路径不镜内切镜；"
-                  "台词按约4.5字/秒核算，核算过程只写 rationale 严禁入正文（算式入正文会被工具拦截）；"
-                  "规格只放 params 不写正文；身份锁与光线逐字保留。",
-        "tools": ["storyboard_create", "storyboard_update", "prompt_optimize", "storyboard_get",
+                  "每镜 prompt 就是提交给视频模型的生成提示词（wan-video-prompting 公式）：简单镜写成一段"
+                  "（主体+场景+运动+美学控制+风格化，叠加景别与运镜起落幅）；多主体/声画同步/镜内变化镜按"
+                  "【主体】【动作事件】【镜头控制】【声音】四要素分段；i2v/chain 镜只写运动+运镜；"
+                  "一镜一条运镜路径不镜内切镜；台词按约4.5字/秒核算，核算过程只写交接摘要严禁入提示词"
+                  "（指令式写法与算式入提示词会被工具拦截）；规格只放 duration/resolution；"
+                  "style/characters 逐字复用 canon 身份锁、不在每镜重复外观；anchors 绑定设定图。"
+                  "镜头多时分批落库（每批不超过 20 镜）：首批 storyboard_create，后续传 append_to 续写到同一草稿；"
+                  "全部节拍覆盖后向用户展示并交接（确认由 Supervisor 负责）。",
+        "tools": ["storyboard_create", "storyboard_update", "storyboard_get",
                   "pipeline_get", "asset_list", "asset_get", "load_skill"],
-        "skills": ["storyboard-craft", "wan-video-prompting"],
+        "skills": ["wan-video-prompting"],
         "model": "reasoning",
         "max_steps": 14,
     },
@@ -151,8 +154,8 @@ SUPERVISOR_TOOLS = [
 ]
 
 # 暂停态（用户说过"先别生成"/点过停止）只禁新生成任务，与 registry._pause_pre 同口径：
-# 改稿/查状态/优化提示词等非生成工作照常推进。否则暂停态会一直粘滞到下一条含「继续」的发言，
-# 用户停止后下达的新指令（如"先优化镜 1 提示词"）会让每个 Worker 空转让位。
+# 改稿/查状态/改提示词等非生成工作照常推进。否则暂停态会一直粘滞到下一条含「继续」的发言，
+# 用户停止后下达的新指令（如"先改镜 1 提示词"）会让每个 Worker 空转让位。
 GENERATION_TOOLS = {"generate_image", "generate_video"}
 
 # 创作自检修订轮：草稿落库后强制一轮对照本角色 Skill 清单的自检（代码级保证，不靠模型自觉）
@@ -176,10 +179,21 @@ SCRIPT_CRITIQUE_PROMPT = (
     "整体重写才用 mode=replace（传全部节拍，未改动的逐字保留）；"
     "全部达标：直接输出交接摘要。只允许这一轮修订，不要循环自检。"
 )
+STORYBOARD_CRITIQUE_PROMPT = (
+    "[自检修订轮] 分镜提示词已落库。现在对照 wan-video-prompting 的落库自检清单逐条检查刚产出的提示词："
+    "每镜是否可直接提交视频模型（简单镜公式完整/复杂镜四要素分段/一镜一条运镜且有起落幅）/动作因果链与高难度动作是否降级/"
+    "台词按约4.5字/秒是否装得进时长（核算只在交接摘要）/身份锁逐字不复述外观、参考素材绑定简洁/"
+    "景别运镜与节拍类型匹配、相邻镜接缝状态连续（位置/视线/持物）/规格与核算算式没有混进提示词。"
+    "工具结果带 warning（分批未写完）时先用 storyboard_create(append_to=…) 续写完全部节拍再自检。"
+    "有硬伤：用 storyboard_update 修订一次（只改有问题的镜头，未涉及的逐字保留）；"
+    "全部达标：直接输出交接摘要（附总镜数与总预估）。只允许这一轮修订，不要循环自检。"
+)
+
 # 角色 → (触发自检的工具, 产物 ID 键, 自检提示词)
 _CRITIQUE_RULES = {
     "story-writer": (("brief_create", "story_update"), "brief_id", STORY_CRITIQUE_PROMPT),
     "screenwriter": (("script_create", "script_update"), "script_id", SCRIPT_CRITIQUE_PROMPT),
+    "storyboarder": (("storyboard_create", "storyboard_update"), "storyboard_id", STORYBOARD_CRITIQUE_PROMPT),
 }
 
 
@@ -219,7 +233,7 @@ def snapshot(db, project, full_story: bool = False) -> dict:
                        "params": jload(s.params_json), "refs": jload(s.refs_json, []),
                        "audio_refs": jload(s.audio_refs_json, []),
                        "status": s.status,
-                       "optimized": s.optimized, "chosen_asset_id": s.chosen_asset_id,
+                       "chosen_asset_id": s.chosen_asset_id,
                        "review_pass": jload(s.last_review_json, {}).get("pass"),
                        "review_suggestion": jload(s.last_review_json, {}).get("suggestion")} for s in shots],
         }
@@ -373,7 +387,7 @@ async def run_worker(db, session, project, role: str, task: str,
         elif paused_at_start and call["name"] in GENERATION_TOOLS:
             # 暂停态硬拦截：生成工具已从工具面移除，模型仍越界调用时兜底（不产生任务）
             result = {"error": "用户已要求暂停生成：生成工具已停用。请只完成非生成类工作（查状态/改稿/"
-                                "优化提示词等）后交接，待生成的事项写进 summary，等用户明确恢复后再生成。"}
+                                "改提示词等）后交接，待生成的事项写进 summary，等用户明确恢复后再生成。"}
         else:
             try:
                 result = await registry.dispatch(db, session, call, worker_role=role)

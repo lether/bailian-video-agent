@@ -1148,6 +1148,10 @@ async function saveStory() {
 
 /* ---------- 剧本视图（S2 据故事改编）：全文可编辑 + 每场内联 AI 对话改稿 ---------- */
 const BEAT_TEXT_FIELDS = ["scene", "action", "speaker", "emotion", "dialogue_or_narration", "shot_hints"];
+/* 场末转场意图 → 靠右标记文案（与后端 ffmpeg.SCRIPT_TRANSITIONS 同口径）；点标记可改，存场末拍 transition */
+const SP_TRANS = [["cut", "硬切", "切至："], ["dissolve", "叠化", "叠化至："],
+                  ["fadeblack", "黑场", "淡出至黑："], ["fadewhite", "白场", "闪白至："]];
+const spTrans = (t) => SP_TRANS.find((x) => x[0] === t) || SP_TRANS[0];
 /* 分场：场 = 场景标题相同的连续节拍。返回每拍的场序号/是否场首拍/起始秒，以及各场的首拍序号、拍数、结束秒与场名 */
 function scriptScenes(beats) {
   const norm = (s) => String(s || "").trim();
@@ -1220,18 +1224,18 @@ function markScriptDirty() {
 /* 一拍 = 动作段（通栏靠左）+ 可选的台词块（角色名/括号提示/台词居中收窄）+ 可选镜头提示；
    空的部分不占版面，悬停该拍才露出补写入口。拍号是左缘极淡的小数字，供「第 N 拍」改稿指令定位 */
 function scriptBeatHtml(b, i, n, startSec) {
-  const hasDial = !!(b.speaker || b.dialogue_or_narration || b.emotion || b._dial);
+  const hasDial = !!(b.speaker || b.dialogue_or_narration || b._dial);   // 括号提示依附台词：只有情绪没有台词时不开台词块，避免空占位框
   const hasHint = !!(b.shot_hints || b._hint);
   const adds = [];
   if (!hasDial) adds.push(`<button class="sp-addbtn" data-add="dial">＋ 台词</button>`);
   if (!hasHint) adds.push(`<button class="sp-addbtn" data-add="hint">＋ 镜头提示</button>`);
   return `<div class="script-beat" data-bi="${i}">
     <span class="sp-n" title="第 ${n} 拍 · ${startSec}s 起">${n}</span>
+    ${hasHint ? `<textarea class="sp-in sp-shot" rows="1" placeholder="镜头提示（如 INSERT - 布包，极少用）">${esc(b.shot_hints || "")}</textarea>` : ""}
     <textarea class="sp-in sp-action" rows="1" placeholder="动作描述">${esc(b.action || "")}</textarea>
     ${hasDial ? `<input class="sp-in sp-char" value="${esc(b.speaker || "")}" placeholder="角色 / 旁白">
       <input class="sp-in sp-paren" value="${esc(b.emotion || "")}" placeholder="（情绪，可空）">
       <textarea class="sp-in sp-dial" rows="1" placeholder="台词 / 旁白">${esc(b.dialogue_or_narration || "")}</textarea>` : ""}
-    ${hasHint ? `<textarea class="sp-in sp-hint" rows="1" placeholder="镜头提示">${esc(b.shot_hints || "")}</textarea>` : ""}
     ${adds.length ? `<div class="sp-add">${adds.join("")}</div>` : ""}
   </div>`;
 }
@@ -1248,12 +1252,12 @@ function bindScriptBeat(sec, beat, i) {
   bindField(".sp-char", "speaker");
   bindField(".sp-paren", "emotion");
   bindField(".sp-dial", "dialogue_or_narration");
-  bindField(".sp-hint", "shot_hints");
+  bindField(".sp-shot", "shot_hints");
   box.querySelectorAll(".sp-addbtn").forEach((btn) => {
     btn.onclick = () => {
       if (btn.dataset.add === "dial") beat._dial = true; else beat._hint = true;
       renderScriptBody();
-      const el = $("#screenplay").querySelector(`.script-beat[data-bi="${i}"] ${btn.dataset.add === "dial" ? ".sp-char" : ".sp-hint"}`);
+      const el = $("#screenplay").querySelector(`.script-beat[data-bi="${i}"] ${btn.dataset.add === "dial" ? ".sp-char" : ".sp-shot"}`);
       if (el) el.focus();
     };
   });
@@ -1270,13 +1274,14 @@ function renderScriptBody() {
     const from = sc.headIdx[si], size = sc.size[si];
     const talk = state.scriptTalk[si];
     const dis = talk && talk.busy ? "disabled" : "";
+    const tr = spTrans(beats[from + size - 1].transition);   // 转场标记取场末拍的意图，缺省硬切
     const body = [];
     for (let j = 0; j < size; j++) body.push(scriptBeatHtml(beats[from + j], from + j, j + 1, sc.start[from + j]));
     scenesHtml.push(`<section class="script-scene" id="scene-${si}" data-scene="${si}" data-talk="${si}">
       <div class="scene-meta">场景 ${si + 1} · ${size} 拍 · ${sc.start[from]}–${sc.end[si]} 秒</div>
       <input class="sp-in sp-scene" value="${esc(sc.name[si])}" placeholder="内/外 日/夜 地点">
       ${body.join("")}
-      ${si < sc.count - 1 ? `<div class="trans">切至：</div>` : ""}
+      <div class="trans" data-trans="${si}" title="点选转场方式（当前：${tr[1]}）">${tr[2]}</div>
       <div class="ch-talk">
         <div class="ct-thread">${talkThreadHtml(talk, "本场")}</div>
         <div class="ct-compose">
@@ -1303,7 +1308,9 @@ function renderScriptBody() {
   }
   // 资产清单置顶（剧本的“序章”：S3 定妆/场景/道具准备依据），场景连续长卷随后
   sp.innerHTML = (mfHtml
-    ? `<section class="manifest" id="script-manifest"><div class="mf-title">资产清单 · S3 定妆 / 场景 / 道具准备依据</div>${mfHtml}</section>` : "") + scenesHtml.join("");
+    ? `<section class="manifest" id="script-manifest"><div class="mf-title">资产清单 · S3 定妆 / 场景 / 道具准备依据</div>${mfHtml}</section>` : "")
+    + `<div class="sp-fadein">淡入：</div>`   // 开场转场 FADE IN: 靠左，与场末靠右标记呼应
+    + scenesHtml.join("");
   // 逐场绑定：文字直接改（落工作副本+脏标记），场内内联对话提案制改稿
   const mfOffset = mfHtml ? 1 : 0;
   for (let si = 0; si < sc.count; si++) {
@@ -1320,6 +1327,26 @@ function renderScriptBody() {
       if (slug.value.trim() !== sc.name[si]) renderScriptBody();   // 改名后按新分场重排（与相邻同名场合并、目录、切至）
     });
     for (let j = 0; j < size; j++) bindScriptBeat(sec, beats[from + j], from + j);
+    // 转场标记：点开出方式菜单（硬切/叠化/黑场/白场），选中落场末拍 transition + 脏标记
+    const trBox = sec.querySelector(".trans");
+    trBox.onclick = (e) => {
+      if (e.target.closest(".sp-transpop")) return;
+      const old = trBox.querySelector(".sp-transpop");
+      if (old) { old.remove(); return; }
+      const cur = spTrans(beats[from + size - 1].transition);   // 点击时的当前值（拼装循环里的 tr 不在此作用域）
+      const pop = document.createElement("div");
+      pop.className = "sp-transpop";
+      pop.innerHTML = SP_TRANS.map(([v, lb, mk]) =>
+        `<button data-tr="${v}" class="${v === cur[0] ? "on" : ""}">${lb}<span>${mk}</span></button>`).join("");
+      pop.onclick = (ev) => {
+        const b = ev.target.closest("button[data-tr]");
+        if (!b) return;
+        ev.stopPropagation();
+        beats[from + size - 1].transition = b.dataset.tr;
+        markScriptDirty(); renderScriptBody();
+      };
+      trBox.appendChild(pop);
+    };
     // 场内内联对话：提案制（应用/弃用），应用后走保存白名单，确认流程不变
     const cinp = sec.querySelector(".ct-input");
     const talk = state.scriptTalk[si] || (state.scriptTalk[si] = { msgs: [], busy: false, draft: "" });
@@ -1414,6 +1441,7 @@ async function saveScript() {
   const beats = (state.scriptWork || []).map((b) => {
     const o = {};
     for (const k of BEAT_TEXT_FIELDS) o[k] = String(b[k] ?? "").trim();
+    o.transition = b.transition || "cut";   // 场末转场意图随文字一起落库
     return o;
   });
   if (!beats.length || beats.some((b) => !b.action && !b.dialogue_or_narration)) {

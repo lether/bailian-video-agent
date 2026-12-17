@@ -7,7 +7,8 @@ from sqlalchemy import select
 
 from .. import config
 from ..harness import canon
-from ..models import Asset, Shot, Storyboard, jdump, jload
+from ..media import ffmpeg
+from ..models import Asset, Script, Shot, Storyboard, jdump, jload
 from . import registry
 
 # 分镜 prompt 必须是画面描述而非生成指令：指令式/参数式写法硬拦截，逼 LLM 改写
@@ -219,8 +220,39 @@ async def storyboard_get(ctx, args):
     if sb is None:
         return {"error": "项目还没有分镜"}
     shots = ctx.db.scalars(select(Shot).where(Shot.storyboard_id == sb.id).order_by(Shot.idx)).all()
-    return {"storyboard_id": sb.id, "version": sb.version, "status": sb.status,
-            "spec": jload(sb.spec_json), "shots": [_shot_summary(s) for s in shots]}
+    out = {"storyboard_id": sb.id, "version": sb.version, "status": sb.status,
+           "spec": jload(sb.spec_json), "shots": [_shot_summary(s) for s in shots]}
+    st = _scene_transitions(ctx, shots)
+    if st:
+        out["scene_transitions"] = st   # 剧本场末转场意图：剪辑师据此落场界缝（缺省硬切不列）
+    return out
+
+
+def _scene_transitions(ctx, shots) -> list:
+    """从最新剧本取场末拍 transition 意图，映射成剪辑 seams 口径（cut 硬切为缺省不列）。
+    end_beat_idx 供按 params.beat_idx 找到场末镜头；after_shot_idx 为该场最后一镜的 idx（缝位=其后）。"""
+    s = ctx.db.scalars(select(Script).where(Script.project_id == ctx.project.id)
+                       .order_by(Script.created_at.desc()).limit(1)).first()
+    if s is None:
+        return []
+    beats = (jload(s.content_json) or {}).get("beats") or []
+    out = []
+    for i, b in enumerate(beats):
+        nxt = beats[i + 1] if i + 1 < len(beats) else None
+        if nxt is not None and (nxt.get("scene") or "").strip() == (b.get("scene") or "").strip():
+            continue                                    # 场内拍：转场意图只看场末拍
+        t = b.get("transition") or "cut"
+        if t == "cut":
+            continue
+        last_shot = None
+        for sh in shots:
+            bi = jload(sh.params_json).get("beat_idx")
+            if isinstance(bi, int) and bi <= i:
+                last_shot = sh
+        out.append({"scene": (b.get("scene") or "").strip(), "end_beat_idx": i,
+                    "after_shot_idx": last_shot.idx if last_shot is not None else None,
+                    "transition": t, "effect": ffmpeg.SCRIPT_TRANSITION_EFFECT.get(t, "fade")})
+    return out
 
 
 async def prompt_optimize(ctx, args):

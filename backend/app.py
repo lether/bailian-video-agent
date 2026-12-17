@@ -993,6 +993,11 @@ def save_script_beats(script_id: str, body: ScriptBeatsIn):
                     mb[k] = v if isinstance(v, str) else ("" if v is None else str(v))
                     if isinstance(mb[k], str):
                         mb[k] = mb[k].strip()
+            if "transition" in nb:                      # 场末转场意图：白名单校验后合并（未传保留旧值）
+                if nb["transition"] not in ffmpeg.SCRIPT_TRANSITIONS:
+                    raise HTTPException(400, f"第 {i + 1} 拍 transition 非法: {nb['transition']}"
+                                             f"（可选 {'/'.join(ffmpeg.SCRIPT_TRANSITIONS)}）")
+                mb["transition"] = nb["transition"]
             if not (mb.get("action") or mb.get("dialogue_or_narration")):
                 raise HTTPException(400, f"第 {i + 1} 拍动作与台词不能同时为空")
             merged.append(mb)

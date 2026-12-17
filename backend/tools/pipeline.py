@@ -220,11 +220,24 @@ def _normalize_manifest(mf) -> dict:
     return out
 
 
+def _bad_transition(beats) -> str:
+    """场末转场意图白名单（与剪辑 seams 口径同源）：非法值报错让编剧自纠，缺省 cut 硬切。"""
+    for i, b in enumerate(beats):
+        t = b.get("transition")
+        if t is not None and t not in ffmpeg.SCRIPT_TRANSITIONS:
+            return (f"第 {i + 1} 拍 transition 非法: {t}"
+                    f"（可选 {'/'.join(ffmpeg.SCRIPT_TRANSITIONS)}，缺省 cut 硬切）")
+    return ""
+
+
 async def script_create(ctx, args):
     brief = ctx.db.get(Brief, args["brief_id"])
     if brief is None or brief.project_id != ctx.project.id:
         return {"error": f"简报不存在: {args['brief_id']}"}
     beats = args["beats"]
+    err = _bad_transition(beats)
+    if err:
+        return {"error": err}
     total = sum(b.get("duration_sec", 0) for b in beats)
     s = Script(project_id=ctx.project.id, brief_id=brief.id,
                content_json=jdump({"beats": beats, "manifest": _normalize_manifest(args.get("manifest")),
@@ -244,6 +257,9 @@ async def script_update(ctx, args):
     beats = args.get("beats") or []
     if not beats:
         return {"error": "beats 不能为空"}
+    err = _bad_transition(beats)
+    if err:
+        return {"error": err}
     c = jload(s.content_json)
     old = c.get("beats") or []
     old_beats = jdump(old)
@@ -476,6 +492,7 @@ registry.register(
     "script_create", "S2 剧本生成：按简报写场景节拍（scene/action/dialogue_or_narration/emotion/"
     "duration_sec/shot_hints）与资产清单 manifest（characters/scenes/props）。"
     "剧本密度：每拍 3-5 秒（上限 6 秒）、一拍一个动作或一句台词、一场多拍（至少 3 拍）；"
+    "场末拍可写 transition 转场意图（cut 硬切缺省 / dissolve 叠化 / fadeblack 黑场 / fadewhite 白场），页面靠右标记据此显示；"
     f"一场总时长 ≤{config.max_video_duration()} 秒（默认视频模型单次生成的最长时长），超长场拆成多个场；"
     "预计超过 30 拍时分批写（首批用本工具，后续 script_update mode=append）。草稿需用户确认。"
     "synopsis 直达模式（简报 synopsis=true）下可据概要简报直接产剧本，与概要一并确认。",
@@ -521,7 +538,8 @@ registry.register(
     "effect 为叠化类转场的样式：fade 叠化（缺省）/fadeblack 黑场/fadewhite 白场/wipeleft 左擦除/"
     "wiperight 右擦除/wipeup 上擦除/wipedown 下擦除/slideleft 左滑/slideright 右滑/slideup 上滑/"
     "slidedown 下滑/circleopen 圆形展开/zoomin 推近；"
-    "引用 review_continuity 裁决；叠化时长不得超过相邻两片段较短者）、每镜裁剪 trims（shot_idx/in_sec/out_sec）、"
+    "引用 review_continuity 裁决；剧本场末转场意图（storyboard_get 的 scene_transitions，含 after_shot_idx/effect）"
+    "应落到对应场界缝：transition=xfade + effect 照抄，除非接缝裁决另有要求；叠化时长不得超过相邻两片段较短者）、每镜裁剪 trims（shot_idx/in_sec/out_sec）、"
     "字幕 subtitles（start_sec/end_sec/text，成片时间线）、统一调色 color.preset、"
     "声音 audio（bgm_asset_id/jcut_sec 单条配乐，或 bgm_tracks=[{asset_id,start_sec,end_sec,volume,...}] 多条配乐叠加）。"
     "compose_video 的执行依据。",

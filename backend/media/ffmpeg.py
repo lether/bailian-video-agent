@@ -224,6 +224,10 @@ XFADE_EFFECTS = {
     "circleopen": "circleopen", "zoomin": "zoomin",
 }
 
+# 剧本场末转场意图（beat.transition，S2 页面靠右标记据此显示）→ 剪辑 seams 口径：cut 硬切，其余映射 xfade 样式
+SCRIPT_TRANSITIONS = ("cut", "dissolve", "fadeblack", "fadewhite")
+SCRIPT_TRANSITION_EFFECT = {"dissolve": "fade", "fadeblack": "fadeblack", "fadewhite": "fadewhite"}
+
 
 async def concat_plan(clips: list[dict], seams: list[dict], out: str | Path,
                       resolution: str = "720P", color_eq: str = "",

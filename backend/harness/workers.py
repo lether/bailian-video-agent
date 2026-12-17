@@ -116,6 +116,7 @@ WORKERS: dict[str, dict] = {
     "editor": {
         "title": "剪辑师（S8 剪辑合成）",
         "system": "你是剪辑师 Worker：读 reviewer 的接缝裁决（storyboard_get 的 continuity_review，逐字引用不盲改接缝）"
+                  "与剧本场末转场意图（storyboard_get 的 scene_transitions，落到对应场界缝，裁决另有要求时从裁决）"
                   "→ edit_plan_create（逐缝转场/裁剪/字幕/调色/声音）→ compose_video 传 edit_plan_id 合成；"
                   "合成后交接，由 Supervisor 派 reviewer 终检（S9 裁决归 reviewer）。",
         "tools": ["edit_plan_create", "compose_video", "fetch_video_frames",

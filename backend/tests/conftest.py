@@ -58,7 +58,7 @@ def fake_provider(monkeypatch):
         state["submit_calls"] += 1
         return {"provider_task_id": f"fake-{state['submit_calls']}", "urls": None}
 
-    async def fake_poll(kind, provider_task_id):
+    async def fake_poll(kind, provider_task_id, model_id=None):
         if state["poll_status"] == "SUCCEEDED":
             return {"status": "SUCCEEDED", "urls": ["https://fake.example/out.mp4"],
                     "error_code": None, "error_msg": None}

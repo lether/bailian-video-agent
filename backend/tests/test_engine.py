@@ -112,7 +112,7 @@ async def test_content_blocked_terminal(db, project, fake_provider, monkeypatch)
     fake_provider["poll_status"] = "FAILED"
     from backend.providers import generation
 
-    async def blocked_poll(kind, pid):
+    async def blocked_poll(kind, pid, model_id=None):
         return {"status": "FAILED", "urls": [],
                 "error_code": "DataInspectionFailed", "error_msg": "face detected"}
 

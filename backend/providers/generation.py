@@ -10,7 +10,7 @@ async def submit(kind: str, model_id: str, params: dict) -> dict:
 
     urls 非空表示同步协议已直接产出结果（如 qwen-image），无需轮询。
     params 结构：
-      video: {"input": {...}, "parameters": {...}}
+      video: {"input": {...}, "parameters": {...}}   # 万相口径；HappyWan 方言由 providers.video 翻译
       image: {"prompt": str, "ref_urls": [...], "parameters": {...}}
     """
     if kind == "video":
@@ -28,7 +28,7 @@ async def submit(kind: str, model_id: str, params: dict) -> dict:
     return {"provider_task_id": task_id, "urls": None}
 
 
-async def poll(kind: str, provider_task_id: str) -> dict:
+async def poll(kind: str, provider_task_id: str, model_id: str | None = None) -> dict:
     if kind == "video":
-        return await video.query_task(provider_task_id)
+        return await video.query_task(provider_task_id, model_id)   # 轮询域名须与提交域名一致
     return await image.query_task(provider_task_id)

@@ -9,7 +9,7 @@ const state = {
   mediaKind: "", assetQuery: "", storyDirty: false, storyBid: null, storyAdd: null, storyMeta: null,
   tl: null, refreshErrAt: 0, refreshRetry: null,
   storySel: 0, storyWork: null, storyTalk: {},
-  scriptDirty: false, scriptSid: null, scriptWork: null, scriptTalk: {}, boardEdit: null, promptEdit: null,
+  scriptDirty: false, scriptSid: null, scriptScenesWork: null, scriptTalk: {}, boardEdit: null, promptEdit: null,
   streamEl: null, streamRaw: "", mdTimer: null, ctx: null, lastTrace: null, gateEl: null, refreshTimer: null, workerEls: {},
 };
 resetTlState();   // 剪辑工作态（定义见剪辑段，函数声明已提升）
@@ -1146,27 +1146,91 @@ async function saveStory() {
   } catch (err) { toast(err.message, "err"); }
 }
 
-/* ---------- 剧本视图（S2 据故事改编）：全文可编辑 + 每场内联 AI 对话改稿 ---------- */
+/* ---------- 剧本视图（S2 据故事改编）：与故事版同一套版式——每场一个标题 + 一段纯文本正文，场内内联 AI 对话改稿 ---------- */
 const BEAT_TEXT_FIELDS = ["scene", "action", "speaker", "emotion", "dialogue_or_narration", "shot_hints"];
-/* 分场：场 = 场景标题相同的连续节拍。返回每拍的场序号/是否场首拍/起始秒，以及各场的首拍序号、拍数、结束秒与场名 */
+/* 分场：场 = 场景标题相同的连续节拍。返回各场 {name, from, size, start, end}（from=首拍序号，size=拍数，start/end=起止秒） */
 function scriptScenes(beats) {
-  const norm = (s) => String(s || "").trim();
-  const sceneOf = [], head = [], start = [], headIdx = [], size = [], end = [], name = [];
+  const out = [];
   let t = 0;
   beats.forEach((b, i) => {
-    const n = norm(b.scene);
-    if (i === 0 || n !== name[name.length - 1]) { sceneOf[i] = name.length; headIdx.push(i); size.push(0); name.push(n); }
-    else sceneOf[i] = sceneOf[i - 1];
-    const si = sceneOf[i];
-    head[i] = i === headIdx[si];
-    size[si] += 1;
-    start[i] = t; t += Number(b.duration_sec) || 0; end[si] = t;
+    const name = String(b.scene || "").trim();
+    const cur = out[out.length - 1];
+    if (!cur || cur.name !== name) out.push({ name, from: i, size: 1, start: t, end: 0 });
+    else cur.size += 1;
+    t += Number(b.duration_sec) || 0;
+    out[out.length - 1].end = t;
   });
-  return { sceneOf, head, start, headIdx, size, end, name, count: name.length };
+  return out;
 }
-/* 剧本输入区按内容定高：隐藏期间渲染量不到高度（scrollHeight=0），可见后补算 */
+/* shot_hints 统一成可读文本（数组用「；」连接）：界面与保存白名单都只认字符串 */
+function hintText(h) {
+  if (!h) return "";
+  if (Array.isArray(h)) return h.map((x) => (typeof x === "string" ? x : JSON.stringify(x))).join("；");
+  return typeof h === "string" ? h : JSON.stringify(h);
+}
+/* 拍 → 剧本纯文本（与阅读排版一致）：动作一行；台词行「角色（情绪）：台词」；
+   无台词时的情绪单独一行「（情绪）」；镜头提示逐行「镜头提示：…」。一场正文 = 各拍用空行分隔，一段一拍 */
+function beatText(b) {
+  const lines = [];
+  if (b.action) lines.push(String(b.action).replace(/\n\s*\n/g, "\n"));
+  if (b.dialogue_or_narration)
+    lines.push(`${b.speaker || "旁白"}${b.emotion ? `（${b.emotion}）` : ""}：${b.dialogue_or_narration}`);
+  else if (b.emotion) lines.push(`（${b.emotion}）`);
+  if (b.shot_hints) lines.push(...String(b.shot_hints).split("\n").map((x) => `镜头提示：${x}`));
+  return lines.join("\n");
+}
+const HINT_RE = /^镜头提示[:：]\s*(.*)$/;
+const DIALOGUE_RE = /^([^\s：:（）()，。！？、]{1,8})(?:[（(]([^（）()]*)[）)])?[：:]\s*(.*)$/;
+const EMOTION_RE = /^[（(]([^（）()]*)[）)]$/;
+const NEW_SPEAKER_RE = /^[\u4e00-\u9fff·]{1,4}$/;   // 生面孔说话人：最多 4 个汉字，带冒号的长动作句不算台词
+const NOT_SPEAKER = new Set(["字幕", "画面", "镜头", "声音", "音效", "屏幕", "手机", "电话", "广播"]);   // 这些是画面元素不是说话人
+/* 场次正文的一段 → 拍（可拆成多拍）。动作行起头，紧跟的首句台词并入同一拍（一拍最多一句台词）；
+   台词之后的动作行/下一句台词另起一拍；「（情绪）」与「镜头提示：」行归当前拍。
+   台词行的说话人须是已知角色（本剧出现过的说话人/资产清单角色/旁白）或不超过 4 个汉字的生面孔，
+   防止「墙上挂着牌子：禁止入内」这类动作被误判成台词。prev = 同位置的旧拍：新拍沿用其时长（缺省 4 秒） */
+function parseBeatLines(text, scene, prev, known) {
+  const out = [];
+  let cur = null;
+  const open = () => {
+    cur = { scene, action: "", speaker: "", emotion: "", dialogue_or_narration: "", shot_hints: "",
+            duration_sec: Number(prev && prev.duration_sec) || 4 };
+    out.push(cur);
+    return cur;
+  };
+  for (const raw of text.split("\n")) {
+    const line = raw.trim();
+    if (!line) continue;
+    let m = line.match(HINT_RE);
+    if (m) { const b = cur || open(); b.shot_hints += (b.shot_hints ? "\n" : "") + m[1]; continue; }
+    m = line.match(DIALOGUE_RE);
+    if (m && !NOT_SPEAKER.has(m[1]) && (known.has(m[1]) || NEW_SPEAKER_RE.test(m[1]))) {
+      const b = cur && !cur.dialogue_or_narration ? cur : open();
+      b.speaker = m[1]; b.emotion = m[2] || ""; b.dialogue_or_narration = m[3];
+      continue;
+    }
+    m = line.match(EMOTION_RE);
+    if (m && cur && !cur.dialogue_or_narration && !cur.emotion) { cur.emotion = m[1]; continue; }
+    const b = !cur || cur.dialogue_or_narration ? open() : cur;   // 动作行：接在台词后则另起一拍
+    b.action += (b.action ? "\n" : "") + line;
+  }
+  return out;
+}
+/* 场次正文 → 工作副本：没改动的段落逐字保留原拍（时长与其余字段不动）；改动过的段落按行解析，时长沿用同位置旧拍 */
+function applySceneText(sc, text, known) {
+  const used = new Set();
+  sc.beats = text.split(/\n[ \t]*\n/).map((p) => p.trim()).filter(Boolean).flatMap((p, j) => {
+    const k = sc.orig.findIndex((b, i) => !used.has(i) && beatText(b).trim() === p);
+    if (k >= 0) { used.add(k); return [{ ...sc.orig[k] }]; }
+    return parseBeatLines(p, sc.title.trim(), sc.orig[j], known);
+  });
+}
+/* 全剧工作副本（按场展开，场次标题回写到每拍 scene） */
+function scriptFlat() {
+  return (state.scriptScenesWork || []).flatMap((sc) => sc.beats.map((b) => ({ ...b, scene: sc.title.trim() || b.scene })));
+}
+/* 剧本正文输入区按内容定高：隐藏期间渲染量不到高度（scrollHeight=0），可见后补算 */
 function scriptFitText() {
-  document.querySelectorAll("#screenplay textarea.sp-in").forEach((ta) => {
+  document.querySelectorAll("#screenplay textarea.sp-text").forEach((ta) => {
     ta.style.height = "auto"; ta.style.height = ta.scrollHeight + "px";
   });
 }
@@ -1174,7 +1238,7 @@ function renderScript() {
   const tb = $("#script-toolbar"), sp = $("#screenplay");
   const s = state.script;
   if (!s) {
-    state.scriptDirty = false; state.scriptSid = null; state.scriptWork = null; state.scriptTalk = {};
+    state.scriptDirty = false; state.scriptSid = null; state.scriptScenesWork = null; state.scriptTalk = {};
     tb.innerHTML = `<span class="spacer"></span><span>S2 剧本 · 据故事改编或直接生成 · 确认后进入分镜</span>`;
     $("#script-toc").classList.add("hidden");
     sp.innerHTML = `<div class="view-empty"><span class="circ">✍</span><span class="t">暂无剧本</span>
@@ -1182,22 +1246,28 @@ function renderScript() {
     return;
   }
   if (state.scriptSid !== s.script_id) {
-    state.scriptSid = s.script_id; state.scriptDirty = false; state.scriptWork = null; state.scriptTalk = {};
+    state.scriptSid = s.script_id; state.scriptDirty = false; state.scriptScenesWork = null; state.scriptTalk = {};
   }
   const c = s.content || {};
-  // 工作副本：编辑先落 scriptWork；非脏时跟随服务器投影（shot_hints 统一成字符串供编辑）
+  // 工作副本按场组织（非脏时跟随服务器投影）：场 = 场景标题相同的连续节拍；
+  // 每场 {title, beats, orig, from, size, start, end}——orig 是渲染时的原始拍（未改动段落的逐字保留基准），
+  // from/size 是本场在库内的拍范围（内联 AI 改稿定位用）
   if (!state.scriptDirty) {
-    state.scriptWork = (c.beats || []).map((b) => ({ ...b,
-      shot_hints: typeof b.shot_hints === "string" ? b.shot_hints : (b.shot_hints ? JSON.stringify(b.shot_hints) : "") }));
+    const server = (c.beats || []).map((b) => ({ ...b, shot_hints: hintText(b.shot_hints) }));
+    state.scriptScenesWork = scriptScenes(server).map((x) => {
+      const orig = server.slice(x.from, x.from + x.size);
+      return { title: x.name, orig, beats: orig.map((b) => ({ ...b })),
+               from: x.from, size: x.size, start: x.start, end: x.end };
+    });
   }
-  const beats = state.scriptWork;
+  const scenes = state.scriptScenesWork, beats = scriptFlat();
   // 陈旧角标：剧本已确认但故事又回到草稿 → 提示重走确认链；故事改稿后剧本被标记 stale → 需修订后重新确认
   const storyStale = s.status === "confirmed" && state.brief && state.brief.status !== "confirmed";
   const scriptStale = !!c.stale;
   tb.innerHTML = `<span class="chip ${s.status === "confirmed" ? "ok" : ""}">剧本 ${s.status === "confirmed" ? "已确认" : "草稿"}</span>
     ${storyStale ? `<span class="chip warn">故事已改 · 剧本待更新</span>` : ""}
     ${scriptStale ? `<span class="chip warn" title="故事已改稿：本剧本据旧版故事改编，请修订后重新确认">故事已改稿 · 本剧本待修订</span>` : ""}
-    <span>${scriptScenes(beats).count} 场 · ${beats.length} 拍 · ${c.total_duration_sec || "?"}s</span><span class="spacer"></span>
+    <span>${scenes.length} 场 · ${beats.length} 拍 · ${c.total_duration_sec || "?"}s</span><span class="spacer"></span>
     <button class="gbtn" id="btn-save-script" ${state.scriptDirty ? "" : "disabled"}>💾 保存修改</button>
     <button class="gbtn" id="btn-ai-script">✦ AI 修改剧本</button>` +
     (s.status !== "confirmed" ? `<button class="gbtn pri" id="btn-confirm-script">✓ 确认剧本</button>` : "");
@@ -1217,101 +1287,99 @@ function markScriptDirty() {
   state.scriptDirty = true;
   $("#btn-save-script").disabled = false;
 }
+/* 资产清单 → 纯文本（只读）：角色/场景/道具逐条一行；未知键名也不隐藏 */
+const MF_LABELS = { characters: "角色", scenes: "场景", props: "道具" };
+const MF_FIELD_LABELS = { name: "姓名", appearance: "外观", look: "外观", description: "描述", desc: "描述",
+                          age: "年龄", gender: "性别", identity: "身份", lighting: "光照", tone: "色调", color: "色调", style: "风格" };
+function manifestText(mf) {
+  const lines = [];
+  for (const k of [...Object.keys(MF_LABELS), ...Object.keys(mf).filter((x) => !(x in MF_LABELS))]) {
+    const arr = mf[k];
+    if (!Array.isArray(arr) || !arr.length) continue;
+    const label = MF_LABELS[k] || k;
+    arr.forEach((x) => {
+      if (!x || typeof x !== "object") { lines.push(`${label}：${x}`); return; }
+      const name = x.name || x.title || "";
+      const detail = Object.entries(x).filter(([kk, v]) => !["name", "title"].includes(kk) && v)
+        .map(([kk, v]) => `${MF_FIELD_LABELS[kk] || kk}：${typeof v === "string" ? v : JSON.stringify(v)}`).join("；");
+      lines.push(`${label}：${name}${name && detail ? "——" : ""}${detail}`);
+    });
+  }
+  return lines.join("\n");
+}
+/* 一场 = 标题（场景名，可改）+ 纯文本正文（一段一拍）+ 场内 AI 改稿框：与故事章节同一套版式 */
+function scriptSceneHtml(sc, si) {
+  const talk = state.scriptTalk[si];
+  const dis = talk && talk.busy ? "disabled" : "";
+  return `<section class="story-chapter script-scene" data-scene="${si}" data-talk="${si}">
+    <div class="novel-top"><span class="ch-n">场景 ${si + 1}</span>
+      <span class="set-hint">${sc.beats.length} 拍 · ${sc.start}–${sc.end} 秒</span></div>
+    <input class="novel-title" value="${esc(sc.title)}" placeholder="场景：内/外 日/夜 地点">
+    <textarea class="novel-text sp-text" placeholder="动作描述&#10;角色（情绪）：台词&#10;镜头提示：……&#10;&#10;一段一拍，空行分隔；台词写作「角色（情绪）：台词」"></textarea>
+    <div class="ch-talk">
+      <div class="ct-thread">${talkThreadHtml(talk, "本场")}</div>
+      <div class="ct-compose">
+        <button class="ct-send" title="发送改稿诉求（Enter）" ${dis}>✦</button>
+        <input class="ct-input" placeholder="告诉 AI 怎么改本场（整场一起改），如：台词更口语化、第 3 拍加一个沉默的动作" value="${esc(talk ? talk.draft : "")}" ${dis}>
+      </div>
+    </div>
+  </section>`;
+}
 function renderScriptBody() {
   const sp = $("#screenplay"), s = state.script, c = s.content || {};
-  const beats = state.scriptWork;
   const keepScroll = $("#script-scroll").scrollTop;   // SSE 刷新重渲染不丢阅读位置
-  const sc = scriptScenes(beats);   // 一场多拍：场景标题相同的连续节拍归为一场
-  state.scriptScenes = sc;
-  const html = beats.map((beat, i) => {
-    const si = sc.sceneOf[i], isHead = sc.head[i];
-    // 场内改稿框放在该场最后一拍下面：一场多拍共用一个，AI 整场一起改
-    const hasTalk = i === beats.length - 1 || sc.head[i + 1];
-    const talk = hasTalk ? state.scriptTalk[si] : null;
-    const dis = talk && talk.busy ? "disabled" : "";
-    const range = isHead ? `${sc.start[i]}–${sc.end[si]}s` : `${sc.start[i]}s`;
-    return `<section class="script-beat${isHead ? "" : " cont"}" data-bi="${i}"${hasTalk ? ` data-talk="${si}"` : ""}>
-      <div class="slug${isHead ? "" : " cont"}" id="slug-${i}"><span class="slug-n">${isHead ? `场景 ${si + 1}` : `第 ${i - sc.headIdx[si] + 1} 拍`}</span>
-        <input class="sp-in sp-scene" value="${esc(beat.scene || "")}" placeholder="场景名">
-        <span class="slug-range">${range}</span></div>
-      <textarea class="sp-in sp-action" rows="1" placeholder="动作描述">${esc(beat.action || "")}</textarea>
-      <input class="sp-in sp-char" value="${esc(beat.speaker || "")}" placeholder="角色 / 旁白（无台词留空）">
-      <input class="sp-in sp-paren" value="${esc(beat.emotion || "")}" placeholder="（情绪提示，可空）">
-      <textarea class="sp-in sp-dial" rows="1" placeholder="台词 / 旁白（可空）">${esc(beat.dialogue_or_narration || "")}</textarea>
-      <textarea class="sp-in sp-hint" rows="1" placeholder="镜头提示（可空）">${esc(beat.shot_hints || "")}</textarea>
-      ${i < beats.length - 1 && sc.head[i + 1] ? `<div class="trans">切至：</div>` : ""}
-      ${hasTalk ? `<div class="ch-talk">
-        <div class="ct-thread">${talkThreadHtml(talk, "本场")}</div>
-        <div class="ct-compose">
-          <button class="ct-send" title="发送改稿诉求（Enter）" ${dis}>✦</button>
-          <input class="ct-input" placeholder="告诉 AI 怎么改本场（整场一起改），如：台词更口语化、第 3 拍加一个沉默的动作" value="${esc(talk ? talk.draft : "")}" ${dis}>
-        </div>
-      </div>` : ""}
-    </section>`;
-  }).join("");
-  const mf = c.manifest || {};
-  const mfItem = (x) => {
-    if (typeof x === "string") return esc(x);
-    const name = x.name || x.title || "";
-    const detail = Object.entries(x).filter(([k, v]) => !["name", "title"].includes(k) && v)
-      .map(([k, v]) => `${k}: ${typeof v === "string" ? v : JSON.stringify(v)}`).join("；");
-    return esc(name ? (detail ? `${name}（${detail}）` : name) : JSON.stringify(x));
-  };
-  const mfLine = (label, arr) => (arr && arr.length)
-    ? `<div><b>${label}</b>：${arr.map((x) => `<span class="ref">${mfItem(x)}</span>`).join(" ")}</div>` : "";
-  const mfKnown = { characters: "角色", scenes: "场景", props: "道具" };
-  let mfHtml = Object.entries(mfKnown).map(([k, lb]) => mfLine(lb, mf[k])).join("");
-  for (const [k, v] of Object.entries(mf)) {                 // 兜底：未知键名也不静默隐藏
-    if (!(k in mfKnown) && Array.isArray(v) && v.length) mfHtml += mfLine(esc(k), v);
-  }
-  // 资产清单置顶（剧本的“序章”：S3 定妆/场景/道具准备依据），场景连续长卷随后
-  sp.innerHTML = (mfHtml
-    ? `<section class="script-beat manifest" id="script-manifest"><div class="mf-title">资产清单 · S3 定妆 / 场景 / 道具准备依据</div>${mfHtml}</section>` : "") + html;
-  // 逐场绑定：文字直接改（落工作副本+脏标记），场内内联对话提案制改稿
-  const mfOffset = mfHtml ? 1 : 0;
-  beats.forEach((beat, i) => {
-    const sec = sp.querySelector(`.script-beat[data-bi="${i}"]`);
-    const si = sc.sceneOf[i], isHead = sc.head[i];
-    const bindField = (sel, key, after) => {
-      const el = sec.querySelector(sel);
-      const grow = () => { if (el.tagName === "TEXTAREA") { el.style.height = "auto"; el.style.height = el.scrollHeight + "px"; } };
-      grow();
-      el.addEventListener("input", () => {
-        beat[key] = el.value; markScriptDirty(); grow();
-        if (after) after(el.value);
-      });
-    };
-    sec.querySelector(".sp-scene").addEventListener("change", () => {
-      // 场景名决定分场：改了就按新分场重排（一场多拍的归并、目录、切至）
-      if (String(beat.scene || "").trim() !== sc.name[si]) renderScriptBody();
+  const scenes = state.scriptScenesWork;
+  const mfText = manifestText(c.manifest || {});
+  // 资产清单置顶作“序章”（只读），随后各场连续长卷：与故事版同一套版式（标题 + 纯文本正文）
+  sp.innerHTML = (mfText
+    ? `<section class="story-chapter story-settings script-manifest" id="script-manifest">
+    <div class="novel-top"><span class="ch-n">资产</span><span class="set-hint">S3 定妆 / 场景 / 道具的准备依据；要改设定请让 AI 改</span></div>
+    <div class="novel-title">资产清单</div>
+    <div class="sp-readonly">${esc(mfText)}</div>
+  </section>` : "") + scenes.map(scriptSceneHtml).join("");
+  // 段首台词行的说话人白名单：本剧出现过的说话人 + 资产清单角色 + 旁白（见 parseBeatLines）
+  const known = new Set(["旁白"]);
+  scenes.forEach((sc) => sc.orig.forEach((b) => { if (b.speaker) known.add(b.speaker); }));
+  ((c.manifest || {}).characters || []).forEach((x) => {
+    const n = typeof x === "string" ? x : (x && (x.name || x.title));
+    if (n) known.add(String(n));
+  });
+  scenes.forEach((sc, si) => {
+    const sec = sp.querySelector(`.script-scene[data-scene="${si}"]`);
+    // 场次标题：同场各拍的 scene 一起改，目录同步
+    const title = sec.querySelector(".novel-title"), ta = sec.querySelector(".sp-text");
+    ta.value = sc.beats.map(beatText).join("\n\n");
+    ta.style.height = "auto"; ta.style.height = ta.scrollHeight + "px";
+    title.addEventListener("input", () => {
+      sc.title = title.value; markScriptDirty();
+      const tt = $("#script-toc").querySelectorAll(".toc-t")[(mfText ? 1 : 0) + si];
+      if (tt) tt.textContent = title.value.trim() || `场景 ${si + 1}`;
     });
-    bindField(".sp-scene", "scene", (v) => {
-      if (!isHead) return;   // 目录按场列：同场后续拍改场景名，失焦重排后体现
-      const tt = $("#script-toc").querySelectorAll(".toc-t")[mfOffset + si];
-      if (tt) tt.textContent = v || `场景 ${si + 1}`;
+    // 正文：一段一拍（空行分隔），改动即时解析回工作副本
+    ta.addEventListener("input", () => {
+      applySceneText(sc, ta.value, known);
+      markScriptDirty();
+      ta.style.height = "auto"; ta.style.height = ta.scrollHeight + "px";
     });
-    bindField(".sp-action", "action");
-    bindField(".sp-char", "speaker");
-    bindField(".sp-paren", "emotion");
-    bindField(".sp-dial", "dialogue_or_narration");
-    bindField(".sp-hint", "shot_hints");
     // 场内内联对话：提案制（应用/弃用），应用后走保存白名单，确认流程不变
     const cinp = sec.querySelector(".ct-input");
-    if (!cinp) return;   // 改稿框只挂在该场最后一拍上
     const talk = state.scriptTalk[si] || (state.scriptTalk[si] = { msgs: [], busy: false, draft: "" });
     cinp.addEventListener("input", () => { talk.draft = cinp.value; });
     const submitTalk = async () => {
       const instruction = cinp.value.trim();
       if (!instruction || talk.busy) return;
-      const span = state.scriptScenes, from = span.headIdx[si], to = from + span.size[si];
+      // 改稿范围按库内场次定位（from/size 取自渲染时的服务器投影）；各拍文字用工作副本（含未保存编辑）
+      const from = sc.from, to = from + sc.size;
       talk.busy = true; talk.draft = "";
       talk.msgs.push({ role: "user", text: instruction });
       renderScriptTalk(si);
-      const working = beats.slice(from, to).map((b) => {
-        const o = {};
+      const working = [];
+      for (let j = 0; j < sc.size; j++) {
+        const b = sc.beats[j] || {}, o = {};
         for (const k of BEAT_TEXT_FIELDS) o[k] = b[k] || "";
-        return o;
-      });
+        o.scene = sc.title.trim() || o.scene;
+        working.push(o);
+      }
       const history = [];
       for (let j = 0; j < talk.msgs.length - 1; j++) {
         const m = talk.msgs[j], nx = talk.msgs[j + 1];
@@ -1319,8 +1387,8 @@ function renderScriptBody() {
       }
       try {
         const r = await jpost(`/api/scripts/${s.script_id}/beats/${from}/revise`, { instruction, count: to - from, beats: working, history });
-        talk.msgs.push({ role: "ai", beats: r.beats, title: (r.beats[0] || {}).scene || `场景 ${si + 1}`,
-                         text: r.beats.map(beatPreview).join("\n\n"), note: r.note, state: "pending" });
+        talk.msgs.push({ role: "ai", beats: r.beats, title: sc.title.trim() || `场景 ${si + 1}`,
+                         text: r.beats.map(beatText).join("\n\n"), note: r.note, state: "pending" });
       } catch (err) {
         talk.msgs.push({ role: "err", text: err.message });
       }
@@ -1336,29 +1404,16 @@ function renderScriptBody() {
   $("#script-scroll").scrollTop = keepScroll;
   // 左侧目录：资产清单居首，按场定位（一场多拍只列一场）；点击跳转 + 滚动同步高亮（mountToc）
   const tocItems = [], tocTargets = [];
-  if (mfHtml) { tocItems.push({ n: "00", t: "资产清单" }); tocTargets.push($("#script-manifest")); }
-  for (let k = 0; k < sc.count; k++) {
-    const h = sc.headIdx[k];
-    tocItems.push({ n: String(k + 1).padStart(2, "0"), t: beats[h].scene || `场景 ${k + 1}` });
-    tocTargets.push($(`#slug-${h}`));
-  }
-  mountToc($("#script-toc"), $("#script-scroll"), `目录 · ${sc.count} 场`, tocItems, tocTargets);
-}
-/* 提案卡预览：剧本格式纯文本（动作/角色/情绪/台词/镜头提示） */
-function beatPreview(b) {
-  const parts = [];
-  if (b.action) parts.push(b.action);
-  if (b.dialogue_or_narration) {
-    parts.push(b.speaker || "台词 / 旁白");
-    if (b.emotion) parts.push(`（${b.emotion}）`);
-    parts.push(b.dialogue_or_narration);
-  }
-  if (b.shot_hints) parts.push(`镜头提示：${b.shot_hints}`);
-  return parts.join("\n");
+  if (mfText) { tocItems.push({ n: "00", t: "资产清单" }); tocTargets.push($("#script-manifest")); }
+  scenes.forEach((sc, k) => {
+    tocItems.push({ n: String(k + 1).padStart(2, "0"), t: sc.title.trim() || `场景 ${k + 1}` });
+    tocTargets.push(sp.querySelector(`.script-scene[data-scene="${k}"]`));
+  });
+  mountToc($("#script-toc"), $("#script-scroll"), `目录 · ${scenes.length} 场`, tocItems, tocTargets);
 }
 function renderScriptTalk(si) {
-  // si 为场序号：改稿框挂在该场最后一拍的区块上
-  const sec = $("#screenplay").querySelector(`.script-beat[data-talk="${si}"]`);
+  // si 为场序号：改稿框挂在该场的区块上
+  const sec = $("#screenplay").querySelector(`.script-scene[data-talk="${si}"]`);
   if (!sec) return;
   const talk = state.scriptTalk[si];
   const thread = sec.querySelector(".ct-thread");
@@ -1369,9 +1424,9 @@ function renderScriptTalk(si) {
     b.onclick = () => {
       const m = talk.msgs[+b.dataset.mi];
       if (b.dataset.act === "apply") {
-        const from = state.scriptScenes.headIdx[si];   // 提案按场内顺序逐拍回填工作副本
+        const sc = state.scriptScenesWork[si];   // 提案按场内顺序逐拍回填工作副本
         (m.beats || []).forEach((nb, j) => {
-          const beat = state.scriptWork[from + j];
+          const beat = sc.beats[j];
           if (!beat) return;
           for (const k of BEAT_TEXT_FIELDS) beat[k] = nb[k] || "";
         });
@@ -1387,7 +1442,14 @@ function renderScriptTalk(si) {
 async function saveScript() {
   const s = state.script;
   if (!s) return;
-  const beats = (state.scriptWork || []).map((b) => {
+  // 一段一拍：直接编辑只改文字、不增删节拍（增删走场次下方的 AI 改稿），后端同样会拦
+  const scenes = state.scriptScenesWork || [];
+  const bad = scenes.find((sc) => sc.beats.length !== sc.size);
+  if (bad) {
+    toast(`场景 ${scenes.indexOf(bad) + 1} 的拍数由 ${bad.size} 变为 ${bad.beats.length}：直接编辑只改文字、不增删节拍（一段一拍，空行分隔）；要增删节拍请用该场下方的 AI 改稿`, "err");
+    return;
+  }
+  const beats = scriptFlat().map((b) => {
     const o = {};
     for (const k of BEAT_TEXT_FIELDS) o[k] = String(b[k] ?? "").trim();
     return o;
@@ -1486,7 +1548,7 @@ function renderPrompts() {
   box.querySelectorAll('[data-act="reopt"]').forEach((btn) => {
     const { sid, idx } = btn.dataset;
     btn.onclick = () => {
-      sendAgent(`请对镜 ${Number(idx) + 1}（shot_id=${sid}）执行 prompt_optimize：按万相官方公式（主体+场景+运动+美学控制+风格化，叠加景别/运镜）与 wan-video-prompting 自检清单优化，注入身份锁与参考图。`);
+      sendAgent(`请对镜 ${Number(idx) + 1}（shot_id=${sid}）执行 prompt_optimize：按官方提示词公式（主体+场景+运动+美学控制+风格化，叠加景别/运镜）与 wan-video-prompting 自检清单优化，注入身份锁与参考图。`);
     };
   });
   // 提示词常驻编辑框：聚焦期间锁重渲染，失焦/Cmd+Enter 保存，Esc 还原（与分镜描述直改同构）

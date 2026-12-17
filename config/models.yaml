@@ -5,8 +5,8 @@ defaults:
   reasoning_strong: qwen4-max    # 复杂规划
   fast: qwen3.8-flash            # 意图分类 / 轻量任务（压缩已改推理档）
   vision: qwen3.7-plus           # 视觉核查 / 拉片
-  video: wan3.0-video            # 视频生成-标准
-  video_fast: wan3.0-video-prime # 视频生成-快速档
+  video: happywan            # 视频生成-标准
+  video_fast: happywan-prime # 视频生成-快速档
   video_edit: wan2.7-videoedit   # 视频编辑
   image: qwen-image-3.0-pro      # 图像生成-精品
   image_draft: z-image-turbo     # 图像生成-草稿
@@ -28,9 +28,37 @@ models:
     context_window: 1048576
 
   # ---------- 视频生成（DashScope 异步任务） ----------
+  # HappyWan（万相新一代 All-in-One）：input.media[type/url] + parameters.reference_task_type；
+  # 只认业务空间专属域名（base: maas，需 BV_WORKSPACE_ID），2–45s、480/720/1080P、24fps、音轨可选。
+  happywan:
+    type: video
+    endpoint: video-generation
+    base: maas                 # {WorkspaceId}.{region}.maas.aliyuncs.com，不支持 dashscope 公共域名
+    dialect: happywan          # 请求体方言：media 数组 + reference_task_type（万相旧档为 img_url/ref_images_url）
+    capabilities: [t2v, i2v, r2v]
+    durations: [2, 45]
+    resolutions: [480P, 720P, 1080P]
+    ratio: "16:9"              # t2v 固定画幅防逐镜漂移；i2v/参考模式自动用 adaptive 跟随首帧/参考图
+    price_per_second_cents: {480P: 30, 720P: 60, 1080P: 120}
+    rpm: 300
+    flags: {audio: true, watermark: false}
+  happywan-prime:
+    type: video
+    endpoint: video-generation
+    base: maas
+    dialect: happywan
+    capabilities: [t2v, i2v, r2v]
+    durations: [2, 45]
+    resolutions: [480P, 720P, 1080P]   # prime 另支持 4K/HDR，产线未接入
+    ratio: "16:9"
+    price_per_second_cents: {480P: 45, 720P: 90, 1080P: 180}
+    rpm: 300
+    flags: {audio: true, watermark: false}
+  # 万相旧档：历史/在途任务与旧分镜仍指向这些 ID，保留注册以便续跑与记账（新任务默认走 HappyWan）
   wan3.0-video:
     type: video
     endpoint: video-generation   # /services/aigc/video-generation/video-synthesis
+    superseded_by: happywan      # 旧默认档自动继任（分镜建版时钉住的旧 ID 升级；用户显式指定 model 时仍尊重）
     capabilities: [t2v, i2v, r2v]
     durations: [2, 30]           # [min, max] 秒
     resolutions: [480P, 720P, 1080P]
@@ -40,6 +68,7 @@ models:
   wan3.0-video-prime:
     type: video
     endpoint: video-generation
+    superseded_by: happywan-prime
     capabilities: [t2v, i2v, r2v]
     durations: [2, 30]
     resolutions: [480P, 720P, 1080P]

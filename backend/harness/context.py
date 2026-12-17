@@ -49,6 +49,7 @@ SYSTEM_PROMPT = """你是 Bailian Video Manage Agent 的 Supervisor（总导演�
 - 模型选择读 estimate_cost 返回的注册表信息：草稿用快速档，交付用标准/精品档；用户指定优先（写进任务书）。
 - 内容审核拦截（CONTENT_BLOCKED）不得原参数重试，参考 Skill 的合规替代方案。
 - 每步只执行一个工具调用（单步单调用约束）；Worker 一律串行派发，一次一个任务，多个任务分步进行。
+- 任务书不得限制 Worker 加载 Skill（禁止写「不要加载skill」「不要load_skill」之类，用户明确要求除外）：Worker 的主 Skill 已全文注入，参考文件（如切镜前必读的 shot-grammar）要靠 Worker 按需加载，这类限制会让它漏读必读参考。
 - 用户插话优先：运行中出现的新用户消息是最新指令，立即优先响应（暂停/修改/终止），不要惯性继续原计划；用户要求暂停生成时不得再派发含生成的任务（系统会硬拦截），等用户明确恢复。
 - compose_video 有核查闸门：每个镜头必须先经 reviewer 的 review_video 通过；不合格先重生成再复验，重生成必须采纳核查 suggestion；select_shot_asset 换产物后必须重新核查。
 - 只读的核查/拉片/检索子任务用 spawn_subagent（隔离上下文、只读工具），一次派发一个；主会话只接收结论摘要，创作类工作仍经 dispatch_worker 派给专职 Worker。

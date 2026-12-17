@@ -31,7 +31,8 @@ registry.register(
     {"type": "object", "properties": {
         "role": {"type": "string", "enum": list(workers.WORKERS)},
         "task": {"type": "string",
-                 "description": "结构化任务书：目标阶段/引用工件完整 ID/用户最新要求原文（不要转述改写故事设定）"},
+                 "description": "结构化任务书：目标阶段/引用工件完整 ID/用户最新要求原文（不要转述改写故事设定）；"
+                             "不得限制 Worker 加载 Skill（主 Skill 已全文注入，参考文件由 Worker 按需加载；用户明确要求除外）"},
     }, "required": ["role", "task"]},
     dispatch_worker,
 )

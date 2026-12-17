@@ -152,7 +152,7 @@ async def test_submit_transient_error_requeues(db, project, fake_provider, monke
 
 async def test_tracked_task_survives_transient_poll_errors(db, project, monkeypatch):
     """已提交平台的任务遇瞬时异常保持跟踪（重试 5 次仍不通才判失败），不丢产物。"""
-    async def broken_poll(kind, provider_task_id):
+    async def broken_poll(kind, provider_task_id, model_id=None):
         raise RuntimeError("database is locked")
 
     monkeypatch.setattr(generation, "poll", broken_poll)

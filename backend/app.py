@@ -770,7 +770,7 @@ def list_storyboards(pid: str):
                 params = jload(s.params_json)
                 try:
                     est_total += config.estimate_video_cost_cents(
-                        params.get("model") or config.default_model("video"),
+                        config.current_model(params.get("model") or config.default_model("video")),
                         params.get("duration", 5), params.get("resolution", "720P"))
                 except Exception:
                     pass  # 模型下线等历史数据不阻断展示
@@ -1021,6 +1021,7 @@ _BEAT_REVISE_SYS = """你是剧本改稿编剧。只重写用户指定的当前�
 硬约束：
 - 角色姓名/外观/身份与已确认决策以故事圣经（canon）逐字块为准，禁止转述改写；
 - 与上一场结尾、下一场开头自然衔接（邻场摘录已提供），不得制造矛盾；
+- 剧本只写看得见的动作和听得见的台词，不写抒情句、比喻与心理描写；台词要有潜台词，不用对白交代剧情；
 - 本场时长预算（duration_sec）不变，台词量与时长匹配，不注水不删关键情节；
 - 保留本场核心事件与情绪弧光，只按修改诉求调整；剧本格式：动作段/角色名/情绪提示/台词/镜头提示。
 严格输出 JSON（不要 markdown 围栏）：{"beat": {"scene": "场景名", "action": "动作描述", "speaker": "角色名或旁白（无台词留空）", "emotion": "情绪提示（可空）", "dialogue_or_narration": "台词/旁白（可空）", "shot_hints": "镜头提示（可空）"}, "note": "一句话改动说明"}"""
@@ -1044,6 +1045,7 @@ _SCENE_REVISE_SYS = """你是剧本改稿编剧。只重写用户指定的当前
 硬约束：
 - 角色姓名/外观/身份与已确认决策以故事圣经（canon）逐字块为准，禁止转述改写；
 - 与上一场结尾、下一场开头自然衔接（邻场摘录已提供），不得制造矛盾；
+- 剧本只写看得见的动作和听得见的台词，不写抒情句、比喻与心理描写；台词要有潜台词，不用对白交代剧情；
 - 输出拍数与各拍 duration_sec 必须和输入完全一致（不增删拍、不改时长），本场总时长不变；台词量与时长匹配，不注水不删关键情节；
 - 每拍一个动作、最多一句台词一个说话人；保留本场核心事件与情绪弧光，只按修改诉求调整。
 严格输出 JSON（不要 markdown 围栏）：{"beats": [{"scene": "场景名", "action": "动作描述", "speaker": "角色名或旁白（无台词留空）", "emotion": "情绪提示（可空）", "dialogue_or_narration": "台词/旁白（可空）", "shot_hints": "镜头提示（可空）"}], "note": "一句话改动说明"}"""

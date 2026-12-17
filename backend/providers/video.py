@@ -18,23 +18,60 @@ _ENDPOINTS = {
 }
 
 
+def _base(model_id: str | None) -> str:
+    """调用域名按模型注册表选（HappyWan 走业务空间专属域名）；未配业务空间 ID 时给可自纠的明确报错。"""
+    if not model_id:
+        return config.API_BASE
+    try:
+        return config.api_base(model_id)
+    except ValueError as e:
+        raise ProviderError("INVALID", str(e), retryable=False) from None
+
+
 def _headers(input_dict: dict) -> dict:
     h = {
         "Authorization": f"Bearer {config.DASHSCOPE_API_KEY}",
         "Content-Type": "application/json",
         "X-DashScope-Async": "enable",
     }
-    if any(isinstance(v, str) and v.startswith("oss://") for v in input_dict.values()):
+    # 参考图是数组（ref_images_url），逐层展平后再判 oss://，否则 r2v 漏加解析头
+    vals = [x for v in input_dict.values() for x in (v if isinstance(v, list) else [v])]
+    if any(isinstance(v, str) and v.startswith("oss://") for v in vals):
         h["X-DashScope-OssResourceResolve"] = "enable"
     return h
+
+
+def _body(model_id: str, input_dict: dict, parameters: dict) -> dict:
+    """请求体方言翻译：工具层统一存万相口径（img_url/ref_images_url，前端素材面板与幂等键同源），
+    HappyWan 要 input.media[{type,url}] + parameters.reference_task_type，协议差异只在这里收敛。"""
+    m = config.get_model(model_id)
+    if m.get("dialect") != "happywan":
+        return {"model": model_id, "input": input_dict, "parameters": parameters}
+    inp: dict = {}
+    if input_dict.get("prompt"):
+        inp["prompt"] = input_dict["prompt"]
+    media, task_type = [], "auto"
+    if input_dict.get("img_url"):
+        # i2v：首帧严格作第一帧；首尾帧与参考素材互斥，故只发首帧（其余参考图不随请求发送）
+        media.append({"type": "first_frame", "url": input_dict["img_url"]})
+    elif input_dict.get("ref_images_url"):
+        # r2v：参考图按数组顺序对应提示词里的「图1/图2…」
+        media = [{"type": "reference_image", "url": u} for u in input_dict["ref_images_url"]]
+        task_type = "reference"
+    if media:
+        inp["media"] = media
+    p = {**parameters, "reference_task_type": task_type}
+    # 画幅：有输入素材时跟随素材（官方建议 adaptive），纯文生用注册表画幅，避免逐镜画幅漂移
+    p.setdefault("ratio", "adaptive" if media else m.get("ratio", "16:9"))
+    return {"model": model_id, "input": inp, "parameters": p}
 
 
 async def create_task(model_id: str, input_dict: dict, parameters: dict) -> str:
     m = config.get_model(model_id)
     path = _ENDPOINTS[m.get("endpoint", "video-generation")]
-    body = {"model": model_id, "input": input_dict, "parameters": parameters}
+    body = _body(model_id, input_dict, parameters)
     async with httpx.AsyncClient(timeout=60) as client:
-        resp = await client.post(f"{config.API_BASE}{path}", headers=_headers(input_dict), json=body)
+        resp = await client.post(f"{_base(model_id)}{path}", headers=_headers(input_dict), json=body)
     data = _parse(resp)
     task_id = (data.get("output") or {}).get("task_id")
     if not task_id:
@@ -42,16 +79,19 @@ async def create_task(model_id: str, input_dict: dict, parameters: dict) -> str:
     return task_id
 
 
-async def query_task(provider_task_id: str) -> dict:
+async def query_task(provider_task_id: str, model_id: str | None = None) -> dict:
     """返回 {"status": PENDING|RUNNING|SUCCEEDED|FAILED|UNKNOWN, "urls": [...], "error_code", "error_msg"}"""
     async with httpx.AsyncClient(timeout=30) as client:
         resp = await client.get(
-            f"{config.API_BASE}/tasks/{provider_task_id}",
+            f"{_base(model_id)}/tasks/{provider_task_id}",
             headers={"Authorization": f"Bearer {config.DASHSCOPE_API_KEY}"},
         )
     data = _parse(resp)
     out = data.get("output") or {}
     status = out.get("task_status", "UNKNOWN")
+    code = out.get("code") or data.get("code")
+    if status == "CANCELED":   # 平台侧已取消：按失败终态收尾，不空轮询到超时
+        status, code = "FAILED", code or "CANCELED"
     urls: list[str] = []
     if out.get("video_url"):
         urls.append(out["video_url"])
@@ -61,7 +101,7 @@ async def query_task(provider_task_id: str) -> dict:
     return {
         "status": status,
         "urls": urls,
-        "error_code": out.get("code") or data.get("code"),
+        "error_code": code,
         "error_msg": out.get("message") or data.get("message"),
     }
 

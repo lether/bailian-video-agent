@@ -676,3 +676,13 @@ async def test_review_report_tool(db, project, session):
     r = await registry.dispatch(db, session, _call("rr3", {
         "target_kind": "brief", "target_id": "nope", "verdict": "pass"}))
     assert "error" in r                                        # 对象不存在拦截
+
+
+def test_task_book_must_not_ban_skill_loading():
+    """任务书不得限制 Worker 加载 Skill：总导演曾自行写入「不要加载skill」，与分镜技能
+    「切镜前必读」的参考文件冲突（主 Skill 已全文注入，参考文件要靠 Worker 按需加载）。"""
+    from backend.harness import context
+    registry._ensure_loaded()
+    assert "不得限制 Worker 加载 Skill" in context.SYSTEM_PROMPT
+    task = registry._TOOLS["dispatch_worker"]["parameters"]["properties"]["task"]
+    assert "不得限制 Worker 加载 Skill" in task["description"]

@@ -156,6 +156,8 @@ async def generate_video(ctx, args):
         mode = "i2v"
         ref_ids = [fr["asset_id"]] + [r for r in ref_ids if r != fr["asset_id"]]
 
+    if not args.get("model"):
+        model = config.current_model(model)   # 旧默认档自动继任：分镜建版时钉住的 wan3.0 → happywan
     m = config.get_model(model)
     if m["type"] != "video":
         return {"error": f"{model} 不是视频模型"}
@@ -224,6 +226,9 @@ async def generate_video(ctx, args):
         shot.attempts = attempt + 1
         # 回写本镜实际使用的完整参考列表（显式 refs+锚点+衔接尾帧）：分镜/提示词引用列同源，避免只显示建版时的旧绑定
         shot.refs_json = jdump(list(dict.fromkeys(ref_ids)))
+        if sp.get("model") != model:      # 旧档继任后回写：分镜面板与报价跟实际生成同源
+            sp["model"] = model
+            shot.params_json = jdump(sp)
         ctx.db.flush()
     return {"task_id": tasks[0].id, "task_ids": [t.id for t in tasks], "status": tasks[0].status,
             "candidates": candidates, "est_cents": est_total, "est_yuan": round(est_total / 100, 2), "model": model,

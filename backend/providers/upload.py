@@ -20,9 +20,13 @@ async def upload_local(path: str | Path, model_id: str) -> str:
     path = Path(path)
     if not path.exists():
         raise ProviderError("INVALID", f"素材文件不存在: {path}", retryable=False)
+    try:
+        base = config.api_base(model_id)   # HappyWan 取上传 policy 也走业务空间专属域名
+    except ValueError as e:
+        raise ProviderError("INVALID", str(e), retryable=False) from None
     async with httpx.AsyncClient(timeout=120) as client:
         resp = await client.get(
-            f"{config.API_BASE}/uploads",
+            f"{base}/uploads",
             params={"action": "getPolicy", "model": model_id},
             headers={"Authorization": f"Bearer {config.DASHSCOPE_API_KEY}"},
         )

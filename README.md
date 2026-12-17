@@ -9,7 +9,7 @@
 | 能力 | 说明 |
 |---|---|
 | 🧩 九阶段产线 | 主题规划(brief) → 剧本(script) → 分镜 → 资产准备 → 提示词优化 → 逐镜生成 → 核查选片 → 剪辑(edit_plan) → 交付；工件落库 + 阶段硬闸门禁止跳阶段 |
-| 🎞️ 多模型生成 | 万相 wan3.0 文生视频 / 图生视频 / 参考生视频，wan2.7 视频编辑，千问图像生成 |
+| 🎞️ 多模型生成 | HappyWan（万相新一代）文生视频 / 图生视频（首帧/尾帧/首尾帧）/ 参考生视频，2–45s，wan2.7 视频编辑，千问图像生成 |
 | 💰 花费记录 | 逐笔记账：生成前写预估（含 10% 余量，仅作报价），归档后按单价表 × 实际规格记账，顶栏实时显示已花费金额（不设预算上限，不按金额拦截）；实际扣费以百炼账单为准 |
 | 🔁 幂等防重复扣费 | 相同生成请求命中同一任务，绝不重复提交计费 |
 | 📦 先落盘再确认 | 对抗百炼 24h/48h TTL：产物完成即下载归档，永久可访问 |
@@ -91,8 +91,8 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 
-# 配置 API Key（必填）后启动服务
-cp .env.example .env   # 编辑填入 DASHSCOPE_API_KEY=sk-xxx（百炼控制台获取）
+# 配置 API Key 与业务空间 ID（必填）后启动服务
+cp .env.example .env   # 填入 DASHSCOPE_API_KEY=sk-xxx 与 BV_WORKSPACE_ID（百炼控制台获取；HappyWan 只认业务空间专属域名）
 python -m uvicorn backend.app:app --port 8000
 ```
 

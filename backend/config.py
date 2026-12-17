@@ -32,6 +32,10 @@ _load_dotenv()
 DASHSCOPE_API_KEY = os.getenv("DASHSCOPE_API_KEY", "")
 LLM_BASE = os.getenv("BV_LLM_BASE", "https://dashscope.aliyuncs.com/compatible-mode/v1")
 API_BASE = os.getenv("BV_API_BASE", "https://dashscope.aliyuncs.com/api/v1")
+# HappyWan 系列只认业务空间专属域名（{WorkspaceId}.{region}.maas.aliyuncs.com），不支持 dashscope 公共域名；
+# 业务空间 ID 在百炼控制台「业务空间」页取，地域需与模型/API Key 一致（跨地域调用会失败）
+WORKSPACE_ID = os.getenv("BV_WORKSPACE_ID", "")
+MAAS_REGION = os.getenv("BV_MAAS_REGION", "cn-beijing")
 
 MAX_STEPS = int(os.getenv("BV_MAX_STEPS", "25"))          # 单轮工具调用步数上限
 HISTORY_WINDOW = 120                                      # 逐字保留的最近消息条数（滑出尾窗的旧消息必须经压缩进摘要，防静默遗忘）
@@ -79,6 +83,27 @@ def get_model(model_id: str) -> dict:
 
 def default_model(role: str) -> str:
     return registry()["defaults"][role]
+
+
+def current_model(model_id: str) -> str:
+    """旧档继任：分镜建版时钉住的旧默认模型升级到注册表 superseded_by 指向的新一代模型。
+
+    只在用户未显式指定 model 时调用；已提交/已归档的历史任务仍按原模型续跑与记账，不改写。
+    """
+    return get_model(model_id).get("superseded_by") or model_id
+
+
+def api_base(model_id: str) -> str:
+    """按注册表 base 字段选调用域名：maas=业务空间专属域名（HappyWan），缺省=DashScope 公共域名。
+
+    提交与轮询必须同一域名（任务号只在创建它的域名下可查）；素材上传取 policy 也走同一域名。
+    """
+    if get_model(model_id).get("base") == "maas":
+        if not WORKSPACE_ID:
+            raise ValueError(f"{model_id} 只支持业务空间专属域名：请配置 BV_WORKSPACE_ID"
+                             "（百炼控制台 → 业务空间 ID），地域不符时再设 BV_MAAS_REGION（默认 cn-beijing）")
+        return f"https://{WORKSPACE_ID}.{MAAS_REGION}.maas.aliyuncs.com/api/v1"
+    return API_BASE
 
 
 def estimate_video_cost_cents(model_id: str, duration: int, resolution: str) -> int:

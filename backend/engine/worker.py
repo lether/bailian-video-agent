@@ -212,7 +212,7 @@ class TaskEngine:
             self._notify(db, t)
             return
         try:
-            r = await generation.poll(t.kind, t.provider_task_id)
+            r = await generation.poll(t.kind, t.provider_task_id, t.model_id)
         except ProviderError as e:
             db.refresh(t)
             if t.status in TERMINAL:

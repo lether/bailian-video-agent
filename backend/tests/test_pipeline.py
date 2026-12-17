@@ -1118,6 +1118,21 @@ async def test_script_density_floor_and_patch(db, session, project):
     assert jload(db.get(Script, sid).content_json)["beats"][1] == dense[0]
 
 
+def test_screenwriting_visual_craft_contract():
+    """画面化工艺（消化自 screenplay-writer）多处一致：编剧提示词 / Skill / 自检轮都要带上，
+    不能只落在其中一处（只改 Skill 不改提示词 = 模型照样写成小说）。"""
+    from backend.harness import skills, workers
+    sys_prompt = workers.WORKERS["screenwriter"]["system"]
+    skill = skills.load("screenwriting-craft")
+    for text in (sys_prompt, skill):
+        assert "写剧本不是写小说" in text and "场景四问" in text
+    assert "心理描写" in sys_prompt and "潜台词" in sys_prompt
+    checklist = skills.load("screenwriting-craft", ref="references/review-checklist.md")
+    assert "画面化" in checklist and "场景四问" in checklist
+    assert "心理描写" in workers.SCRIPT_CRITIQUE_PROMPT
+    assert "场景四问" in workers.SCRIPT_CRITIQUE_PROMPT
+
+
 def test_script_density_contract():
     """剧本密度口径多层一致：每拍 3-5 秒（上限 6 秒）、一场多拍（不是一场一句话）写进
     工具描述 / 编剧提示词 / 自检轮 / Skill；工具层另有确定性检测兜底（不靠模型自觉）。"""

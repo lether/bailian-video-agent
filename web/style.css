@@ -96,35 +96,39 @@ svg { display: block }
 .script-toolbar .chip.ok { background: var(--lime-tint); color: var(--lime-ink) }
 .script-toolbar .chip.warn { background: #fdf0dc; color: #b7791f }
 .script-scroll { flex: 1; overflow-y: auto; padding: 44px 24px 80px }
-.screenplay { max-width: 760px; margin: 0 auto; color: #4b4b53; font-size: 15px; line-height: 1.9 }
-.screenplay .slug { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-weight: 700; color: var(--ink); margin: 34px 0 14px; background: var(--gray-bg); border-left: 3px solid var(--lime); border-radius: 6px; padding: 7px 12px; font-size: 14px; letter-spacing: .02em }
+/* 标准剧本排版（spec script 样张）：场景标题靠左加粗、动作段通栏、角色名/括号提示/台词居中收窄、转场靠右；
+   一场内动作与台词连续往下走，不加每拍标题条；等宽拉丁 + 宋体中文，贴近 Courier 剧本样张 */
+.screenplay { max-width: 760px; margin: 0 auto; color: #3f3f46; font-family: "Courier New", "Songti SC", "STSong", "Noto Serif SC", monospace; font-size: 15.5px; line-height: 1.95 }
 /* 可编辑剧本：输入控件透明化，保持剧本格式排版；聚焦时虚线下划线提示可改 */
 .sp-in { border: none; outline: none; background: transparent; font-family: inherit; font-size: inherit; color: inherit; line-height: inherit; letter-spacing: inherit; width: 100%; border-bottom: 1px dashed transparent; padding: 0 }
 .sp-in:focus { border-bottom-color: var(--dim) }
 .sp-in::placeholder { color: var(--faint); font-weight: 400; font-style: normal }
-textarea.sp-in { display: block; resize: none; overflow: hidden; min-height: 1.9em }
-.slug .slug-n { flex: none }
-.slug .sp-scene { flex: 1; min-width: 0; font-weight: 700 }
-.slug .slug-range { flex: none; font-weight: 400; font-size: 12px; color: var(--dim) }
-.sp-action { margin-bottom: 12px; color: #4b4b53 }
-.sp-char { text-align: center; margin: 20px 0 2px; color: #55555e; font-weight: 700; letter-spacing: .08em }
+textarea.sp-in { display: block; resize: none; overflow: hidden; min-height: 1.95em }
+.scene-meta { font-size: 11px; color: var(--dim); letter-spacing: .04em; margin-bottom: 4px; font-family: "Geist", "PingFang SC", "Noto Sans SC", system-ui, sans-serif }
+.sp-scene { font-weight: 700; font-size: 16.5px; letter-spacing: .05em; color: var(--ink); margin-bottom: 14px }
+.sp-action { margin-bottom: 10px }
+.sp-char { text-align: center; margin: 14px 0 2px; color: #3f3f46; font-weight: 700; letter-spacing: .12em }
 .sp-paren { text-align: center; font-style: italic; margin-bottom: 2px; color: var(--dim); font-size: 13.5px }
-.sp-dial { text-align: center; max-width: 76%; margin: 0 auto 14px; color: #4b4b53 }
-.sp-hint { font-style: italic; color: var(--dim); font-size: 13px; margin: 10px 0 4px }
-.screenplay .slug:first-child { margin-top: 0 }
-.screenplay .trans { text-align: right; margin: 18px 0; color: var(--dim); font-size: 13px; letter-spacing: .06em }
-.screenplay .ref { color: var(--lime-ink); background: var(--lime-tint); border-radius: 4px; padding: 0 4px; font-weight: 600; cursor: pointer }
-.screenplay .manifest { font-size: 13px }
-/* 连续长卷：资产清单置顶作“序章”，场景之间留白 + 细分隔线，滚动即翻场 */
-.script-beat + .script-beat { margin-top: 40px; padding-top: 34px; border-top: 1px solid var(--line2) }
-/* 一场多拍：同场的后续拍不重复场头，只留一行轻量拍标记；留白与分隔线只出现在场与场之间 */
-.script-beat.cont { margin-top: 26px; padding-top: 0; border-top: none }
-.screenplay .slug.cont { background: none; border-left: none; border-radius: 0; padding: 0; margin: 0 0 4px; font-weight: 400; font-size: 12.5px; color: var(--dim); letter-spacing: 0 }
-.slug.cont .sp-scene { font-weight: 400; font-size: 12.5px; color: var(--dim) }
+.sp-dial { text-align: center; max-width: 62%; margin: 0 auto 12px }
+.sp-hint { font-style: italic; color: var(--dim); font-size: 13px; margin: 8px 0 4px }
+/* 拍号：左缘极淡的小数字，供「第 N 拍」改稿指令定位，不占正文宽度 */
+.script-beat { position: relative }
+.sp-n { position: absolute; left: -22px; top: 2px; font-size: 10.5px; color: var(--faint); font-family: "Geist", system-ui, sans-serif; user-select: none }
+/* 补写入口：悬停该拍才显现；预留一行高度避免悬停时版面抖动，空台词/空镜头提示平时不占版面 */
+.sp-add { display: flex; justify-content: flex-end; gap: 14px; height: 18px; visibility: hidden }
+.script-beat:hover .sp-add, .script-beat:focus-within .sp-add { visibility: visible }
+.sp-addbtn { border: none; background: none; padding: 0; font-size: 11px; color: var(--dim); font-family: "Geist", "PingFang SC", "Noto Sans SC", system-ui, sans-serif }
+.sp-addbtn:hover { color: var(--ink) }
+.screenplay .trans { text-align: right; margin: 20px 0 6px; color: var(--dim); font-size: 13px; letter-spacing: .08em }
+/* 连续长卷：资产清单置顶作“序章”，场与场之间留白 + 细分隔线，滚动即翻场 */
+.script-scene { scroll-margin-top: 18px }
+.script-scene + .script-scene { margin-top: 48px; padding-top: 40px; border-top: 1px solid var(--line2) }
+.screenplay .manifest { font-size: 13px; font-family: "Geist", "PingFang SC", "Noto Sans SC", system-ui, sans-serif; margin-bottom: 44px; padding-bottom: 34px; border-bottom: 1px solid var(--line2) }
 .screenplay .manifest .mf-title { font-weight: 700; color: var(--ink); margin-bottom: 10px; font-size: 13.5px }
 .screenplay .manifest b { color: #7c7c85 }
 .screenplay .manifest div { margin-bottom: 6px }
-.screenplay .manifest .ref { display: inline-block; margin: 2px 4px 2px 0; line-height: 1.7 }
+.screenplay .manifest .ref { display: inline-block; margin: 2px 4px 2px 0; line-height: 1.7; color: var(--lime-ink); background: var(--lime-tint); border-radius: 4px; padding: 0 4px; font-weight: 600 }
+
 
 /* ===== 故事版（S1 文字故事 · 章节目录 + 编辑） ===== */
 .story-prose { color: #4b4b53; font-size: 15.5px; line-height: 2.05 }

@@ -10,7 +10,7 @@ import json
 from .. import config
 from ..harness import context, events, guardrails
 from ..harness.guardrails import TurnStopped
-from ..providers import llm
+from ..providers import errors, llm
 from . import registry
 
 # 只读/分析类工具子集：不含 generate_*/compose 等副作用与计费工具
@@ -50,6 +50,13 @@ async def spawn_subagent(ctx, args):
             events.emit(ctx.db, ctx.session.id, "worker_done",
                         {"role": "subagent", "steps": steps, "stopped": True})
             return {"summary": "用户已停止本轮：子代理中断。", "steps": steps, "stopped": True}
+        except Exception as e:
+            # 模型调用崩溃（内容审核拦截/网络/平台异常）：结构化收尾并闭合 worker 卡片（worker_done 带 error）。
+            # 旧实现只 catch TurnStopped，ProviderError 上抛后 worker 卡片永不封口，对话框一直卡。
+            err = errors.error_text(e)
+            events.emit(ctx.db, ctx.session.id, "worker_done",
+                        {"role": "subagent", "steps": steps, "error": err})
+            return {"summary": f"子代理模型调用失败：{err}", "steps": steps, "error": err}
         steps += 1
         context.track_usage(ctx.session, resp.get("usage"))
         if not resp["tool_calls"]:

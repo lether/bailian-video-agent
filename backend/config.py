@@ -50,6 +50,8 @@ MAX_CANDIDATES = 3                                        # 单次生成批量�
 SUBMIT_RETRY = 5                                          # 提交退避重试上限
 DOWNLOAD_RETRY = 3
 TASK_TIMEOUT_SEC = 30 * 60                                # 生成任务超时
+# 单次模型调用硬超时（看门狗）：流挂死（字节 trickle 不触发读超时）也能强制中断，防对话框无限卡顿
+LLM_CALL_DEADLINE_SEC = int(os.getenv("BV_LLM_CALL_DEADLINE_SEC", "600"))
 # 允许访问本服务的额外主机名（逗号分隔）。缺省只允许 IP 字面量/localhost（防 DNS 重绑定）；
 # 用局域网域名或反向代理域名访问时在此登记，例如 BV_ALLOWED_HOSTS=mymac.local
 ALLOWED_HOSTS = {h.strip().lower() for h in os.getenv("BV_ALLOWED_HOSTS", "").split(",") if h.strip()}

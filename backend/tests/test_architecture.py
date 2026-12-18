@@ -691,3 +691,18 @@ async def test_run_turn_running_falls_back_to_interrupt(db, session, monkeypatch
     assert loop._interrupts.get(session.id) and guardrails.is_paused(session.id)
     guardrails.clear_paused(session.id)
     loop._interrupts.pop(session.id, None)
+
+
+# ---- 内容审核拦截（HTTP 200 但 finish_reason 被滤网拦下）识别 ----
+
+def test_content_filter_finish_reason_raises():
+    """content_filter 类 finish_reason 招 CONTENT_BLOCKED（不可重试），正常 finish_reason 放行。
+
+    旧实现只判 length，content_filter 被当空回复静默吐掉——创作失败却不报错，对话框一直卡。
+    """
+    for fr in ("content_filter", "sensitive", "Content_Filter", "blocked"):
+        with pytest.raises(errors.ProviderError) as ei:
+            llm._check_finish_reason(fr)
+        assert ei.value.code == errors.CONTENT_BLOCKED and not ei.value.retryable
+    for fr in (None, "stop", "length", "tool_calls"):
+        llm._check_finish_reason(fr)   # 不抛错

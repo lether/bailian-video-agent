@@ -9,7 +9,7 @@ from typing import Awaitable, Callable, Optional
 import httpx
 
 from .. import config
-from .errors import ProviderError, error_text, from_response
+from .errors import CONTENT_BLOCKED, ProviderError, error_text, from_response, hint
 
 log = logging.getLogger("bv.llm")
 
@@ -18,6 +18,17 @@ TokenCallback = Optional[Callable[[str], Awaitable[None]]]
 RETRY_DELAY_SEC = 1.5   # 可重试异常（限流/网络抖动/5xx）重试一次前的退避
 # 读超时不重试：300 秒无响应多为服务端卡死，重试只会把卡死时间翻倍（连接超时仍重试）
 _NO_RETRY_TIMEOUTS = (httpx.ReadTimeout, httpx.WriteTimeout, httpx.PoolTimeout)
+# 内容审核拦截类 finish_reason：HTTP 200 但输出被滤网拦下（正文为空），不是正常完成。
+# 不识别会被当空回复静默吐掉，创作失败却不报错，对话框一直卡。
+_CONTENT_FILTER_REASONS = {"content_filter", "sensitive", "block", "blocked", "audit", "inspection"}
+
+
+def _check_finish_reason(fr):
+    """finish_reason 为内容审核拦截类时招 CONTENT_BLOCKED（不可重试），其余放行。"""
+    if fr and str(fr).lower() in _CONTENT_FILTER_REASONS:
+        raise ProviderError(CONTENT_BLOCKED,
+                            f"输出被平台内容审核拦截（finish_reason={fr}）。{hint(CONTENT_BLOCKED)}",
+                            retryable=False)
 
 
 def _headers() -> dict:
@@ -89,6 +100,7 @@ async def _request(client: httpx.AsyncClient, body: dict, stream: bool, on_text)
             for tc in (msg.get("tool_calls") or [])
         ]
         fr = choice.get("finish_reason")
+        _check_finish_reason(fr)
         return {"text": msg.get("content") or "", "tool_calls": calls,
                 "usage": data.get("usage") or {}, "finish_reason": fr, "truncated": fr == "length"}
 
@@ -132,6 +144,7 @@ async def _request(client: httpx.AsyncClient, body: dict, stream: bool, on_text)
                         slot["name"] += fn["name"]
                     if fn.get("arguments"):
                         slot["arguments"] += fn["arguments"]
+    _check_finish_reason(finish_reason)
     return {"text": "".join(text_parts), "tool_calls": [calls[i] for i in sorted(calls)],
             "usage": usage, "finish_reason": finish_reason, "truncated": finish_reason == "length"}
 

@@ -9,10 +9,13 @@ from __future__ import annotations
 
 import asyncio
 import re
+import time
 
 from sqlalchemy import select
 
+from .. import config
 from ..models import TERMINAL, Task
+from ..providers.errors import NETWORK, ProviderError
 
 # ---- 用户插话暂停态（进程内 + 会话表持久化）----
 # 暂停类指令确定性禁止新生成（不依赖模型自觉）；恢复类指令或闸口确认解除。
@@ -147,18 +150,25 @@ async def chat_guarded(session_id: str, call, pause_blocks: bool = False):
     on_token 只在模型吐字时才被回调；模型挂起不输出时，停止要等到读超时（300 秒）才生效。
     这里另起巡检任务盯旗标，触发即取消模型请求（连接随之关闭），收尾与流内停止走同一条路径。
     pause_blocks：运行中出现的暂停同样中断（Worker 插话让位用）；默认只响应停止。
+    另设硬超时看门狗（LLM_CALL_DEADLINE_SEC）：流挂死（字节 trickle 不触发读超时）也能强制中断，
+    超时抛 NETWORK 错误（可重试），由上层收尾报错，对话框不会无限卡顿。
     """
     if not session_id:
         return await call  # 无会话上下文（脚本/内部调用）：不受停止旗标约束
     task = asyncio.ensure_future(call)
-    hit = False
+    hit = ""  # "stop"=用户停止/暂停；"timeout"=硬超时看门狗
+    deadline = time.monotonic() + config.LLM_CALL_DEADLINE_SEC
 
     async def watch():
         nonlocal hit
         while True:
             await asyncio.sleep(STOP_POLL_SEC)
             if stop_requested(session_id) or (pause_blocks and is_paused(session_id)):
-                hit = True
+                hit = "stop"
+                task.cancel()
+                return
+            if time.monotonic() >= deadline:
+                hit = "timeout"
                 task.cancel()
                 return
 
@@ -166,8 +176,14 @@ async def chat_guarded(session_id: str, call, pause_blocks: bool = False):
     try:
         return await task
     except asyncio.CancelledError:
-        if hit and task.cancelled():
+        if hit == "stop" and task.cancelled():
             raise TurnStopped() from None  # 巡检取消的模型请求：按流内停止同一口径收尾
+        if hit == "timeout" and task.cancelled():
+            raise ProviderError(
+                NETWORK,
+                f"模型调用超过 {config.LLM_CALL_DEADLINE_SEC} 秒未返回（流挂死），已强制中断。"
+                "可说「继续」重试；若反复出现请检查网络或换模型。",
+                retryable=True) from None
         task.cancel()  # 外层任务被取消（服务关闭）：模型请求不遗留后台
         raise
     finally:

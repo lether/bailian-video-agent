@@ -61,17 +61,22 @@ def _finalize_stop(db, session, project, partial=()):
     progress.update(db, project, session)
 
 
-def _finalize_crash(db, session_id: str, exc: BaseException):
+def _finalize_crash(db, session_id: str, exc: BaseException, prior_status: str | None = None):
     """回合意外异常的统一收尾：回滚未完成事务，会话回空闲，报错与恢复方式落进消息。
 
     旧实现只兜住了模型调用失败：上下文构建 / 工具结果落库 / 压缩等环节抛错会让会话
     永久停在 running——前端按运行中渲染，新消息只会进插话队列，只能重启进程才能恢复。
+    prior_status：进入本回合前的状态。设置阶段异常时 running 尚未提交，rollback 会把它
+    回滚成原状态（idle），仅看 status!="running" 会误判为「已收尾」提前 return，
+    报错消息不落库、前端 busy 不解除。故同时认 prior_status：进入前非 running（本回合置的）必须收尾。
     """
     log.error("会话 %s 回合意外中断", session_id, exc_info=exc)
     db.rollback()
     session = db.get(Session, session_id)
-    if session is None or session.status != "running":
-        return  # 期间已按停止/闸口挂起收尾落库：不重复处理
+    if session is None:
+        return
+    if session.status != "running" and prior_status == "running":
+        return  # 进入前已是 running、现被外部置非 running（停止/闸口挂起收尾落库）：不重复处理
     guardrails.clear_stop(session_id)
     _interrupts.pop(session.id, None)  # 未消费的插话已落消息库（重建上下文可见），不遗留到下一轮
     session.status = "idle"
@@ -107,30 +112,31 @@ async def run_turn(db, session_id: str, user_text: str, system_event: bool = Fal
         if session.status == "awaiting_confirmation":
             raise RuntimeError("会话有待确认事项，请先调用确认接口")
     project = db.get(Project, session.project_id)
-    session.status = "running"
-    if not system_event:
-        _auto_wakes.pop(session_id, None)  # 真实用户发言重置唤醒计数
-        _cap_notified.discard(session_id)
-        _missed_wakes.pop(session_id, None)  # 用户已亲自介入：忙时错过的系统事件唤醒作废
-        guardrails.clear_stop(session_id)  # 新发言即新意图：解除上次停止旗标
-        guardrails.apply_user_intent(session_id, user_text)  # 暂停/恢复意图确定性生效
-        guardrails.sync_session_paused(session)  # 暂停态落库：重启后仍生效
-    if not pre_saved:
-        content = {"text": user_text}
-        if system_event:
-            content["system_event"] = True
-        _save_message(db, session_id, "user", content)
-        events.emit(db, session_id, "user_message", {"text": user_text, "system_event": system_event})
-    db.commit()  # 进入长 LLM await（压缩/推理）前释放写事务：pre_saved 路径无 emit，需显式提交
+    prior_status = session.status  # 进入本回合前的状态：崩溃兜底据此区分「本回合置 running」与「外部已收尾」
     try:
+        session.status = "running"
+        if not system_event:
+            _auto_wakes.pop(session_id, None)  # 真实用户发言重置唤醒计数
+            _cap_notified.discard(session_id)
+            _missed_wakes.pop(session_id, None)  # 用户已亲自介入：忙时错过的系统事件唤醒作废
+            guardrails.clear_stop(session_id)  # 新发言即新意图：解除上次停止旗标
+            guardrails.apply_user_intent(session_id, user_text)  # 暂停/恢复意图确定性生效
+            guardrails.sync_session_paused(session)  # 暂停态落库：重启后仍生效
+        if not pre_saved:
+            content = {"text": user_text}
+            if system_event:
+                content["system_event"] = True
+            _save_message(db, session_id, "user", content)
+            events.emit(db, session_id, "user_message", {"text": user_text, "system_event": system_event})
+        db.commit()  # 进入长 LLM await（压缩/推理）前释放写事务：pre_saved 路径无 emit，需显式提交
         await context.maybe_compress(db, session)
         messages = context.build(db, session, project)
         await _continue(db, session, project, messages)
     except TurnStopped:
         _finalize_stop(db, session, project)  # 开场压缩被停止中断：同样收尾，会话不卡在 running
     except Exception as e:
-        # 回合任意环节的意外异常（上下文构建/落库/压缩）：统一收尾，会话不卡在 running
-        _finalize_crash(db, session_id, e)
+        # 回合任意环节的意外异常（设置/上下文构建/落库/压缩）：统一收尾，会话不卡在 running
+        _finalize_crash(db, session_id, e, prior_status=prior_status)
 
 
 def schedule_auto_wake(session_id: str, text: str):

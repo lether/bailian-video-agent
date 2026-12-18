@@ -147,6 +147,62 @@ async def test_chat_guarded_outer_cancel(session):
     assert cancelled.is_set() and not guardrails.stop_requested(session.id)
 
 
+async def test_chat_guarded_hard_deadline(session, monkeypatch):
+    """硬超时看门狗：模型挂死（字节 trickle 不触发读超时）超 deadline 强制中断，
+    抛可重试 NETWORK 错误而非 TurnStopped，对话框不会无限卡顿。"""
+    from backend.providers.errors import NETWORK, ProviderError
+    monkeypatch.setattr(config, "LLM_CALL_DEADLINE_SEC", 0.3)
+
+    async def hang():
+        await asyncio.sleep(30)
+        return {"text": "不应返回", "tool_calls": [], "usage": {}}
+
+    with pytest.raises(ProviderError) as ei:
+        await asyncio.wait_for(guardrails.chat_guarded(session.id, hang()), 3)
+    assert ei.value.code == NETWORK and ei.value.retryable
+    assert not guardrails.stop_requested(session.id)   # 超时不是用户停止
+
+
+async def test_subagent_llm_error_seals_worker(db, project, session, monkeypatch):
+    """子代理模型调用崩溃（内容审核拦截/平台封禁）：结构化回传 error 并闭合 worker 卡片，
+    不再只 catch TurnStopped 导致 ProviderError 上抛、worker 卡片永不封口对话框一直卡。"""
+    from backend.models import Event
+    from backend.providers.errors import CONTENT_BLOCKED, ProviderError
+    from backend.tools import subagent
+    from backend.tools.registry import ToolContext
+
+    async def blocked_chat(messages, **kw):
+        raise ProviderError(CONTENT_BLOCKED, "内容审核拦截", retryable=False)
+
+    monkeypatch.setattr(llm, "chat", blocked_chat)
+    ctx = ToolContext(db=db, project=project, session=session)
+    r = await subagent.spawn_subagent(ctx, {"task": "核查多镜头"})
+    assert r.get("error") and "内容审核" in r["error"]
+    evs = db.scalars(select(Event).where(Event.session_id == session.id,
+                                         Event.type == "worker_done")).all()
+    payload = jload(evs[-1].payload_json)
+    assert payload["role"] == "subagent" and payload.get("error")   # worker 卡片已封口
+
+
+async def test_run_turn_setup_error_recovers(db, project, session, monkeypatch):
+    """置 running 后的设置代码（意图识别/落库）抛错：统一收尾回 idle，会话不永久卡在 running。"""
+    db.commit()                                      # 会话已持久化（真实流程创建会话即提交）
+
+    async def ok_chat(messages, **kw):
+        return {"text": "ok", "tool_calls": [], "usage": {}}
+
+    monkeypatch.setattr(llm, "chat", ok_chat)
+
+    def boom(*a, **k):
+        raise RuntimeError("设置阶段意外异常")
+
+    monkeypatch.setattr(guardrails, "apply_user_intent", boom)
+    await loop.run_turn(db, session.id, "写一个故事")
+    db.expire_all()                                  # 收尾经 rollback：刷新过期对象
+    assert db.get(Session, session.id).status == "idle"   # 不卡在 running
+    assert "系统异常" in jload(_msgs(db, session.id, "assistant")[-1].content_json)["text"]
+
+
 async def test_worker_yields_on_stop(db, project, session, monkeypatch):
     """Worker 子 Loop 步边界响应停止：不再调 LLM，结构化交回 stopped。"""
     async def no_chat(messages, **kw):

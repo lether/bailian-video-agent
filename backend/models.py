@@ -52,6 +52,7 @@ class Project(Base):
     policy_json: Mapped[str] = mapped_column(Text, default="{}")  # {"auto_mode": bool}
     progress_md: Mapped[str] = mapped_column(Text, default="")  # 项目级进度档案（跨会话续跑）
     canon_json: Mapped[str] = mapped_column(Text, default="{}")  # 故事圣经决策日志（防故事/角色偏移）
+    voices_json: Mapped[str] = mapped_column(Text, default="{}")  # {"角色名": 音频 asset_id} 角色固定音色（该角色出镜的镜头生成时自动附带）
     created_at: Mapped[float] = mapped_column(Float, default=_now)
 
 

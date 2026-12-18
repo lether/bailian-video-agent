@@ -1,0 +1,379 @@
+"""角色固定音色：声音样本绑到角色名后，该角色出镜的镜头生成时自动附带参考音频（官方 reference_audio）。
+
+口径：
+- 绑定是项目级的（Project.voices_json），不写回逐镜 audio_refs：换样本后重新生成即生效
+- 只借用音色：绑定句由系统追加，台词仍按分镜所写
+- 显式 audio_refs 在前（分镜已按数组顺序写好 @音频N），自动附带的音色样本排在其后
+- 官方接口规定首帧与参考音频互斥：普通首帧镜头改参考模式，首尾帧咬合镜头保持严格首帧、不附带音频
+"""
+from __future__ import annotations
+
+import base64
+import json
+from pathlib import Path
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import select
+
+from backend import config
+from backend.app import app
+from backend.harness import workers
+from backend.media import ffmpeg
+from backend.models import Asset, Project, Shot, Task, jdump, jload
+from backend.providers import upload, voice
+from backend.providers.errors import ProviderError
+from backend.tools import registry
+
+
+def _call(name, args, cid="c1"):
+    return {"id": cid, "name": name, "arguments": json.dumps(args, ensure_ascii=False)}
+
+
+async def _fake_resolve(monkeypatch):
+    """离线替身：素材 URL 解析不走 OSS 上传，直接返回本地 file:// URI。"""
+    async def fake_resolve(asset, model_id):
+        return Path(asset.path).as_uri()
+
+    monkeypatch.setattr(upload, "resolve_asset_url", fake_resolve)
+
+
+def _mk_asset(db, project, path, kind="audio", **meta):
+    a = Asset(project_id=project.id, kind=kind, source="upload", path=path, meta_json=jdump(meta))
+    db.add(a)
+    db.flush()
+    return a
+
+
+async def _bind(db, session, name, asset_id, cid="v"):
+    return await registry.dispatch(db, session, _call("voice_bind", {"character": name, "asset_id": asset_id}, cid))
+
+
+async def _gen(db, session, shot_id, cid="g", **extra):
+    r = await registry.dispatch(db, session, _call("generate_video", {"shot_id": shot_id, **extra}, cid))
+    assert "task_id" in r, r
+    return r, jload(db.get(Task, r["task_id"]).params_json)
+
+
+async def _storyboard(db, session, shots):
+    norm = []
+    for s in shots:
+        s = {"prompt": s} if isinstance(s, str) else dict(s)
+        s.setdefault("duration", 4)   # 总时长控制在单镜直出上限内，不触发长视频的阶段闸门
+        norm.append(s)
+    r = await registry.dispatch(db, session, _call("storyboard_create", {"shots": norm}))
+    assert "storyboard_id" in r, r
+    await registry.dispatch(db, session, _call("storyboard_confirm", {"storyboard_id": r["storyboard_id"]}, "c2"))
+    return r["shots"]
+
+
+async def test_voice_bind_validation_and_rebind(db, project, session):
+    img = _mk_asset(db, project, "/tmp/anchor.png", kind="image")
+    m4a = _mk_asset(db, project, "/tmp/voice.m4a", duration_sec=8.0)
+    short = _mk_asset(db, project, "/tmp/short.mp3", duration_sec=1.0)
+    voice = _mk_asset(db, project, "/tmp/voice.mp3", duration_sec=8.0)
+    assert "不是本项目音频素材" in (await _bind(db, session, "林小满", img.id, "v1"))["error"]
+    assert "mp3/wav" in (await _bind(db, session, "林小满", m4a.id, "v2"))["error"]
+    assert "2–45 秒" in (await _bind(db, session, "林小满", short.id, "v3"))["error"]
+    assert jload(project.voices_json) == {}   # 校验失败不落库
+
+    r = await _bind(db, session, "林小满", voice.id, "v4")
+    assert r["ok"] and r["voices"] == {"林小满": voice.id}
+    assert "voice_bind" in workers.SUPERVISOR_TOOLS                 # 用户在对话里说「固定她的音色」即可绑定
+    assert workers.snapshot(db, project)["voices"] == {"林小满": voice.id}
+    other = _mk_asset(db, project, "/tmp/voice-new.wav")
+    assert (await _bind(db, session, "林小满", other.id, "v5"))["voices"] == {"林小满": other.id}   # 换绑覆盖
+    r = await registry.dispatch(db, session, _call("voice_bind", {"character": "林小满"}, "v6"))
+    assert r["ok"] and r["voices"] == {}                            # 不传 asset_id 即解绑
+    r = await registry.dispatch(db, session, _call("voice_bind", {"character": "林小满"}, "v7"))
+    assert "没有绑定音色" in r["error"]
+
+
+async def test_voice_auto_attached_to_character_shots(db, project, session, monkeypatch):
+    await _fake_resolve(monkeypatch)
+    v1 = _mk_asset(db, project, "/tmp/liniao.mp3")
+    v2 = _mk_asset(db, project, "/tmp/mother.wav")
+    assert (await _bind(db, session, "林小满", v1.id, "v1"))["ok"]
+    assert (await _bind(db, session, "母亲", v2.id, "v2"))["ok"]
+    # 两镜以内是单镜直出模式（3 镜起走长视频产线，需先有剧本），两份分镜分开验证
+    shots = await _storyboard(db, session, [
+        {"prompt": "林小满低头搅动杯里的咖啡，抬眼轻声说：「我不饿。」"},
+        {"prompt": "空镜：雨点打在窗玻璃上，屋檐滴水。"},
+    ])
+    both = await _storyboard(db, session, [
+        {"prompt": "母亲把一碗热汤推到林小满面前，说：「多少喝一点。」林小满没有抬头。"},
+        {"prompt": "林小满望着窗外的雨。"},
+    ])
+    r, p = await _gen(db, session, shots[0]["shot_id"], "g1")
+    inp = p["input"]
+    assert len(inp["ref_audios_url"]) == 1                          # 该角色出镜的镜头自动附带其声音样本
+    assert "[声音参考] 林小满的说话音色参考@音频1，只借用音色" in inp["prompt"]
+    assert "台词按本镜所写" in inp["prompt"] and "warnings" not in r
+    assert p["audio_refs"] == [v1.id]
+
+    r, p = await _gen(db, session, both[0]["shot_id"], "g2")
+    inp = p["input"]
+    assert len(inp["ref_audios_url"]) == 2                          # 两个说话角色各带一段样本，按绑定顺序编号
+    assert "林小满的说话音色参考@音频1" in inp["prompt"]
+    assert "母亲的说话音色参考@音频2" in inp["prompt"]
+
+    r, p = await _gen(db, session, shots[1]["shot_id"], "g3")
+    assert "ref_audios_url" not in p["input"] and "[声音参考]" not in p["input"]["prompt"]   # 无绑定角色的镜头不带
+
+    # 绑定不写回逐镜 audio_refs（动态绑定）：换样本后重新生成即用新声音，且属于新的生成请求
+    assert jload(db.get(Shot, shots[0]["shot_id"]).audio_refs_json) == []
+    v3 = _mk_asset(db, project, "/tmp/liniao-new.mp3")
+    assert (await _bind(db, session, "林小满", v3.id, "v3"))["ok"]
+    r, p = await _gen(db, session, shots[0]["shot_id"], "g4")
+    assert r.get("deduplicated") is not True and p["audio_refs"] == [v3.id]
+
+
+async def test_explicit_audio_refs_number_before_voices(db, project, session, monkeypatch):
+    await _fake_resolve(monkeypatch)
+    bgm = _mk_asset(db, project, "/tmp/bgm.mp3")
+    voice = _mk_asset(db, project, "/tmp/voice.wav")
+    assert (await _bind(db, session, "林小满", voice.id, "v1"))["ok"]
+    shots = await _storyboard(db, session, [
+        {"prompt": "林小满说：「走吧。」", "audio_refs": [bgm.id]},     # 逐镜 audio_refs（台词复刻/音效/BGM）：分镜已写好 @音频1
+        {"prompt": "林小满说：「等你。」", "audio_refs": [voice.id]},   # 逐镜显式挂了同一段样本：不重复附带
+    ])
+    _, p = await _gen(db, session, shots[0]["shot_id"], "g1")
+    assert p["input"]["ref_audios_url"][0].endswith("bgm.mp3")
+    assert "林小满的说话音色参考@音频2" in p["input"]["prompt"]        # 显式在前，自动附带的编号排在其后
+    _, p = await _gen(db, session, shots[1]["shot_id"], "g2")
+    assert len(p["input"]["ref_audios_url"]) == 1 and "[声音参考]" not in p["input"]["prompt"]
+
+    # 不带分镜的直接生成：调用方传的音频参考同样排在前，已绑定音色的角色照常自动附带
+    r = await registry.dispatch(db, session, _call("generate_video", {
+        "prompt": "林小满说：「走吧。」", "audio_refs": [bgm.id]}, "g3"))
+    assert "task_id" in r, r
+    p = jload(db.get(Task, r["task_id"]).params_json)
+    assert len(p["input"]["ref_audios_url"]) == 2
+    assert "林小满的说话音色参考@音频2" in p["input"]["prompt"]
+
+
+async def test_first_frame_shot_with_voice_switches_to_reference(db, project, session, monkeypatch):
+    await _fake_resolve(monkeypatch)
+    first = _mk_asset(db, project, "/tmp/first.png", kind="image")
+    voice = _mk_asset(db, project, "/tmp/voice.mp3")
+    assert (await _bind(db, session, "林小满", voice.id, "v1"))["ok"]
+    shots = await _storyboard(db, session, [{"prompt": "林小满抬头望向镜头", "mode": "i2v", "refs": [first.id]}])
+    shot = db.get(Shot, shots[0]["shot_id"])
+    r, p = await _gen(db, session, shot.id, "g1")
+    inp = p["input"]
+    assert p["mode"] == "r2v" and "img_url" not in inp              # 首帧与参考音频互斥：首帧图改作图1
+    assert len(inp["ref_images_url"]) == 1 and len(inp["ref_audios_url"]) == 1
+    assert "林小满的说话音色参考@音频1" in inp["prompt"]             # 图片与音频分别编号（图1 / 音频1）
+    assert any("改为参考模式" in w for w in r["warnings"])
+    assert jload(shot.params_json)["mode"] == "r2v"                  # 回写：分镜面板与实际生成同源
+
+
+async def test_chained_shot_keeps_strict_first_frame(db, project, session, monkeypatch, tmp_path):
+    await _fake_resolve(monkeypatch)
+    await ffmpeg.run("-f", "lavfi", "-i", "testsrc2=size=320x240:rate=15:duration=1",
+                     "-pix_fmt", "yuv420p", str(tmp_path / "up.mp4"))
+    up = Asset(project_id=project.id, kind="video", source="generated", path=str(tmp_path / "up.mp4"))
+    db.add(up)
+    db.flush()
+    voice = _mk_asset(db, project, "/tmp/voice.mp3")
+    assert (await _bind(db, session, "林小满", voice.id, "v1"))["ok"]
+    shots = await _storyboard(db, session, ["林小满推开木门", "林小满回头说：「别跟来。」"])
+    s0, s1 = db.get(Shot, shots[0]["shot_id"]), db.get(Shot, shots[1]["shot_id"])
+    s0.chosen_asset_id, s0.status = up.id, "done"
+    db.flush()
+    r, p = await _gen(db, session, s1.id, "g1", chain_from_shot_id=s0.id)
+    assert p["mode"] == "i2v" and "img_url" in p["input"]           # 首尾帧咬合：严格首帧优先于音色
+    assert "ref_audios_url" not in p["input"] and "[声音参考]" not in p["input"]["prompt"]
+    assert any("首尾帧咬合" in w for w in r["warnings"])
+    assert jload(db.get(Shot, s1.id).params_json)["mode"] == "i2v"
+
+
+async def test_model_without_audio_reference_is_rejected(db, project, session, monkeypatch):
+    await _fake_resolve(monkeypatch)
+    voice = _mk_asset(db, project, "/tmp/voice.mp3")
+    assert (await _bind(db, session, "林小满", voice.id, "v1"))["ok"]
+    shots = await _storyboard(db, session, [{"prompt": "林小满说：「好。」"}])
+    shot_id = shots[0]["shot_id"]
+    r = await registry.dispatch(db, session,
+                                _call("generate_video", {"shot_id": shot_id, "model": "wan3.0-video"}))
+    assert "不支持音频参考" in r["error"] and "happywan" in r["error"]
+    assert db.scalars(select(Task).where(Task.shot_id == shot_id)).first() is None   # 提交前拦截，不产生任务
+    _, p = await _gen(db, session, shot_id, "g1")
+    assert len(p["input"]["ref_audios_url"]) == 1                   # 不指定旧档时默认走 HappyWan，正常附带
+
+
+# ================= 角色名 / 语音面板 REST / 百炼音色设计 =================
+class _Resp:
+    status_code = 200
+
+    def __init__(self, data):
+        self._data = data
+
+    def json(self):
+        return self._data
+
+
+def _patch_voice_post(monkeypatch, payload):
+    """离线替身：记录音色设计的请求 URL / 请求头 / 请求体，不打真实百炼 API。"""
+    calls = []
+
+    async def fake_post(self, url, headers=None, json=None):
+        calls.append((url, headers, json))
+        return _Resp(payload)
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
+    return calls
+
+
+def test_voice_design_registry():
+    """音色设计模型注册：目标模型取 Qwen-Audio-TTS 精品档、创建免费；不混入创作器的图像/视频清单。"""
+    m = config.get_model("voice-design")
+    assert m["type"] == "voice_design" and m["target_model"] == "qwen-audio-3.1-tts-plus"
+    assert m["price_per_voice_cents"] == 0
+    assert all(x["type"] in ("image", "video") for x in TestClient(app).get("/api/models").json()["models"])
+    assert voice.voice_prefix("3f2a9c1e-7b5d") == "bv3f2a9c1e" and voice.voice_prefix("") == "bv"
+
+
+async def test_voice_design_contract(monkeypatch):
+    """请求体按官方契约（voice-enrollment / create_voice / target_model / prefix），内联 Base64 试听音频解码为样本。"""
+    raw = b"RIFF-wav-bytes" * 400
+    ok = {"output": {"preview_audio": {"data": base64.b64encode(raw).decode(), "sample_rate": 24000,
+                                        "response_format": "wav"},
+                      "target_model": "qwen-audio-3.1-tts-plus", "voice_id": "qwen-audio-3.1-tts-plus-vd-bv1234abcd-x"},
+          "usage": {"count": 1}, "request_id": "r1"}
+    monkeypatch.setattr(config, "WORKSPACE_ID", "")
+    calls = _patch_voice_post(monkeypatch, ok)
+    r = await voice.design_voice(" 沉稳的中年男性，语速缓慢，音色低沉有磁性 ", None, "bv1234abcd")
+    url, headers, body = calls[0]
+    assert url == f"{config.API_BASE}/services/audio/tts/customization"   # 未配业务空间：回退公共域名
+    assert headers["Authorization"] == "Bearer sk-test-fake"
+    assert body["model"] == "voice-enrollment"
+    assert body["input"]["action"] == "create_voice"
+    assert body["input"]["target_model"] == "qwen-audio-3.1-tts-plus"
+    assert body["input"]["voice_prompt"] == "沉稳的中年男性，语速缓慢，音色低沉有磁性"
+    assert body["input"]["prefix"] == "bv1234abcd" and body["input"]["language_hints"] == ["zh"]
+    assert 15 <= len(body["input"]["preview_text"]) <= 120          # 默认试听台词落在参考音频时长内
+    assert body["parameters"] == {"sample_rate": 24000, "response_format": "wav"}
+    assert r["audio"] == raw and r["format"] == "wav" and r["voice_id"].endswith("-x")
+    # 配了业务空间：走专属域名；自定义试听台词原样透传
+    monkeypatch.setattr(config, "WORKSPACE_ID", "ws-1")
+    calls = _patch_voice_post(monkeypatch, ok)
+    await voice.design_voice("低沉的男声", " 这是留给夜晚的一小段声音，请慢慢听。 ")
+    assert calls[0][0] == "https://ws-1.cn-beijing.maas.aliyuncs.com/api/v1/services/audio/tts/customization"
+    assert calls[0][2]["input"]["preview_text"] == "这是留给夜晚的一小段声音，请慢慢听。"
+
+
+async def test_voice_design_errors(monkeypatch):
+    """平台错误码归一为 ProviderError；缺试听音频不算成功；参数在本地拦截不发请求。"""
+    calls = _patch_voice_post(monkeypatch, {"code": "InvalidParameter", "message": "voice_prompt invalid",
+                                            "request_id": "r"})
+    with pytest.raises(ProviderError) as ei:
+        await voice.design_voice("低沉的男声")
+    assert ei.value.code == "INVALID" and ei.value.retryable is False
+    _patch_voice_post(monkeypatch, {"output": {"voice_id": "v"}})   # 无 preview_audio：不能当成功
+    with pytest.raises(ProviderError):
+        await voice.design_voice("低沉的男声")
+    calls = _patch_voice_post(monkeypatch, {"output": {}})
+    for args in ((" ", None), ("低沉的男声", "太短"), ("低沉的男声", "字" * 121), ("音" * 501, None)):
+        with pytest.raises(ProviderError) as ei:
+            await voice.design_voice(*args)
+        assert ei.value.code == "INVALID"
+    assert calls == []
+
+
+def test_voice_rest_bind_and_character_name(db, project):
+    """素材面板·语音：库内样本绑定/解绑与对话工具同一套校验；角色名存素材元信息；删样本自动解绑。"""
+    client = TestClient(app)
+    db.add_all([
+        Asset(id="a-card", project_id=project.id, kind="image", source="generated", path="/tmp/card.png",
+              tags_json=jdump(["角色"]), description="栓伯"),
+        Asset(id="a-voice", project_id=project.id, kind="audio", source="upload", path="/tmp/voice.mp3",
+              meta_json=jdump({"duration_sec": 8.0})),
+        Asset(id="a-m4a", project_id=project.id, kind="audio", source="upload", path="/tmp/voice.m4a",
+              meta_json=jdump({"duration_sec": 8.0})),
+    ])
+    db.commit()                                   # REST 另开连接，先提交可见
+    pid, voices = project.id, f"/api/projects/{project.id}/voices"
+    assert client.post(voices, json={"character": " 栓伯 ", "asset_id": "a-m4a"}).status_code == 400   # m4a 不能作音色样本
+    assert client.post(voices, json={"character": " 栓伯 ", "asset_id": "a-voice"}).json()["voices"] == {"栓伯": "a-voice"}
+    assert client.post(voices, json={"character": "   ", "asset_id": "a-voice"}).status_code == 400
+    assert client.post("/api/projects/nope/voices", json={"character": "x", "asset_id": "a-voice"}).status_code == 404
+    assert client.get(f"/api/projects/{pid}/overview").json()["voices"] == {"栓伯": "a-voice"}
+    rows = {a["id"]: a for a in client.get(f"/api/projects/{pid}/assets").json()}
+    assert rows["a-voice"]["voice_ok"] is True and rows["a-m4a"]["voice_ok"] is False
+    assert "mp3/wav" in rows["a-m4a"]["voice_error"] and rows["a-card"]["voice_ok"] is False
+    assert client.post(voices, json={"character": "栓伯", "asset_id": None}).json()["voices"] == {}   # 不传样本即解绑
+    assert client.post(voices, json={"character": "栓伯"}).status_code == 400                    # 未绑定不能解绑
+    client.post(voices, json={"character": "栓伯", "asset_id": "a-voice"})
+    assert client.delete("/api/assets/a-voice").json()["ok"] is True
+    assert client.get(f"/api/projects/{pid}/overview").json()["voices"] == {}     # 样本被删，绑定同步解除
+
+    # 角色名：单独写/清，不传不改；列表透出
+    assert client.patch("/api/assets/a-card", json={"description": "改描述"}).status_code == 200
+    assert client.patch("/api/assets/a-card", json={"character": " 栓伯 "}).status_code == 200
+    rows = {a["id"]: a for a in client.get(f"/api/projects/{pid}/assets").json()}
+    assert rows["a-card"]["character"] == "栓伯" and rows["a-card"]["description"] == "改描述"
+    db.expire_all()
+    assert jload(db.get(Asset, "a-card").meta_json)["character"] == "栓伯"
+    assert client.patch("/api/assets/a-card", json={"character": ""}).status_code == 200
+    db.expire_all()
+    assert "character" not in jload(db.get(Asset, "a-card").meta_json)
+
+
+def _fake_design(monkeypatch, raw=b"RIFF" + b"\0" * 8192):
+    seen = {}
+
+    async def fake_design(voice_prompt, preview_text=None, prefix=None):
+        seen.update(prompt=voice_prompt, text=preview_text, prefix=prefix)
+        return {"audio": raw, "format": "wav", "sample_rate": 24000,
+                "voice_id": "qwen-audio-3.1-tts-plus-vd-bv1234abcd-x", "target_model": "qwen-audio-3.1-tts-plus"}
+
+    async def fake_probe(path):
+        return {"duration_sec": 6.5}
+
+    monkeypatch.setattr(voice, "design_voice", fake_design)
+    monkeypatch.setattr(ffmpeg, "probe_info", fake_probe)
+    return seen
+
+
+def test_voice_design_rest_saves_sample_and_binds(db, project, monkeypatch):
+    """生成音色：试听音频落库为音频素材并自动绑定（对话工具与面板共用同一入口）；平台报错不落库。"""
+    seen = _fake_design(monkeypatch)
+    client = TestClient(app)
+    db.commit()                                   # REST 另开连接，先提交可见
+    url = f"/api/projects/{project.id}/voices/design"
+    assert client.post(url, json={"character": " ", "voice_prompt": "低沉的男声"}).status_code == 400
+    assert client.post("/api/projects/nope/voices/design", json={"character": "x", "voice_prompt": "y"}).status_code == 404
+    r = client.post(url, json={"character": "栓伯", "voice_prompt": " 沉稳的中年男性，语速缓慢 ",
+                               "preview_text": "这是栓伯的声音，今天风很大。"})
+    assert r.status_code == 200, r.text
+    d = r.json()
+    assert d["ok"] is True and d["voices"] == {"栓伯": d["asset_id"]} and d["voice_id"].endswith("-x")
+    assert seen == {"prompt": " 沉稳的中年男性，语速缓慢 ", "text": "这是栓伯的声音，今天风很大。",
+                    "prefix": voice.voice_prefix(project.id)}
+    db.expire_all()
+    a = db.get(Asset, d["asset_id"])
+    meta = jload(a.meta_json)
+    assert a.kind == "audio" and a.source == "generated" and a.path.endswith(".wav") and Path(a.path).exists()
+    assert meta["character"] == "栓伯" and meta["duration_sec"] == 6.5 and meta["voice_id"] == d["voice_id"]
+    assert jload(db.get(Project, project.id).voices_json) == {"栓伯": a.id}
+
+    async def boom(*args, **kw):
+        raise ProviderError("NOT_OPENED", "模型服务未开通")
+
+    monkeypatch.setattr(voice, "design_voice", boom)
+    r = client.post(url, json={"character": "栓伯", "voice_prompt": "低沉的男声"})
+    assert r.status_code == 502 and "音色生成失败" in r.json()["detail"]
+    db.expire_all()
+    assert len(db.scalars(select(Asset).where(Asset.project_id == project.id)).all()) == 1   # 失败不落库
+
+
+async def test_voice_design_tool(db, project, session, monkeypatch):
+    """对话入口：用户说「给栓伯设计一个低沉的男声」→ 生成、入库、绑定一步完成（长视频模式 Supervisor 可直接调）。"""
+    _fake_design(monkeypatch)
+    r = await registry.dispatch(db, session, _call("voice_design", {"character": "栓伯", "voice_prompt": "低沉的男声"}))
+    assert r["ok"] and r["voices"] == {"栓伯": r["asset_id"]} and "试听音频" in r["note"]
+    assert "voice_design" in workers.SUPERVISOR_TOOLS
+    r = await registry.dispatch(db, session, _call("voice_design", {"character": " ", "voice_prompt": "低沉的男声"}, "v2"))
+    assert "角色名" in r["error"]

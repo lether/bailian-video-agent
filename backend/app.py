@@ -20,15 +20,18 @@ from sqlalchemy import func, select
 
 from . import config
 from .db import init_db, session_scope
-from .engine import archive
+from .engine import archive, voices
 from .engine.worker import engine
 from .harness import canon, context, events, guardrails, loop, pipeline, skills
 from .media import ffmpeg
 from .providers import llm
+from .providers.errors import ProviderError
 from .models import (
     Asset, Brief, EditPlan, Event, Ledger, Message, Project, Script, Session, Shot, Storyboard,
     Task, jdump, jload,
 )
+from .tools.assets import bind_preset_sample, design_voice_sample, fetch_preset_sample, save_voice_sample, set_voice
+from .tools.generation import audio_ref_error
 
 log = logging.getLogger("bv.api")
 
@@ -231,7 +234,8 @@ def overview(pid: str):
                 "tasks_total": len(tasks),
                 "tasks_active": sum(1 for t in tasks if t.status not in
                                     ("ARCHIVED", "FAILED", "CONTENT_BLOCKED", "TIMEOUT", "CANCELLED")),
-                "assets_total": len(assets)}
+                "assets_total": len(assets),
+                "voices": jload(p.voices_json, {})}   # 角色固定音色 {角色名: 声音样本 asset_id}
 
 
 # ---------- 会话 ----------
@@ -573,11 +577,16 @@ def list_assets(pid: str, kind: Optional[str] = None):
             meta = jload(a.meta_json, {})
             t = tasks.get(meta.get("task_id"))
             tp = jload(t.params_json, {}) if t is not None else {}
+            verr = audio_ref_error(a) if a.kind == "audio" else None   # 音频能否作角色音色样本（mp3/wav、2-45 秒）
             out.append({"asset_id": a.id, "id": a.id, "kind": a.kind, "source": a.source,
                         "description": a.description, "tags": jload(a.tags_json, []),
                         "has_thumb": bool(a.thumb_path),
                         "duration_sec": meta.get("duration_sec"),
                         "width": meta.get("width"), "height": meta.get("height"),
+                        "character": meta.get("character") or "",   # 角色卡名（音色按它绑定）
+                        "voice_name": meta.get("voice_name") or "",   # 预置音色名（「该角色的声音」列表展示来源）
+                        "voice_source": meta.get("voice_source") or ("design" if meta.get("voice_prompt") else ""),   # tts / design / upload
+                        "voice_ok": a.kind == "audio" and verr is None, "voice_error": verr,   # 面板「浏览语音」据此置灰
                         "edit_plan_id": meta.get("edit_plan_id"),
                         "prompt": tp.get("prompt") or (tp.get("input") or {}).get("prompt") or "",
                         "model": meta.get("model") or (t.model_id if t is not None else None),
@@ -606,11 +615,12 @@ def list_models():
 class AssetEditIn(BaseModel):
     description: Optional[str] = None
     tags: Optional[list] = None
+    character: Optional[str] = None   # 角色卡名（音色按角色名绑定）；传空串=清除，不传=不改
 
 
 @app.patch("/api/assets/{aid}")
 def edit_asset(aid: str, body: AssetEditIn):
-    """素材精修·编辑：描述/标签确定性白名单写（与 asset_tag 同口径）。"""
+    """素材精修·编辑：描述/标签/角色名确定性白名单写（与 asset_tag 同口径）。"""
     with session_scope() as db:
         a = db.get(Asset, aid)
         if a is None:
@@ -619,6 +629,14 @@ def edit_asset(aid: str, body: AssetEditIn):
             a.description = str(body.description).strip()
         if body.tags is not None:
             a.tags_json = jdump([str(t).strip() for t in body.tags if str(t).strip()])
+        if "character" in body.model_fields_set:
+            meta = jload(a.meta_json, {})
+            name = str(body.character or "").strip()[:30]
+            if name:
+                meta["character"] = name
+            else:
+                meta.pop("character", None)
+            a.meta_json = jdump(meta)
         return {"ok": True, "asset_id": a.id}
 
 
@@ -677,6 +695,12 @@ def delete_asset(aid: str):
                     Path(p).unlink(missing_ok=True)
                 except OSError:
                     pass
+        if a.kind == "audio":
+            # 被删音频若正被某角色用作音色样本：同步解绑，避免镜头生成时引用已不存在的样本
+            prj = db.get(Project, a.project_id)
+            voices = jload(prj.voices_json, {}) if prj is not None else {}
+            if aid in voices.values():
+                prj.voices_json = jdump({k: v for k, v in voices.items() if v != aid})
         db.delete(a)
         return {"ok": True, "asset_id": aid}
 
@@ -688,6 +712,161 @@ async def upload_asset(pid: str, file: UploadFile, description: str = ""):
             raise HTTPException(404, "项目不存在")
         a = await _save_upload(db, pid, file, description or f"上传: {file.filename}")
         return {"asset_id": a.id, "kind": a.kind}
+
+
+# ---------- 角色音色（素材面板·角色卡语音：库内选择 / 上传 / 百炼生成） ----------
+class VoiceBindIn(BaseModel):
+    character: str
+    asset_id: Optional[str] = None   # 声音样本（本项目音频素材）；不传即解除绑定
+
+
+@app.post("/api/projects/{pid}/voices")
+def bind_project_voice(pid: str, body: VoiceBindIn):
+    """把声音样本绑到角色名（与对话工具 voice_bind 同一套校验）；该角色出镜的镜头生成时自动附带样本。"""
+    with session_scope() as db:
+        p = db.get(Project, pid)
+        if p is None:
+            raise HTTPException(404, "项目不存在")
+        r = set_voice(db, p, body.character, body.asset_id)
+        if "error" in r:
+            raise HTTPException(400, r["error"])
+        return r
+
+
+class VoiceDesignIn(BaseModel):
+    character: str
+    voice_prompt: str   # 音色描述：性别 / 年龄 / 音调 / 语速 / 情感 / 特点
+    preview_text: Optional[str] = None   # 试听台词（这段音频即音色样本）
+
+
+@app.post("/api/projects/{pid}/voices/design")
+async def design_project_voice(pid: str, body: VoiceDesignIn):
+    """百炼音色设计：按描述生成专属音色（创建免费），试听音频入库并自动绑到角色名。"""
+    with session_scope() as db:
+        if db.get(Project, pid) is None:
+            raise HTTPException(404, "项目不存在")
+    try:
+        # 网络调用放在数据库会话之外：不持事务跨平台请求 await
+        name, r = await design_voice_sample(pid, body.character, body.voice_prompt, body.preview_text)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except ProviderError as e:
+        raise HTTPException(502, f"音色生成失败：{e.message}")
+    with session_scope() as db:
+        p = db.get(Project, pid)
+        if p is None:
+            raise HTTPException(404, "项目不存在")
+        out = await save_voice_sample(db, p, name, body.voice_prompt.strip(), r)
+    if not out.get("ok"):
+        raise HTTPException(400, f"音色已生成并入库（素材 {out['asset_id']}），但未能绑定：{out['error']}")
+    return out
+
+
+# ---------- 角色音色·「选择语音」弹窗（浏览百炼预置音色 / 试听 / 选为角色音色 / 上传声音样本） ----------
+@app.get("/api/voices/catalog")
+def voice_catalog():
+    """预置音色目录 + 筛选项（弹窗「浏览声音」的数据源；筛选在前端做）。"""
+    cat = voices.catalog()
+    keys = ("voice", "name", "g", "age", "age_bucket", "age_label", "langs", "accents", "trait", "scene")
+    return {"model": cat["model"], "languages": cat["languages"], "accents": cat["accents"],
+            "ages": cat["ages"], "voices": [{k: v[k] for k in keys} for v in cat["voices"]]}
+
+
+class VoicePreviewIn(BaseModel):
+    voice: str   # 预置音色 ID（如 longanyang）
+
+
+@app.post("/api/voices/preview")
+async def voice_preview(body: VoicePreviewIn):
+    """合成（或取缓存）某音色的试听样本，返回可直接播放的本地地址。"""
+    v = voices.find(body.voice)
+    if v is None:
+        raise HTTPException(400, f"预置音色里没有「{body.voice}」")
+    try:
+        _, fresh = await voices.ensure_sample(v)
+    except ProviderError as e:
+        raise HTTPException(502, f"试听合成失败：{e.message}")
+    return {"voice": v["voice"], "url": f"/api/voices/preview/{v['voice']}/file", "fresh": fresh}
+
+
+@app.get("/api/voices/preview/{voice}/file")
+def voice_preview_file(voice: str):
+    """试听样本文件：音色 ID 先对目录校验再拼路径（不直接拿路径参数读文件）。"""
+    if voices.find(voice) is None:
+        raise HTTPException(404, "预置音色不存在")
+    path = voices.sample_path(voice)
+    if not path.exists():
+        raise HTTPException(404, "试听尚未合成")
+    return FileResponse(path, media_type="audio/wav", headers={"Cache-Control": "max-age=86400"})
+
+
+class VoicePickIn(BaseModel):
+    character: str
+    voice: str   # 预置音色 ID
+
+
+@app.post("/api/projects/{pid}/voices/pick")
+async def pick_project_voice(pid: str, body: VoicePickIn):
+    """把预置音色设为角色音色：试听样本入库为声音样本并绑定（与 voice_bind 同一套校验）。"""
+    name = body.character.strip()
+    if not name:
+        raise HTTPException(400, "必须提供角色名（与剧本/分镜对该角色的称呼一致，才能匹配到它的镜头）")
+    with session_scope() as db:
+        if db.get(Project, pid) is None:
+            raise HTTPException(404, "项目不存在")
+    try:
+        # 合成放在数据库会话之外：不持事务跨平台请求 await
+        v = await fetch_preset_sample(body.voice)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except ProviderError as e:
+        raise HTTPException(502, f"语音合成失败：{e.message}")
+    with session_scope() as db:
+        p = db.get(Project, pid)
+        if p is None:
+            raise HTTPException(404, "项目不存在")
+        out = await bind_preset_sample(db, p, name, v)
+    if not out.get("ok"):
+        raise HTTPException(400, f"音色样本已入库（素材 {out['asset_id']}），但未能绑定：{out['error']}")
+    return out
+
+
+async def _m4a_to_wav(a: Asset):
+    """m4a → wav：视频模型的音频参考只认 mp3/wav。转码失败则清掉原文件并报错。"""
+    src, dest = Path(a.path), Path(a.path).with_suffix(".wav")
+    try:
+        await ffmpeg.run("-i", str(src), "-vn", "-acodec", "pcm_s16le", str(dest))
+    except (RuntimeError, OSError) as e:
+        src.unlink(missing_ok=True)
+        raise HTTPException(400, f"音频转码失败：{e}")
+    src.unlink(missing_ok=True)
+    a.path = str(dest)
+    try:
+        a.meta_json = jdump({**jload(a.meta_json, {}), **await ffmpeg.probe_info(dest)})
+    except Exception:
+        pass
+
+
+@app.post("/api/projects/{pid}/voices/upload")
+async def upload_project_voice(pid: str, file: UploadFile, character: str = Form("")):
+    """上传声音样本并设为角色音色：m4a 自动转 wav；不合格的样本（mp3/wav、2–45 秒）不入库。"""
+    name = character.strip()
+    if not name:
+        raise HTTPException(400, "必须提供角色名（与剧本/分镜对该角色的称呼一致，才能匹配到它的镜头）")
+    with session_scope() as db:
+        p = db.get(Project, pid)
+        if p is None:
+            raise HTTPException(404, "项目不存在")
+        a = await _save_upload(db, pid, file, f"声音样本·{name}｜{file.filename}")
+        if Path(a.path).suffix.lower() == ".m4a":
+            await _m4a_to_wav(a)
+        a.meta_json = jdump({**jload(a.meta_json, {}), "character": name, "voice_source": "upload"})
+        err = audio_ref_error(a)
+        if err:
+            # 样本不合要求：删文件并回滚入库（事务随异常回滚），不留半成品
+            Path(a.path).unlink(missing_ok=True)
+            raise HTTPException(400, err)
+        return set_voice(db, p, name, a.id)
 
 
 @app.get("/api/assets/{aid}/file")

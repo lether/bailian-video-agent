@@ -5,7 +5,7 @@
 const $ = (s) => document.querySelector(s);
 const state = {
   pid: null, sid: null, es: null, busy: false, paused: false, attachments: [],
-  assets: [], sb: null, brief: null, script: null, editPlan: null, stage: null, policy: {}, tasks: [],
+  assets: [], sb: null, brief: null, script: null, editPlan: null, stage: null, policy: {}, tasks: [], voices: {},
   mediaKind: "", assetQuery: "", storyDirty: false, storyBid: null, storyAdd: null, storyMeta: null,
   tl: null, refreshErrAt: 0, refreshRetry: null,
   storySel: 0, storyWork: null, storyTalk: {},
@@ -296,6 +296,7 @@ async function renderHistory() {
       }
       const isErr = /"error"/.test(m.content || "");
       traceStep(tr, `${isErr ? "✖" : "✔"} ${esc(m.name)} <span>${esc((m.content || "").slice(0, 110))}</span>`, isErr ? "err" : "ok");
+      voiceResultCard(tr, m.name, m.content);
     }
   }
   if (!msgs.length) addSys("给一个创意种子开始，例如：做一个 30 秒汽车短片，电影感，重低音卡点");
@@ -356,7 +357,23 @@ const ARTIFACT_TOOLS = new Set([
   "storyboard_create", "storyboard_update", "storyboard_confirm",
   "select_shot_asset", "review_video", "review_continuity", "edit_plan_create",
   "compose_video", "asset_tag", "generate_video", "generate_image",
+  "voice_design", "voice_pick", "voice_bind",   // 对话里定了音色：工作台各视图随之刷新
 ]);
+/* 对话里生成/选用/更换了音色：执行轨迹默认折叠、里面只有一段 JSON，听声音的入口单独给一条试听按钮。
+   工具结果可能被后端截断（事件只带前 500 字符），所以用正则取 asset_id，不整段 JSON.parse */
+const VOICE_TOOLS = new Set(["voice_design", "voice_pick", "voice_bind"]);
+function voiceResultCard(tr, name, content) {
+  const s = String(content || "");
+  const id = /"asset_id"\s*:\s*"([0-9a-f]{8,})"/.exec(s);
+  if (!tr || !VOICE_TOOLS.has(name) || !id || /"error"/.test(s)) return;
+  const who = /"character"\s*:\s*"([^"]+)"/.exec(s);
+  const label = `▶ 试听「${who ? who[1] : "角色"}」的音色`;
+  const el = document.createElement("div");
+  el.className = "voice-note";
+  el.innerHTML = `<button class="gbtn pri vchip" data-vchip="${id[1]}" data-label="${esc(label)}">${esc(label)}</button>`;
+  el.querySelector("[data-vchip]").onclick = (e) => { e.stopPropagation(); toggleAdAudio(id[1], e.currentTarget); };
+  tr.after(el);
+}
 
 /* Worker 轨迹：dispatch_worker 内层子 Loop 的嵌套投影（worker_start/step/done） */
 const WORKER_NAMES = {
@@ -435,6 +452,7 @@ function connectSSE() {
     const isErr = typeof d.result === "string" ? d.result.includes('"error"') : !!(d.result && d.result.error);
     const preview = typeof d.result === "string" ? d.result : JSON.stringify(d.result);
     if (tr) traceStep(tr, `${isErr ? "✖" : "✔"} ${esc(d.name)} <span>${esc(String(preview).slice(0, 110))}</span>`, isErr ? "err" : "ok");
+    if (tr) voiceResultCard(tr, d.name, String(preview));
     if (ARTIFACT_TOOLS.has(d.name)) scheduleRefresh();
   });
   es.addEventListener("message_done", (e) => {
@@ -773,7 +791,7 @@ async function refreshWorkspace() {
   const [stage, brief, script, sbs, plan, assets, ov, tasks] = data;
   state.stage = stage; state.brief = brief; state.script = script;
   state.sb = sbs[0] || null; state.editPlan = plan; state.assets = assets;
-  state.tasks = tasks; state.policy = ov.policy || {};
+  state.tasks = tasks; state.policy = ov.policy || {}; state.voices = ov.voices || {};
   // 逐视图隔离：单个视图渲染抛错不得中断其余视图更新
   const failed = [];
   const views = [["花费", () => renderBudget(ov)], ["故事", renderStory], ["剧本", renderScript],
@@ -1616,6 +1634,17 @@ async function savePromptDesc(i, el) {
 
 /* ---------- 素材视图（S3 设定资产） ---------- */
 const tagHit = (a, re) => (a.tags || []).some((t) => re.test(t));
+/* 剧本资产清单里的名字（字符串或 {name} 对象） */
+const manifestNames = (key) => {
+  const mf = (state.script && state.script.content && state.script.content.manifest) || {};
+  return (Array.isArray(mf[key]) ? mf[key] : []).map((x) => (typeof x === "string" ? x : (x && x.name) || "")).filter(Boolean);
+};
+const hitName = (a, list) => {
+  const text = `${a.description || ""} ${(a.tags || []).join(" ")}`;
+  return list.some((n) => text.includes(n));
+};
+/* 是否属于「角色」：素材视图的角色分组与角色卡语音区块共用同一判定 */
+const inCharacterGroup = (a) => hitName(a, manifestNames("characters")) || tagHit(a, /角色|character|定妆/i);
 function renderAssets() {
   const box = $("#asset-sections");
   const q = state.assetQuery.toLowerCase();
@@ -1623,17 +1652,11 @@ function renderAssets() {
     .filter((a) => !q || `${a.description} ${(a.tags || []).join(" ")}`.toLowerCase().includes(q));
   // 分组事实源：剧本 manifest 名字匹配优先，anchors 标记设定锚点，自由 tags 兜底
   const spec = (state.sb && state.sb.spec) || {};
-  const mf = (state.script && state.script.content && state.script.content.manifest) || {};
-  const names = (arr) => (arr || []).map((x) => (typeof x === "string" ? x : (x && x.name) || "")).filter(Boolean);
-  const hitName = (a, list) => {
-    const text = `${a.description || ""} ${(a.tags || []).join(" ")}`;
-    return list.some((n) => text.includes(n));
-  };
   const anchorIds = new Set(spec.anchors || []);
-  const chars = images.filter((a) => hitName(a, names(mf.characters)) || tagHit(a, /角色|character|定妆/i));
-  const scenes = images.filter((a) => !chars.includes(a) && (hitName(a, names(mf.scenes)) || tagHit(a, /场景|地点|scene/i)));
+  const chars = images.filter((a) => inCharacterGroup(a));
+  const scenes = images.filter((a) => !chars.includes(a) && (hitName(a, manifestNames("scenes")) || tagHit(a, /场景|地点|scene/i)));
   const props = images.filter((a) => !chars.includes(a) && !scenes.includes(a)
-    && (hitName(a, names(mf.props)) || tagHit(a, /道具|prop|商品/i)));
+    && (hitName(a, manifestNames("props")) || tagHit(a, /道具|prop|商品/i)));
   const anchors = images.filter((a) => anchorIds.has(a.id)
     && !chars.includes(a) && !scenes.includes(a) && !props.includes(a));
   const others = images.filter((a) => ![chars, scenes, props, anchors].some((g) => g.includes(a)));
@@ -3210,15 +3233,411 @@ async function openAssetEditor(aid) {
       refs: [...(a.refs || [])], prompt: a.prompt || a.description || "",
       model: ms.some((m) => m.id === a.model) ? a.model : state.models.defaults.image,
       size: gp.size || "1024*1024",
+      voiceDesign: false, voicePrompt: "", voiceText: "", voiceBusy: false,
     };
   }
   renderAssetDetail();
   $("#preview-modal").classList.remove("hidden");
 }
+const AD_VOICE_PRESETS = [
+  ["沉稳男声", "沉稳的中年男性，语速缓慢，音色低沉有磁性，适合叙事解说"],
+  ["清亮少女", "清亮的少女音，语速轻快，语气活泼自然"],
+  ["温柔女声", "温柔的年轻女性，声音柔和温暖，语速适中，语气亲切"],
+  ["低沉老者", "苍老的男性长者，声音低沉沙哑，语速缓慢，语气平和"],
+  ["活泼孩童", "活泼的孩童，声音清脆响亮，语气天真好奇"],
+  ["浑厚旁白", "浑厚的男声，字正腔圆，语气庄重，适合纪录片解说"],
+];
+/* 角色卡语音区块：角色名 + 当前音色 + 选择语音（弹窗：浏览百炼预置音色 / 该角色的声音）/ 描述生成音色。
+   音色按角色名绑定（项目级 voices）：绑定后该角色出镜的镜头生成时自动附带声音样本，只借音色 */
+function renderAssetVoice(a, st, isChar) {
+  if (!isChar && !a.character) return "";   // 语音只对角色卡开放
+  const mf = (state.script && state.script.content && state.script.content.manifest) || {};
+  const sbSpec = (state.sb && state.sb.spec) || {};
+  const specChars = Array.isArray(sbSpec.characters) ? sbSpec.characters.join("\n") : (sbSpec.characters || "");
+  // 角色名候选：剧本资产清单 / 分镜身份锁逐行「名字：外观」/ 已绑定音色的角色名
+  const cands = [...new Set([
+    ...(Array.isArray(mf.characters) ? mf.characters : []).map((x) => (typeof x === "string" ? x : (x && x.name) || "")),
+    ...String(specChars).split("\n").map((l) => l.split(/[:：]/)[0].trim()),
+    ...Object.keys(state.voices || {}),
+  ].map((s) => String(s || "").trim()).filter((s) => s && s.length <= 20))];
+  const hit = `${a.description || ""} ${(a.tags || []).join(" ")}`;
+  const vname = a.character || cands.find((n) => hit.includes(n)) || "";
+  if (vname && !cands.includes(vname)) cands.unshift(vname);
+  const vid = (state.voices || {})[vname];
+  const vcur = vid ? assetById(vid) : null;
+  const cur = vcur
+    ? `<button class="ad-vplay" data-vplay="${vcur.id}" data-label="▶ 试听" title="试听当前音色">▶ 试听</button>
+       <span class="nm" title="${esc(assetName(vcur.id))}">♪ ${esc(assetName(vcur.id))}</span>
+       <button class="ad-vx" id="ad-vunbind" title="解除音色绑定">解除</button>`
+    : vname ? '<span class="ad-dim">未设置 · 选择一个声音…</span>' : '<span class="ad-dim">先填写角色名</span>';
+  return `<div class="ad-sec"><div class="ad-lb">角色名</div>
+      <input class="ad-input" id="ad-char-in" list="ad-char-cands" value="${esc(vname)}" placeholder="与剧本/分镜里的称呼一致">
+      <datalist id="ad-char-cands">${cands.map((n) => `<option value="${esc(n)}"></option>`).join("")}</datalist></div>
+    <div class="ad-sec"><div class="ad-lb">语音</div>
+      <div class="ad-voice-cur">${cur}</div>
+      <div class="ad-vrow">
+        <button class="gbtn pri" id="ad-voice-pick">选择语音</button>
+        <button class="gbtn" id="ad-vdesign-btn">${st.voiceDesign ? "收起生成" : "描述生成音色"}</button>
+      </div>
+      ${st.voiceDesign ? `<div class="ad-vdesign">
+        <textarea class="ad-input" id="ad-vprompt" rows="3" maxlength="500" placeholder="描述想要的音色：性别、年龄、音调、语速、情感、特点…">${esc(st.voicePrompt)}</textarea>
+        <div class="ad-vpresets">${AD_VOICE_PRESETS.map(([t, d]) => `<button type="button" data-vpreset="${esc(d)}">${esc(t)}</button>`).join("")}</div>
+        <input class="ad-input" id="ad-vtext" maxlength="120" value="${esc(st.voiceText)}" placeholder="试听台词（可留空，15–120 字）">
+        <button class="gbtn pri ad-wide" id="ad-vgen"${st.voiceBusy ? " disabled" : ""}>${st.voiceBusy ? "生成中…" : "生成音色"}</button>
+        <div class="ad-dim">百炼音色设计 · 创建免费 · 同一描述可多次生成择优</div>
+      </div>` : ""}
+    </div>`;
+}
+/* 语音试听：单实例播放（角色卡 / 选择语音弹窗 / 对话里的试听条共用），重渲染与关闭弹层时停止 */
+let adAudio = null, adAudioId = null;
+/* 浏览器（Safari 尤其严格）只放行「点击手势内发起」的播放：试听音频常在请求返回后才就绪（已脱离手势），
+   所以在点击时先同步播一段静音解锁一个音频元素，之后复用它播放。Chrome 不需要这一步，对它也无副作用 */
+const SILENT_WAV = "data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=";
+let audioEl = null;
+function unlockAudio() {
+  if (!audioEl) {
+    try { audioEl = new Audio(SILENT_WAV); audioEl.play().catch(() => {}); } catch (e) { audioEl = null; }
+  }
+  return audioEl;
+}
+function stopAdAudio() {
+  if (adAudio) adAudio.pause();
+  adAudio = null; adAudioId = null;
+  document.querySelectorAll("[data-vplay].on, [data-vchip].on").forEach((b) => {
+    b.classList.remove("on");
+    b.textContent = b.dataset.label || "▶ 试听";
+  });
+}
+function toggleAdAudio(id, btn) {
+  if (adAudioId === id) { stopAdAudio(); return; }
+  stopAdAudio();
+  const au = unlockAudio() || new Audio();
+  au.src = `/api/assets/${id}/file`;
+  au.load();   // 复用已解锁的元素：归零到开头
+  adAudio = au;
+  adAudioId = id;
+  btn.classList.add("on");
+  btn.textContent = "❚❚ 暂停";
+  au.onended = stopAdAudio;
+  au.onerror = () => { stopAdAudio(); toast("音频无法播放", "err"); };
+  au.play().catch(() => { stopAdAudio(); toast("浏览器阻止了播放，请再点一次", "err"); });
+}
+/* 选/传/生成语音前确保角色名已保存：音色按角色名匹配到它的镜头 */
+const adIsOpen = () => !$("#preview-modal").classList.contains("hidden");   // 请求期间用户可能已关弹层：不往已关闭的弹层里回填
+async function adEnsureCharacter() {
+  const a = assetById(state.ad.aid);
+  const el = $("#ad-char-in");
+  const name = (el ? el.value : a.character || "").trim();
+  if (!name) {
+    toast("先填写角色名（与剧本/分镜里的称呼一致），音色才能用到它的镜头", "err");
+    if (el) el.focus();
+    return "";
+  }
+  if (name !== (a.character || "")) {
+    await api(`/api/assets/${a.id}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ character: name }) });
+    await refreshWorkspace();
+  }
+  return name;
+}
+async function adBindVoice(aid, name) {
+  try {
+    await jpost(`/api/projects/${state.pid}/voices`, { character: name, asset_id: aid || null });
+    toast(aid ? `已设为「${name}」的音色：之后它的镜头生成台词时参考这段声音` : `已解除「${name}」的音色`, "ok");
+    state.ad.voiceDesign = false;
+    await refreshWorkspace(); if (adIsOpen()) renderAssetDetail();
+  } catch (err) { toast(err.message, "err"); }
+}
+async function adDesignVoice() {
+  const st = state.ad;
+  if (st.voiceBusy) return;
+  const prompt = st.voicePrompt.trim();
+  if (!prompt) { toast("先描述想要的音色，或点一个预设", "err"); return; }
+  let name = "";
+  try { name = await adEnsureCharacter(); } catch (err) { toast(err.message, "err"); return; }
+  if (!name) return;
+  st.voiceBusy = true; renderAssetDetail();
+  try {
+    await jpost(`/api/projects/${state.pid}/voices/design`, {
+      character: name, voice_prompt: prompt, preview_text: st.voiceText.trim() || null });
+    toast(`已为「${name}」生成音色并绑定，不满意可换个描述再生成`, "ok");
+    st.voiceDesign = false; st.voicePrompt = "";
+    await refreshWorkspace();
+    st.voiceBusy = false; if (adIsOpen()) renderAssetDetail();
+    const b = $("#preview-body .ad-voice-cur .ad-vplay");   // 自动试听新生成的音色
+    if (b) b.click();
+    return;
+  } catch (err) { toast(err.message, "err"); }
+  st.voiceBusy = false; if (adIsOpen()) renderAssetDetail();
+}
+/* ===== 「选择语音」弹窗：角色音色的统一入口 =====
+   「浏览声音」：百炼预置音色目录（搜索 + 性别/语言/口音/年龄筛选），点 ▶ 试听（首次试听现合成，之后走本地缓存），「使用」即设为该角色音色；
+   「该角色的声音」：上传声音样本（MP3/WAV/M4A，2–45 秒）与该角色已有样本（切换使用/删除） */
+const VM_GENDER = { m: "男", f: "女", n: "中性" };
+const VM_LANG_LABEL = { zh: "中文", en: "英语", ja: "日语", ko: "韩语", id: "印尼语" };
+const VM_SOURCE = { tts: "百炼音色", design: "音色设计", upload: "上传样本" };
+function vmState() {
+  if (!state.vm) state.vm = { name: "", tab: "browse", q: "", g: "", lang: "", accent: "", age: "", catalog: null, catErr: "", playing: "", busy: "" };
+  return state.vm;
+}
+const vmIsOpen = () => !$("#voice-modal").classList.contains("hidden");
+async function openVoiceModal() {
+  let name = "";
+  try { name = await adEnsureCharacter(); } catch (err) { toast(err.message, "err"); return; }
+  if (!name || !state.ad) return;   // 保存角色名期间角色卡可能已关闭
+  state.vm = { name, tab: "browse", q: "", g: "", lang: "", accent: "", age: "", catalog: state.vmCatalog || null, catErr: "", playing: "", busy: "" };
+  stopAdAudio(); stopVmAudio();
+  $("#voice-modal").classList.remove("hidden");
+  renderVoiceModal();
+  if (!state.vm.catalog) {
+    try { state.vmCatalog = await api("/api/voices/catalog"); }
+    catch (err) {
+      toast("音色目录加载失败：" + err.message, "err");
+      if (state.vm) state.vm.catErr = "音色目录加载失败：请刷新重试，仍失败请重启后台服务";
+    }
+    if (state.vm && state.vmCatalog) state.vm.catalog = state.vmCatalog;   // 加载期间弹窗可能关过又开：交给当前这层
+    if (vmIsOpen()) renderVoiceModal();
+  }
+}
+function closeVoiceModal() {
+  stopVmAudio();
+  $("#voice-modal").classList.add("hidden");
+  if (state.vm) state.vm.busy = "";
+}
+/* 试听：单实例播放，再点同一按钮即停。首次试听需后端现合成（数秒），期间按钮显示「…」 */
+let vmAudio = null;
+function vmSyncPlaying() {
+  const key = state.vm ? state.vm.playing : "";
+  $("#voice-body").querySelectorAll(".vplay").forEach((b) => {
+    const on = b.dataset.vk === key;
+    b.classList.toggle("on", on);
+    b.textContent = on ? (vmAudio ? "❚❚ 暂停" : "…") : "▶ 试听";
+  });
+}
+function stopVmAudio() {
+  if (vmAudio) { vmAudio.pause(); vmAudio = null; }
+  if (state.vm) state.vm.playing = "";
+  vmSyncPlaying();
+}
+async function vmPlay(key, btn, load) {
+  const vm = vmState();
+  if (vm.playing === key) { stopVmAudio(); return; }
+  stopAdAudio(); stopVmAudio();
+  unlockAudio();   // 仍在点击手势内：先解锁音频元素
+  vm.playing = key;
+  btn.classList.add("on"); btn.textContent = "…";
+  let url;
+  try { url = await load(); }
+  catch (err) { if (vm.playing === key) { stopVmAudio(); toast(err.message, "err"); } return; }
+  if (vm.playing !== key) return;   // 等待合成期间用户已停止/切换：丢弃过期结果
+  const au = unlockAudio() || new Audio();
+  au.src = url;
+  au.load();   // 复用已解锁的元素：归零到开头（停止后再点同一个声音从头播）
+  vmAudio = au;
+  btn.textContent = "❚❚ 暂停";
+  au.onended = stopVmAudio;
+  au.onerror = () => { stopVmAudio(); toast("音频无法播放", "err"); };
+  au.play().catch(() => { if (vm.playing === key) { stopVmAudio(); toast("浏览器阻止了播放，请再点一次", "err"); } });
+}
+const vmPlayBtn = (key, extra) => `<button class="vplay" data-vk="${esc(key)}"${extra} title="试听">▶ 试听</button>`;
+function vmFiltered(vm) {
+  const words = vm.q.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  return ((vm.catalog && vm.catalog.voices) || []).filter((v) => {
+    if (vm.g && v.g !== vm.g && v.g !== "n") return false;   // 中性音色在男声/女声里都列
+    if (vm.lang && !(v.langs || []).includes(vm.lang)) return false;
+    if (vm.accent && !(v.accents || []).includes(vm.accent)) return false;
+    if (vm.age && v.age_bucket !== vm.age) return false;
+    if (!words.length) return true;
+    const hay = [v.name, v.voice, v.trait, v.scene, v.age, v.age_label, VM_GENDER[v.g] || "",
+      ...(v.accents || []), ...(v.langs || []).map((l) => VM_LANG_LABEL[l] || l)].join(" ").toLowerCase();
+    return words.every((w) => hay.includes(w));
+  });
+}
+function vmTags(v) {
+  const acc = (v.accents && v.accents.length) ? v.accents : (v.langs || []).map((l) => VM_LANG_LABEL[l] || l);
+  return [...acc, v.age_label, VM_GENDER[v.g]].filter(Boolean);
+}
+function vmOption(list, cur, allLabel) {
+  return `<option value="">${allLabel}</option>` + (list || []).map((x) => {
+    const o = typeof x === "string" ? { id: x, label: x } : x;
+    return `<option value="${esc(o.id)}"${o.id === cur ? " selected" : ""}>${esc(o.label)}</option>`;
+  }).join("");
+}
+function vmRow(v, vm) {
+  const busy = vm.busy === v.voice;
+  return `<div class="vrow">
+      ${vmPlayBtn("p:" + v.voice, ` data-vp="${esc(v.voice)}"`)}
+      <div class="vinfo"><div class="vname">${esc(v.name)}</div><div class="vdesc">${esc(v.trait || "")}${v.scene ? " · " + esc(v.scene) : ""}</div></div>
+      <div class="vtags">${vmTags(v).map((t) => `<span class="vtag">${esc(t)}</span>`).join("")}</div>
+      <button class="gbtn pri vuse" data-vuse="${esc(v.voice)}"${busy ? " disabled" : ""}>${busy ? "设置中…" : "使用"}</button>
+    </div>`;
+}
+function renderVmBrowse(vm) {
+  const c = vm.catalog, list = vmFiltered(vm);
+  const seg = [["", "全部"], ["m", "男声"], ["f", "女声"]].map(([g, lb]) => `<button class="vseg${vm.g === g ? " on" : ""}" data-vg="${g}">${lb}</button>`).join("");
+  return `<div class="vm-bar">
+      <input class="vm-search" id="vm-q" placeholder="搜索声音：名字、风格、用途…" value="${esc(vm.q)}">
+      <div class="vsegs">${seg}</div>
+      ${c ? `<select id="vm-lang" title="语言">${vmOption(c.languages, vm.lang, "所有语言")}</select>
+      <select id="vm-accent" title="口音">${vmOption(c.accents, vm.accent, "所有口音")}</select>
+      <select id="vm-age" title="年龄">${vmOption(c.ages, vm.age, "所有年龄")}</select>` : ""}
+    </div>
+    <div class="vm-count">${c ? `${list.length} 个语音` : ""}</div>
+    <div class="vm-list" id="vm-list">${!c ? `<div class="vm-empty">${esc(vm.catErr || "音色目录加载中…")}</div>`
+      : list.map((v) => vmRow(v, vm)).join("") || '<div class="vm-empty">没有符合条件的声音，换个筛选或关键词试试</div>'}</div>`;
+}
+/* 只刷新计数与列表：搜索框输入时不整块重渲染（否则每敲一个字就失焦） */
+function vmRenderList() {
+  const vm = vmState();
+  if (!vm.catalog || vm.tab !== "browse") return;
+  const list = vmFiltered(vm);
+  const cnt = $("#vm-count"), box = $("#vm-list");
+  if (cnt) cnt.textContent = `${list.length} 个语音`;
+  if (box) {
+    box.innerHTML = list.map((v) => vmRow(v, vm)).join("") || '<div class="vm-empty">没有符合条件的声音，换个筛选或关键词试试</div>';
+    bindVmList();
+  }
+}
+function bindVmList() {
+  $("#voice-body").querySelectorAll(".vplay").forEach((el) => {
+    el.onclick = () => {
+      const sp = el.dataset.vsp;
+      vmPlay(el.dataset.vk, el, sp ? () => `/api/assets/${sp}/file`
+        : () => jpost("/api/voices/preview", { voice: el.dataset.vp }).then((r) => r.url));
+    };
+  });
+  $("#voice-body").querySelectorAll("[data-vuse]").forEach((el) => { el.onclick = () => vmUse(el.dataset.vuse); });
+  vmSyncPlaying();
+}
+function vmSamples(vm) {
+  const bound = (state.voices || {})[vm.name] || "";
+  return state.assets.filter((x) => x.kind === "audio" && (x.character === vm.name || x.id === bound));
+}
+function vmSampleRow(x, bound) {
+  const cur = x.id === bound;
+  const nm = x.voice_source === "tts" && x.voice_name ? `${x.voice_name}（百炼音色）`
+    : x.voice_source === "design" ? "音色设计样本" : (x.description || shortId(x.id));
+  const dur = x.duration_sec ? ` · ${fmtT(x.duration_sec)}` : "";
+  return `<div class="vrow${cur ? " cur" : ""}">
+      ${vmPlayBtn("s:" + x.id, ` data-vsp="${x.id}"`)}
+      <div class="vinfo"><div class="vname">${esc(nm)}</div><div class="vdesc" title="${esc(x.voice_error || "")}">${esc(VM_SOURCE[x.voice_source] || "音频样本")}${dur}${x.voice_ok === false ? " · 不可用作音色" : ""}</div></div>
+      <div class="vtags">${cur ? '<span class="vtag cur">使用中</span>' : (x.voice_ok === false ? "" : `<button class="gbtn vuse" data-vbind="${x.id}">使用</button>`)}</div>
+      <button class="vx" data-vdel="${x.id}" title="删除样本">✕</button>
+    </div>`;
+}
+function renderVmMine(vm) {
+  const bound = (state.voices || {})[vm.name] || "";
+  const rows = vmSamples(vm);
+  return `<div class="vm-up" id="vm-up">
+      <b>${vm.busy === "upload" ? "上传中…" : "上传音频样本"}</b>
+      <span class="hint">MP3、WAV 或 M4A，2–45 秒的清晰人声；点击选择或拖拽到此处</span>
+    </div>
+    <div class="vm-note">声音样本只用来借鉴音色：该角色出镜的镜头生成台词时参考这段声音，不会照读样本内容。也可以在「浏览声音」里直接选百炼预置音色。</div>
+    <div class="vm-list">${rows.map((x) => vmSampleRow(x, bound)).join("") || '<div class="vm-empty">暂无声音样本</div>'}</div>`;
+}
+function renderVoiceModal() {
+  const vm = vmState();
+  $("#voice-sub").textContent = vm.name ? `预览并选择「${vm.name}」的语音` : "预览并选择角色的语音";
+  document.querySelectorAll(".voice-tab").forEach((t) => t.classList.toggle("on", t.dataset.vtab === vm.tab));
+  $("#voice-body").innerHTML = vm.tab === "mine" ? renderVmMine(vm) : renderVmBrowse(vm);
+  bindVoiceModal(vm);
+}
+function bindVoiceModal(vm) {
+  if (vm.tab !== "browse") {
+    const up = $("#vm-up");
+    if (up) {
+      up.onclick = () => $("#vm-file").click();
+      up.ondragover = (e) => { e.preventDefault(); up.classList.add("drag"); };
+      up.ondragleave = () => up.classList.remove("drag");
+      up.ondrop = (e) => { e.preventDefault(); up.classList.remove("drag"); const f = e.dataTransfer.files[0]; if (f) vmUpload(f); };
+    }
+    $("#voice-body").querySelectorAll("[data-vbind]").forEach((el) => { el.onclick = () => vmBindSample(el.dataset.vbind); });
+    $("#voice-body").querySelectorAll("[data-vdel]").forEach((el) => { el.onclick = () => vmDelete(el.dataset.vdel); });
+    bindVmList();
+    return;
+  }
+  const q = $("#vm-q");
+  if (q) q.oninput = () => { vm.q = q.value; vmRenderList(); };
+  $("#voice-body").querySelectorAll(".vseg").forEach((el) => { el.onclick = () => { vm.g = el.dataset.vg; renderVoiceModal(); }; });
+  [["#vm-lang", "lang"], ["#vm-accent", "accent"], ["#vm-age", "age"]].forEach(([sel, k]) => {
+    const el = $(sel);
+    if (el) el.onchange = () => { vm[k] = el.value; renderVoiceModal(); };
+  });
+  bindVmList();
+}
+function vmAudition(id) {   // 刚上传/启用的样本自动试听：列表已重渲染，直接点它的试听按钮
+  const b = id && $("#voice-body").querySelector(`.vplay[data-vsp="${id}"]`);
+  if (b) b.click();
+}
+async function vmAfterChange() {
+  await refreshWorkspace();
+  if (vmIsOpen()) renderVoiceModal();
+  if (adIsOpen() && state.ad && state.ad.aid) renderAssetDetail();   // 角色卡同步显示新音色
+}
+async function vmUse(voice) {
+  const vm = vmState();
+  if (vm.busy) return;
+  const v = ((vm.catalog && vm.catalog.voices) || []).find((x) => x.voice === voice) || { name: voice };
+  unlockAudio();   // 「使用」的点击手势内：先解锁，稍后角色卡上的自动试听要用
+  stopVmAudio();
+  vm.busy = voice; vmRenderList();
+  try {
+    await jpost(`/api/projects/${state.pid}/voices/pick`, { character: vm.name, voice });
+    toast(`已把「${v.name}」设为「${vm.name}」的音色`, "ok");
+    closeVoiceModal();
+    await vmAfterChange();
+    const b = $("#preview-body .ad-voice-cur .ad-vplay");   // 自动试听刚选定的音色
+    if (b) b.click();
+  } catch (err) {
+    toast(err.message, "err");
+    vm.busy = ""; if (vmIsOpen()) vmRenderList();
+  }
+}
+async function vmBindSample(id) {
+  const vm = vmState();
+  if (vm.busy) return;
+  unlockAudio();
+  stopVmAudio();
+  vm.busy = "bind";
+  try {
+    await jpost(`/api/projects/${state.pid}/voices`, { character: vm.name, asset_id: id });
+    toast(`已设为「${vm.name}」的音色`, "ok");
+    vm.busy = ""; await vmAfterChange();
+    vmAudition(id);
+  } catch (err) { toast(err.message, "err"); vm.busy = ""; if (vmIsOpen()) renderVoiceModal(); }
+}
+async function vmDelete(id) {
+  const vm = vmState();
+  if (vm.busy) return;
+  const a = assetById(id);
+  if (!confirm(`删除声音样本「${(a && (a.voice_name || a.description)) || shortId(id)}」？文件将一并删除，不可恢复。`)) return;
+  if (vm.playing === "s:" + id) stopVmAudio();
+  vm.busy = "del";
+  try {
+    await api(`/api/assets/${id}`, { method: "DELETE" });
+    toast("声音样本已删除", "ok");
+    vm.busy = ""; await vmAfterChange();
+  } catch (err) { toast(err.message, "err"); vm.busy = ""; }
+}
+async function vmUpload(file) {
+  const vm = vmState();
+  if (vm.busy) return;
+  if (!/\.(mp3|wav|m4a)$/i.test(file.name)) { toast("仅支持 MP3、WAV 或 M4A 音频", "err"); return; }
+  unlockAudio();
+  vm.busy = "upload"; renderVoiceModal();
+  const fd = new FormData();
+  fd.append("file", file); fd.append("character", vm.name);
+  try {
+    const r = await api(`/api/projects/${state.pid}/voices/upload`, { method: "POST", body: fd });
+    toast(`「${vm.name}」的声音样本已上传并启用`, "ok");
+    vm.busy = ""; await vmAfterChange();
+    vmAudition(r && r.asset_id);
+  } catch (err) { toast("上传失败：" + err.message, "err"); vm.busy = ""; if (vmIsOpen()) renderVoiceModal(); }
+}
 function renderAssetDetail() {
   const a = assetById(state.ad.aid);
   if (!a) { closePreview(); return; }
   const st = state.ad;
+  stopAdAudio();
   $("#preview-modal .modal-card").classList.add("ad-mode");
   $("#preview-title").textContent = a.description || shortId(a.id);
   $("#preview-download").href = `/api/assets/${a.id}/file`;
@@ -3245,6 +3664,7 @@ function renderAssetDetail() {
     <aside class="ad-side">
       <div class="ad-sec"><div class="ad-lb">描述</div>${descHtml}</div>
       <div class="ad-sec"><div class="ad-lb">标签</div>${tagsHtml}</div>
+      ${renderAssetVoice(a, st, isChar || inCharacterGroup(a))}
       <div class="ad-sec"><div class="ad-lb">参考图片（原生成所用）</div>
         <div class="ad-refs">${(a.refs || []).map(refThumb).join("") || '<span class="ad-dim">无参考图</span>'}</div>
         <button class="gbtn ad-wide" id="ad-upref">⬆ 上传参考图片</button>
@@ -3366,6 +3786,35 @@ function bindAssetDetail(a) {
   $("#ad-comp-prompt").addEventListener("input", (e) => { st.prompt = e.target.value; });
   $("#ad-model").onchange = (e) => { st.model = e.target.value; rerender(); };
   $("#ad-spec").onchange = (e) => { st.size = e.target.value; rerender(); };
+  // ---- 角色卡语音：角色名保存 / 试听 / 选择语音（弹窗）/ 百炼音色设计 ----
+  const charIn = $("#ad-char-in");
+  if (charIn) charIn.onchange = async () => {
+    const name = charIn.value.trim();
+    if (name === (a.character || "")) return;
+    try {
+      await api(`/api/assets/${a.id}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ character: name }) });
+      await refreshWorkspace(); rerender();
+    } catch (err) { toast(err.message, "err"); }
+  };
+  $("#preview-body").querySelectorAll(".ad-vplay").forEach((el) => {
+    el.onclick = (e) => { e.stopPropagation(); toggleAdAudio(el.dataset.vplay, el); };
+  });
+  const unbind = $("#ad-vunbind");
+  if (unbind) unbind.onclick = () => adBindVoice(null, a.character || "");
+  // 语音区块只对角色卡渲染：以下节点取不到时跳过，不能让整张素材卡打不开
+  const vpick = $("#ad-voice-pick");
+  if (vpick) vpick.onclick = () => { unlockAudio(); openVoiceModal(); };
+  const vd = $("#ad-vdesign-btn");
+  if (vd) vd.onclick = () => { st.voiceDesign = !st.voiceDesign; rerender(); };
+  const vp = $("#ad-vprompt");
+  if (vp) {
+    vp.oninput = () => { st.voicePrompt = vp.value; };
+    const vt = $("#ad-vtext"); vt.oninput = () => { st.voiceText = vt.value; };
+    $("#preview-body").querySelectorAll("[data-vpreset]").forEach((el) => {
+      el.onclick = () => { st.voicePrompt = el.dataset.vpreset; vp.value = st.voicePrompt; vp.focus(); };
+    });
+    $("#ad-vgen").onclick = () => { unlockAudio(); adDesignVoice(); };
+  }
   $("#ad-send").onclick = () => {
     const p = $("#ad-comp-prompt").value.trim();
     if (!p) { toast("先描述想要创作的内容", "err"); return; }
@@ -3412,6 +3861,8 @@ async function openLedger() {
   } catch (err) { toast(err.message, "err"); }
 }
 function closePreview() {
+  closeVoiceModal();   // 角色卡关了，「选择语音」弹窗随之关闭
+  stopAdAudio();
   $("#preview-modal").classList.add("hidden");
   $("#preview-modal .modal-card").classList.remove("ad-mode");
   $("#preview-body").classList.remove("ae-mode", "ad-body");
@@ -3536,6 +3987,14 @@ async function init() {
   initTl();   // 剪辑工作台接线（字幕/合成/缩放/拖拽/快捷键）
   $("#preview-close").onclick = closePreview;
   $("#preview-modal").onclick = (e) => { if (e.target === $("#preview-modal")) closePreview(); };
+  // 「选择语音」弹窗：关闭 / 点遮罩关闭 / Esc / 标签页切换 / 上传样本
+  $("#voice-close").onclick = closeVoiceModal;
+  $("#voice-modal").onclick = (e) => { if (e.target === $("#voice-modal")) closeVoiceModal(); };
+  document.querySelectorAll(".voice-tab").forEach((t) => { t.onclick = () => { vmState().tab = t.dataset.vtab; stopVmAudio(); renderVoiceModal(); }; });
+  $("#vm-file").onchange = (e) => { const f = e.target.files[0]; e.target.value = ""; if (f) vmUpload(f); };
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !$("#voice-modal").classList.contains("hidden")) closeVoiceModal();
+  });
 
   await loadProjects();
   // 深链指定初始视图（如 ?view=prompt）：项目加载后再切换，隐藏期间量不到版面

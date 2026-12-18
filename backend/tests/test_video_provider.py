@@ -1,7 +1,7 @@
 """视频 Provider 协议契约：默认模型切到 HappyWan 后，请求体方言 / 调用域名 / 万相旧档兼容都不能漂。
 
 HappyWan 与万相旧档的差异（官方 API 参考）：
-- 素材走 input.media[{type,url}]（first_frame / reference_image），不是 img_url / ref_images_url
+- 素材走 input.media[{type,url}]（first_frame / reference_image / reference_audio），不是 img_url / ref_images_url
 - parameters.reference_task_type：文生/图生=auto，参考生视频=reference
 - 只认业务空间专属域名 {WorkspaceId}.{region}.maas.aliyuncs.com，提交与轮询必须同一域名
 """
@@ -93,6 +93,33 @@ def test_wan_legacy_body_unchanged():
     inp = {"prompt": "p", "ref_images_url": ["oss://x/a.png"]}
     par = {"duration": 5, "resolution": "720P", "watermark": False}
     assert video._body("wan3.0-video", inp, par) == {"model": "wan3.0-video", "input": inp, "parameters": par}
+
+
+def test_happywan_reference_audio_translation():
+    """参考音频（角色音色等）：media 里用 reference_audio，与图片各自独立编号（图1… / 音频1…），任务类型为 reference。"""
+    body = video._body("happywan", {"prompt": "图1 的说话人音色参考@音频1",
+                                    "ref_images_url": ["oss://x/a.png"],
+                                    "ref_audios_url": ["oss://x/v1.mp3", "oss://x/v2.wav"]},
+                       {"duration": 6, "resolution": "720P"})
+    assert body["input"]["media"] == [
+        {"type": "reference_image", "url": "oss://x/a.png"},
+        {"type": "reference_audio", "url": "oss://x/v1.mp3"},
+        {"type": "reference_audio", "url": "oss://x/v2.wav"},
+    ]
+    assert body["parameters"]["reference_task_type"] == "reference"
+    # 仅带参考音频（无参考图）同样是参考任务
+    body = video._body("happywan", {"prompt": "p", "ref_audios_url": ["https://x/v.mp3"]}, {"duration": 5})
+    assert body["input"]["media"] == [{"type": "reference_audio", "url": "https://x/v.mp3"}]
+    assert body["parameters"]["reference_task_type"] == "reference"
+    assert "X-DashScope-OssResourceResolve" in video._headers({"prompt": "p", "ref_audios_url": ["oss://x/v.mp3"]})
+
+
+def test_first_frame_never_mixes_with_reference_audio():
+    """官方规定首帧与参考素材互斥：首帧请求里出现音频时不发送（工具层已改参考模式，这里兜底防接口直接报错）。"""
+    body = video._body("happywan", {"prompt": "p", "img_url": "oss://x/a.png",
+                                    "ref_audios_url": ["oss://x/v.mp3"]}, {"duration": 5})
+    assert body["input"]["media"] == [{"type": "first_frame", "url": "oss://x/a.png"}]
+    assert body["parameters"]["reference_task_type"] == "auto"
 
 
 def test_oss_resolve_header_covers_ref_list():

@@ -94,7 +94,9 @@ WORKERS: dict[str, dict] = {
                   "【主体】【动作事件】【镜头控制】【声音】四要素分段；i2v/chain 镜只写运动+运镜；"
                   "一镜一条运镜路径不镜内切镜；台词按约4.5字/秒核算，核算过程只写交接摘要严禁入提示词"
                   "（指令式写法与算式入提示词会被工具拦截）；排除项写排除什么+范围+保留什么；规格只放 duration/resolution；"
-                  "style/characters 逐字复用 canon 身份锁、不在每镜重复外观；anchors 绑定设定图。"
+                  "style/characters 逐字复用 canon 身份锁、不在每镜重复外观；anchors 绑定设定图；"
+                  "角色固定音色（快照 voices）由系统在生成时自动附带：提示词照常写说话人名字与台词原话，不要为它写 @音频N，"
+                  "只有逐镜 audio_refs（台词复刻/音效/BGM）才按数组顺序在提示词里写 @音频N。"
                   "镜头多时分批落库（每批不超过 20 镜）：首批 storyboard_create，后续传 append_to 续写到同一草稿；"
                   "全部节拍覆盖后向用户展示并交接（确认由 Supervisor 负责）。",
         "tools": ["storyboard_create", "storyboard_update", "storyboard_get",
@@ -148,7 +150,7 @@ WORKERS: dict[str, dict] = {
 # Supervisor 工具面（长视频模式）：路由/验收/闸口/用户交互，创作工具物理隔离在 Worker
 SUPERVISOR_TOOLS = [
     "dispatch_worker", "spawn_subagent",
-    "task_status", "task_cancel", "asset_list", "asset_get",
+    "task_status", "task_cancel", "asset_list", "asset_get", "voice_bind", "voice_design", "voice_pick",
     "estimate_cost", "load_skill", "pipeline_get", "storyboard_get",
     "brief_confirm", "script_confirm", "storyboard_confirm",
 ]
@@ -207,7 +209,9 @@ def snapshot(db, project, full_story: bool = False) -> dict:
     brief = pipeline.latest_brief(db, project.id)
     script = pipeline.latest_script(db, project.id)
     sb = pipeline.latest_storyboard(db, project.id)
-    out: dict = {"stage": pipeline.stage_of(db, project)}
+    out: dict = {"stage": pipeline.stage_of(db, project),
+                 # 角色固定音色：生成时系统自动附带，Worker 只需在提示词里写清说话人
+                 "voices": jload(project.voices_json, {})}
     if brief is not None:
         c = jload(brief.content_json)
         out["brief"] = {"brief_id": brief.id, "status": brief.status,

@@ -37,7 +37,7 @@ SYSTEM_PROMPT = """你是 Bailian Video Manage Agent 的 Supervisor（总导演�
    S9 交付 → dispatch_worker(reviewer) 成片终检（review_report final），通过后你向用户交付+花费结算。
 3. 草稿确认闸口归你：Worker 产出草稿后，先 dispatch_worker(reviewer) 闸口审查（对照 review-craft 量规产 review_report）；verdict=revise 且有硬伤 → 打回原 Worker 修订一轮后复审，仍有硬伤则如实呈报用户定夺；向用户展示草稿要点（故事章节/节拍/分镜与总预估）时附审查结论，获同意后由你调 brief_confirm / script_confirm / storyboard_confirm；改稿后回草稿需重新确认。确认即落 canon 决策日志。
 4. 生成是异步任务：Worker 交接含 task_id 时告知用户预估花费，不要假装已完成；用 task_status 查询进度。
-5. 引用素材一律用 asset_id 完整值；需要找素材用 asset_list 检索，不要凭空编造 ID。
+5. 引用素材一律用 asset_id 完整值；需要找素材用 asset_list 检索，不要凭空编造 ID。用户给了声音样本并要求固定某角色的音色时，调 voice_bind(角色名, 音频 asset_id)（须 mp3/wav、2-45 秒）；绑定后该角色说话的镜头生成时自动只借音色、台词仍按剧本，换绑/解绑用同一工具，不要逐镜挂音频。库里没有合适声音样本且用户同意生成时，调 voice_design(角色名, 音色描述) 用百炼音色设计生成并自动绑定（创建免费，每次音色可能不同，可重新生成择优）；用户想从现成的预置音色里挑声音（如「找个温柔的女声」）时，调 voice_pick(角色名, query=性别/年龄/特质关键词) 取匹配的预置音色，合成样本并自动绑定。
 6. 会话尾部的[系统状态注入]消息是系统自动注入的项目实时状态（产线阶段/花费/任务/分镜/素材/故事圣经/进度），不是用户发言；与早前历史冲突时以注入为准。
 
 # 纪律（防故事/角色偏移）
@@ -100,6 +100,10 @@ def _registry_block(db, project) -> str:
     if assets:
         lines.append("最近素材: " + "; ".join(
             f"{a.id}({a.kind},{a.source}){a.description[:30]}" for a in assets))
+    voices = jload(project.voices_json, {})
+    if voices:
+        lines.append("角色固定音色(该角色出镜的镜头生成时自动附带，只借音色): " + "; ".join(
+            f"{name}={aid}" for name, aid in voices.items()))
     return "\n".join(lines)
 
 

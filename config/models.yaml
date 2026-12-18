@@ -42,6 +42,7 @@ models:
     price_per_second_cents: {480P: 30, 720P: 60, 1080P: 120}
     rpm: 300
     flags: {audio: true, watermark: false}
+    audio_ref: true           # 参考音频（角色音色/台词/音效/BGM 参考，官方 reference_audio）
   happywan-prime:
     type: video
     endpoint: video-generation
@@ -54,6 +55,7 @@ models:
     price_per_second_cents: {480P: 45, 720P: 90, 1080P: 180}
     rpm: 300
     flags: {audio: true, watermark: false}
+    audio_ref: true           # 参考音频（角色音色/台词/音效/BGM 参考，官方 reference_audio）
   # 万相旧档：历史/在途任务与旧分镜仍指向这些 ID，保留注册以便续跑与记账（新任务默认走 HappyWan）
   wan3.0-video:
     type: video
@@ -116,3 +118,23 @@ models:
     endpoint: image-synthesis
     price_per_image_cents: 10
     rpm: 60
+
+  # ---------- 语音：音色设计（百炼 voice-enrollment） ----------
+  # 按文字描述生成专属音色，响应内联返回试听音频（Base64 WAV）：这段试听音频直接作 HappyWan 的参考音频。
+  # 创建音色免费（官方声音设计指南；后续用该音色合成语音才按目标模型计费），每账号自定义音色上限 1000 个；
+  # target_model 是音色归属的语音合成模型（音色与模型绑定），取 Qwen-Audio-TTS 精品档（同系列里音质与表现力最好）
+  voice-design:
+    type: voice_design
+    endpoint: voice-customization   # /services/audio/tts/customization
+    base: maas                      # 业务空间专属域名优先；未配置 BV_WORKSPACE_ID 时回退 DashScope 公共域名（官方注明仍可用）
+    target_model: qwen-audio-3.1-tts-plus
+    price_per_voice_cents: 0        # 创建免费；实际账单以百炼控制台为准
+  # ---------- 语音：语音合成（百炼 CosyVoice 系统音色） ----------
+  # 「选择语音」弹窗的试听与选角：按 config/voices.yaml 的预置音色合成一段台词，这段音频即角色的声音样本（只借音色）。
+  # 音色与模型强绑定：换 model 必须同步换成该模型的音色清单（voices.yaml）
+  voice-tts:
+    type: voice_tts
+    endpoint: speech-synthesizer    # /services/audio/tts/SpeechSynthesizer（非流式，音频经 output.audio.url 下载）
+    base: maas                      # 业务空间专属域名优先；未配置 BV_WORKSPACE_ID 时回退 DashScope 公共域名
+    model: cosyvoice-v3-flash       # 系统音色最全的一档（88 个：年龄 / 方言 / 多语种 / 声线特质）
+    sample_rate: 24000              # 官方可选 8000–48000；24k 兼顾试听音质与样本体积

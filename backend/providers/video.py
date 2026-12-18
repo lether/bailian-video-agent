@@ -34,7 +34,7 @@ def _headers(input_dict: dict) -> dict:
         "Content-Type": "application/json",
         "X-DashScope-Async": "enable",
     }
-    # 参考图是数组（ref_images_url），逐层展平后再判 oss://，否则 r2v 漏加解析头
+    # 参考图/参考音频是数组（ref_images_url / ref_audios_url），逐层展平后再判 oss://，否则 r2v 漏加解析头
     vals = [x for v in input_dict.values() for x in (v if isinstance(v, list) else [v])]
     if any(isinstance(v, str) and v.startswith("oss://") for v in vals):
         h["X-DashScope-OssResourceResolve"] = "enable"
@@ -57,6 +57,11 @@ def _body(model_id: str, input_dict: dict, parameters: dict) -> dict:
     elif input_dict.get("ref_images_url"):
         # r2v：参考图按数组顺序对应提示词里的「图1/图2…」
         media = [{"type": "reference_image", "url": u} for u in input_dict["ref_images_url"]]
+        task_type = "reference"
+    audios = input_dict.get("ref_audios_url") or []
+    if audios and not any(x["type"] in ("first_frame", "last_frame") for x in media):
+        # 音频参考（官方 reference_audio）：与首尾帧互斥（工具层已保证首帧镜头不带音频）；数组顺序即提示词里的「音频1…」
+        media += [{"type": "reference_audio", "url": u} for u in audios]
         task_type = "reference"
     if media:
         inp["media"] = media

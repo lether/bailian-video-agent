@@ -1,0 +1,119 @@
+# 预置音色目录：百炼 CosyVoice 系统音色（官方音色列表 https://help.aliyun.com/zh/model-studio/cosyvoice-voice-list）
+# 音色与模型强绑定：这里的 voice 只能配合下方 model 合成；换模型必须同步换成该模型的音色清单（混用会报 InvalidParameter）。
+# 字段：name 展示名 / voice 接口参数 / g 性别（m 男 f 女 n 中性）/ age 官方年龄段 /
+#       langs 支持的语言（zh 中文 en 英语 ja 日语 ko 韩语 id 印尼语）/ accent 中文方言或地方口音（缺省按普通话）/
+#       en_accent 英语口音 / trait 声线特质 / scene 官方适用场景
+model: cosyvoice-v3-flash
+sample_rate: 24000
+# 试听台词（按音色主语言取）：合成出的这段音频同时作为角色的声音样本（视频模型的音频参考：mp3/wav、2–45 秒），
+# 所以每段控制在 5–9 秒
+samples:
+  zh: "你好，很高兴认识你。这是我的声音，愿它陪你走过故事里的每一段路。"
+  en: "Hello, nice to meet you. This is my voice, and I hope it brings your story to life."
+  ja: "こんにちは、はじめまして。これがわたしの声です。物語の一瞬一瞬を、そばで届けます。"
+  ko: "안녕하세요, 만나서 반갑습니다. 이것은 제 목소리입니다. 이야기의 순간마다 곁에서 들려드릴게요."
+  id: "Halo, senang berkenalan dengan Anda. Ini suara saya, semoga bisa menghidupkan cerita Anda."
+# 弹窗筛选项
+languages:
+  - {id: zh, label: 中文}
+  - {id: en, label: 英语}
+  - {id: ja, label: 日语}
+  - {id: ko, label: 韩语}
+  - {id: id, label: 印尼语}
+accents: [普通话, 粤语, 东北话, 陕西话, 闽南话, 台湾腔, 美式, 英式]
+voices:
+  # ---- 社交陪伴 ----
+  - {name: 龙安洋, voice: longanyang, g: m, age: 20~30岁, langs: [zh, en], trait: 阳光大男孩, scene: 社交陪伴}
+  - {name: 龙安欢·多方言, voice: longanhuan_v3, g: f, age: 20~30岁, langs: [zh, en], trait: 欢脱元气女（支持广东话、东北话、四川话等方言）, scene: 社交陪伴}
+  - {name: 龙安欢, voice: longanhuan, g: f, age: 20~30岁, langs: [zh, en], trait: 欢脱元气女, scene: 社交陪伴}
+  - {name: 龙安台, voice: longantai_v3, g: f, age: 20~25岁, langs: [zh, en], accent: 台湾腔, trait: 嗲甜台湾女, scene: 社交陪伴}
+  - {name: 龙华, voice: longhua_v3, g: f, age: 20~25岁, langs: [zh, en], trait: 元气甜美女, scene: 社交陪伴}
+  - {name: 龙橙, voice: longcheng_v3, g: m, age: 20~25岁, langs: [zh, en], trait: 智慧青年男, scene: 社交陪伴}
+  - {name: 龙泽, voice: longze_v3, g: m, age: 25~30岁, langs: [zh, en], trait: 温暖元气男, scene: 社交陪伴}
+  - {name: 龙哲, voice: longzhe_v3, g: m, age: 25~30岁, langs: [zh, en], trait: 呆板大暖男, scene: 社交陪伴}
+  - {name: 龙颜, voice: longyan_v3, g: f, age: 30~35岁, langs: [zh, en], trait: 温暖春风女, scene: 社交陪伴}
+  - {name: 龙星, voice: longxing_v3, g: f, age: 20~25岁, langs: [zh, en], trait: 温婉邻家女, scene: 社交陪伴}
+  - {name: 龙天, voice: longtian_v3, g: m, age: 30~35岁, langs: [zh, en], trait: 磁性理智男, scene: 社交陪伴}
+  - {name: 龙婉, voice: longwan_v3, g: f, age: 20~30岁, langs: [zh, en], trait: 细腻柔声女, scene: 社交陪伴}
+  - {name: 龙嫱, voice: longqiang_v3, g: f, age: 30~35岁, langs: [zh, en], trait: 浪漫风情女, scene: 社交陪伴}
+  - {name: 龙菲菲, voice: longfeifei_v3, g: f, age: 20~25岁, langs: [zh, en], trait: 甜美娇气女, scene: 社交陪伴}
+  - {name: 龙浩, voice: longhao_v3, g: m, age: 30~35岁, langs: [zh, en], trait: 多情忧郁男, scene: 社交陪伴}
+  - {name: 龙安柔, voice: longanrou_v3, g: f, age: 20~35岁, langs: [zh, en], trait: 温柔闺蜜女, scene: 社交陪伴}
+  - {name: 龙寒, voice: longhan_v3, g: m, age: 30~35岁, langs: [zh, en], trait: 温暖痴情男, scene: 社交陪伴}
+  - {name: 龙安智, voice: longanzhi_v3, g: m, age: 25~35岁, langs: [zh, en], trait: 睿智轻熟男, scene: 社交陪伴}
+  - {name: 龙安灵, voice: longanling_v3, g: f, age: 20~30岁, langs: [zh, en], trait: 思维灵动女, scene: 社交陪伴}
+  - {name: 龙安雅, voice: longanya_v3, g: f, age: 25~35岁, langs: [zh, en], trait: 高雅气质女, scene: 社交陪伴}
+  - {name: 龙安亲, voice: longanqin_v3, g: f, age: 20~25岁, langs: [zh, en], trait: 亲和活泼女, scene: 社交陪伴}
+  # ---- 童声 / 儿童故事机 / 儿童有声书 ----
+  - {name: 龙呼呼, voice: longhuhu_v3, g: f, age: 6~10岁, langs: [zh, en], trait: 天真烂漫女童, scene: 童声}
+  - {name: 龙泡泡, voice: longpaopao_v3, g: "n", age: 6~15岁, langs: [zh, en], trait: 飞天泡泡音, scene: 儿童故事机}
+  - {name: 龙杰力豆, voice: longjielidou_v3, g: m, age: 10岁, langs: [zh, en], trait: 阳光顽皮男, scene: 儿童故事机}
+  - {name: 龙仙, voice: longxian_v3, g: f, age: 12岁, langs: [zh, en], trait: 豪放可爱女, scene: 儿童故事机}
+  - {name: 龙铃, voice: longling_v3, g: f, age: 10岁, langs: [zh, en], trait: 稚气呆板女, scene: 儿童故事机}
+  - {name: 龙闪闪, voice: longshanshan_v3, g: "n", age: 6~15岁, langs: [zh, en], trait: 戏剧化童声, scene: 儿童有声书}
+  - {name: 龙牛牛, voice: longniuniu_v3, g: m, age: 6~15岁, langs: [zh, en], trait: 阳光男童声, scene: 儿童有声书}
+  # ---- 方言 ----
+  - {name: 龙嘉欣, voice: longjiaxin_v3, g: f, age: 30~35岁, langs: [zh, en], accent: 粤语, trait: 优雅粤语女, scene: 方言}
+  - {name: 龙嘉怡, voice: longjiayi_v3, g: f, age: 25~30岁, langs: [zh, en], accent: 粤语, trait: 知性粤语女, scene: 方言}
+  - {name: 龙安粤, voice: longanyue_v3, g: m, age: 25~35岁, langs: [zh, en], accent: 粤语, trait: 欢脱粤语男, scene: 方言}
+  - {name: 龙老铁, voice: longlaotie_v3, g: m, age: 25~30岁, langs: [zh, en], accent: 东北话, trait: 东北直率男, scene: 方言}
+  - {name: 龙陕哥, voice: longshange_v3, g: m, age: 25~35岁, langs: [zh, en], accent: 陕西话, trait: 原味陕北男, scene: 方言}
+  - {name: 龙安闽, voice: longanmin_v3, g: f, age: 18~25岁, langs: [zh, en], accent: 闽南话, trait: 清纯萝莉女, scene: 方言}
+  # ---- 出海营销：多语种 ----
+  - {name: loongkyong, voice: loongkyong_v3, g: f, age: 25~30岁, langs: [ko], trait: 韩语女, scene: 出海营销}
+  - {name: Jihun, voice: loongjihun_v3, g: m, age: 25~30岁, langs: [ko], trait: 韩语男, scene: 出海营销}
+  - {name: Riko, voice: loongriko_v3, g: f, age: 18~25岁, langs: [ja], trait: 二次元霓虹女, scene: 出海营销}
+  - {name: loongtomoka, voice: loongtomoka_v3, g: f, age: 30~35岁, langs: [ja], trait: 日语女, scene: 出海营销}
+  - {name: loongtomoya, voice: loongtomoya_v3, g: m, age: 30~35岁, langs: [ja], trait: 日语男, scene: 出海营销}
+  - {name: Yuuna, voice: loongyuuna_v3, g: f, age: 18~25岁, langs: [ja], trait: 日语女, scene: 出海营销}
+  - {name: Yuuma, voice: loongyuuma_v3, g: m, age: 20~25岁, langs: [ja], trait: 日语男, scene: 出海营销}
+  - {name: loongindah, voice: loongindah_v3, g: f, age: 22~27岁, langs: [id], trait: 印尼女, scene: 出海营销}
+  - {name: loongabby, voice: loongabby_v3, g: f, age: 30~35岁, langs: [en], en_accent: 美式, trait: 美式英文女, scene: 出海营销}
+  - {name: loongandy, voice: loongandy_v3, g: m, age: 30~35岁, langs: [en], en_accent: 美式, trait: 美式英文男, scene: 出海营销}
+  - {name: loongannie, voice: loongannie_v3, g: f, age: 30~35岁, langs: [en], en_accent: 美式, trait: 美式英文女, scene: 出海营销}
+  - {name: loongava, voice: loongava_v3, g: f, age: 35~40岁, langs: [en], en_accent: 美式, trait: 美式英文女, scene: 出海营销}
+  - {name: loongbeth, voice: loongbeth_v3, g: f, age: 35~40岁, langs: [en], en_accent: 美式, trait: 美式英文女, scene: 出海营销}
+  - {name: loongbetty, voice: loongbetty_v3, g: f, age: 35~40岁, langs: [en], en_accent: 美式, trait: 美式英文女, scene: 出海营销}
+  - {name: loongcally, voice: loongcally_v3, g: f, age: 25~30岁, langs: [en], en_accent: 美式, trait: 美式英文女, scene: 出海营销}
+  - {name: loongcindy, voice: loongcindy_v3, g: f, age: 30~35岁, langs: [en], en_accent: 美式, trait: 美式英文女, scene: 出海营销}
+  - {name: loongdavid, voice: loongdavid_v3, g: m, age: 35~40岁, langs: [en], en_accent: 美式, trait: 美式英文男, scene: 出海营销}
+  - {name: loongdonna, voice: loongdonna_v3, g: f, age: 35~40岁, langs: [en], en_accent: 美式, trait: 美式英文女, scene: 出海营销}
+  - {name: loongemily, voice: loongemily_v3, g: f, age: 35~40岁, langs: [en], en_accent: 英式, trait: 英式英文女, scene: 出海营销}
+  - {name: loongeric, voice: loongeric_v3, g: m, age: 35~40岁, langs: [en], en_accent: 英式, trait: 英式英文男, scene: 出海营销}
+  - {name: loongluna, voice: loongluna_v3, g: f, age: 35~40岁, langs: [en], en_accent: 英式, trait: 英式英文女, scene: 出海营销}
+  - {name: loongluca, voice: loongluca_v3, g: m, age: 25~30岁, langs: [en], en_accent: 英式, trait: 英式英文男, scene: 出海营销}
+  # ---- 诗词朗诵 / 电话销售 / 客服 / 语音助手 ----
+  - {name: 龙飞, voice: longfei_v3, g: m, age: 30~35岁, langs: [zh, en], trait: 热血磁性男, scene: 诗词朗诵}
+  - {name: 龙应笑, voice: longyingxiao_v3, g: f, age: 20~25岁, langs: [zh, en], trait: 清甜推销女, scene: 电话销售}
+  - {name: 龙应询, voice: longyingxun_v3, g: m, age: 20~25岁, langs: [zh, en], trait: 年轻青涩男, scene: 客服}
+  - {name: 龙应静, voice: longyingjing_v3, g: f, age: 25~35岁, langs: [zh, en], trait: 低调冷静女, scene: 客服}
+  - {name: 龙应聆, voice: longyingling_v3, g: f, age: 25~30岁, langs: [zh, en], trait: 温和共情女, scene: 客服}
+  - {name: 龙应桃, voice: longyingtao_v3, g: f, age: 25~30岁, langs: [zh, en], trait: 温柔淡定女, scene: 客服}
+  - {name: 龙小淳, voice: longxiaochun_v3, g: f, age: 25~30岁, langs: [zh, en], trait: 知性积极女, scene: 语音助手}
+  - {name: 龙小夏, voice: longxiaoxia_v3, g: f, age: 25~30岁, langs: [zh, en], trait: 沉稳权威女, scene: 语音助手}
+  - {name: YUMI, voice: longyumi_v3, g: f, age: 20~25岁, langs: [zh, en], trait: 正经青年女, scene: 语音助手}
+  - {name: 龙安昀, voice: longanyun_v3, g: m, age: 30~35岁, langs: [zh, en], trait: 居家暖男, scene: 语音助手}
+  - {name: 龙安温, voice: longanwen_v3, g: f, age: 25~35岁, langs: [zh, en], trait: 优雅知性女, scene: 语音助手}
+  - {name: 龙安莉, voice: longanli_v3, g: f, age: 25~35岁, langs: [zh, en], trait: 利落从容女, scene: 语音助手}
+  - {name: 龙安朗, voice: longanlang_v3, g: m, age: 20~25岁, langs: [zh, en], trait: 清爽利落男, scene: 语音助手}
+  - {name: 龙应沐, voice: longyingmu_v3, g: f, age: 25~30岁, langs: [zh, en], trait: 优雅知性女, scene: 语音助手}
+  # ---- 有声书 ----
+  - {name: 龙妙, voice: longmiao_v3, g: f, age: 25~30岁, langs: [zh, en], trait: 抑扬顿挫女, scene: 有声书}
+  - {name: 龙三叔, voice: longsanshu_v3, g: m, age: 25~45岁, langs: [zh, en], trait: 沉稳质感男, scene: 有声书}
+  - {name: 龙媛, voice: longyuan_v3, g: f, age: 35~40岁, langs: [zh, en], trait: 温暖治愈女, scene: 有声书}
+  - {name: 龙悦, voice: longyue_v3, g: f, age: 30~35岁, langs: [zh, en], trait: 温暖磁性女, scene: 有声书}
+  - {name: 龙修, voice: longxiu_v3, g: m, age: 25~35岁, langs: [zh, en], trait: 博才说书男, scene: 有声书}
+  - {name: 龙楠, voice: longnan_v3, g: m, age: 25~30岁, langs: [zh, en], trait: 睿智青年男, scene: 有声书}
+  - {name: 龙婉君, voice: longwanjun_v3, g: f, age: 20~30岁, langs: [zh, en], trait: 细腻柔声女, scene: 有声书}
+  - {name: 龙逸尘, voice: longyichen_v3, g: m, age: 20~30岁, langs: [zh, en], trait: 洒脱活力男, scene: 有声书}
+  - {name: 龙老伯, voice: longlaobo_v3, g: m, age: 60岁以上, langs: [zh, en], trait: 沧桑岁月爷, scene: 有声书}
+  - {name: 龙老姨, voice: longlaoyi_v3, g: f, age: 60岁以上, langs: [zh, en], trait: 烟火从容阿姨, scene: 有声书}
+  # ---- 短视频配音 / 直播带货 / 新闻播报 ----
+  - {name: 龙机器, voice: longjiqi_v3, g: "n", age: 20~30岁, langs: [zh, en], trait: 呆萌机器人, scene: 短视频配音}
+  - {name: 龙猴哥, voice: longhouge_v3, g: m, age: 20~25岁, langs: [zh, en], trait: 经典猴哥, scene: 短视频配音}
+  - {name: 龙黛玉, voice: longdaiyu_v3, g: f, age: 15~25岁, langs: [zh, en], trait: 娇率才女音, scene: 短视频配音}
+  - {name: 龙安燃, voice: longanran_v3, g: f, age: 30~40岁, langs: [zh, en], trait: 活泼质感女, scene: 直播带货}
+  - {name: 龙安宣, voice: longanxuan_v3, g: f, age: 30~40岁, langs: [zh, en], trait: 经典直播女, scene: 直播带货}
+  - {name: 龙硕, voice: longshuo_v3, g: m, age: 25~30岁, langs: [zh, en], trait: 博才干练男, scene: 新闻播报}
+  - {name: 龙书, voice: longshu_v3, g: m, age: 20~25岁, langs: [zh, en], trait: 沉稳青年男, scene: 新闻播报}
+  - {name: Bella, voice: loongbella_v3, g: f, age: 25~30岁, langs: [zh, en], trait: 精准干练女, scene: 新闻播报}

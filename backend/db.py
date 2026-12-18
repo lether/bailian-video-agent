@@ -64,6 +64,7 @@ _MIGRATIONS = [
     ("sessions", "input_tokens", "INTEGER DEFAULT 0"),
     ("sessions", "cached_tokens", "INTEGER DEFAULT 0"),
     ("sessions", "paused", "INTEGER DEFAULT 0"),
+    ("projects", "voices_json", "TEXT DEFAULT '{}'"),
 ]
 
 

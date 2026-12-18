@@ -253,7 +253,8 @@ async def storyboard_get(ctx, args):
         return {"error": "项目还没有分镜"}
     shots = ctx.db.scalars(select(Shot).where(Shot.storyboard_id == sb.id).order_by(Shot.idx)).all()
     out = {"storyboard_id": sb.id, "version": sb.version, "status": sb.status,
-           "spec": jload(sb.spec_json), "shots": [_shot_summary(s) for s in shots]}
+           "spec": jload(sb.spec_json), "voices": jload(ctx.project.voices_json, {}),
+           "shots": [_shot_summary(s) for s in shots]}
     st = _scene_transitions(ctx, shots)
     if st:
         out["scene_transitions"] = st   # 剧本场末转场意图：剪辑师据此落场界缝（缺省硬切不列）

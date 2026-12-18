@@ -241,6 +241,24 @@
     </div>
   </div>
 
+  <!-- 选择语音弹层：浏览百炼预置音色 / 该角色的声音（上传样本） -->
+  <div class="modal hidden" id="voice-modal">
+    <div class="modal-card voice-card">
+      <div class="modal-head">
+        <b id="voice-title">选择语音</b>
+        <span class="voice-sub" id="voice-sub">预览并选择角色的语音</span>
+        <span class="spacer"></span>
+        <button class="icobtn" id="voice-close">✕</button>
+      </div>
+      <div class="voice-tabs">
+        <button class="voice-tab on" data-vtab="browse">浏览声音</button>
+        <button class="voice-tab" data-vtab="mine">该角色的声音</button>
+      </div>
+      <div class="voice-body" id="voice-body"></div>
+      <input type="file" accept=".mp3,.wav,.m4a,audio/mpeg,audio/wav,audio/x-m4a,audio/mp4" id="vm-file" class="hidden">
+    </div>
+  </div>
+
   <div id="toasts" class="toasts"></div>
   <script src="/app.js"></script>
 </body>

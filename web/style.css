@@ -715,6 +715,62 @@ textarea.sp-in { display: block; resize: none; overflow: hidden; min-height: 1.9
 .ad-comp-bar select { border: 1px solid var(--line2); border-radius: 8px; background: var(--gray-bg); padding: 6px 8px; font-family: inherit; font-size: 12px; color: #3f3f46; outline: none; max-width: 190px }
 #ad-send { flex: none; min-width: 96px; justify-content: center }
 .modal-body audio { width: 80%; margin: 60px 0 }
+/* 角色卡语音：角色名 + 当前音色 + 选择语音（弹窗）/ 描述生成音色 */
+.ad-vrow { display: flex; gap: 6px }
+.ad-vrow .gbtn { flex: 1; justify-content: center; padding: 5px 4px; font-size: 11.5px; white-space: nowrap }
+.ad-voice-cur { display: flex; align-items: center; gap: 6px; min-height: 28px; font-size: 12.5px; color: #3f3f46 }
+.ad-voice-cur .nm, .ad-vitem .nm { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.ad-vplay { flex: none; height: 24px; padding: 0 10px; border-radius: 999px; border: 1px solid var(--line2); background: var(--gray-bg); cursor: pointer; font-size: 11.5px; font-family: inherit; line-height: 1; color: var(--sub); white-space: nowrap }
+.ad-vplay:hover, .ad-vplay.on { background: var(--lime); border-color: var(--lime); color: var(--lime-ink) }
+.ad-vx { flex: none; border: none; background: transparent; padding: 0 2px; font-size: 11.5px; color: var(--dim); cursor: pointer; font-family: inherit }
+.ad-vx:hover { color: #b91c1c }
+.ad-vdesign { display: flex; flex-direction: column; gap: 6px }
+.ad-vpresets { display: flex; flex-wrap: wrap; gap: 4px }
+.ad-vpresets button { border: 1px solid var(--line2); background: transparent; border-radius: 999px; padding: 1px 9px; font-size: 11px; color: var(--sub); cursor: pointer; font-family: inherit }
+.ad-vpresets button:hover { border-color: var(--dim); color: var(--ink) }
+
+/* ===== 选择语音弹窗：浏览百炼预置音色 / 该角色的声音 ===== */
+#voice-modal { z-index: 55 }
+.voice-card { width: min(720px, 92vw); height: min(78vh, 760px) }
+.voice-card .modal-head b { font-size: 15px }
+.voice-sub { font-size: 12px; color: var(--dim); margin-left: 2px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.voice-tabs { display: flex; align-items: center; gap: 4px; padding: 0 16px; border-bottom: 1px solid var(--line2); flex: none }
+.voice-tab { border: none; background: transparent; font-family: inherit; font-size: 13px; color: var(--sub); padding: 11px 12px 9px; cursor: pointer; border-bottom: 2px solid transparent; margin-bottom: -1px }
+.voice-tab.on { color: var(--ink); font-weight: 700; border-color: var(--ink) }
+.voice-body { flex: 1; min-height: 0; overflow-y: auto; padding: 14px 16px 16px; display: flex; flex-direction: column; gap: 10px; background: #fff }
+.vm-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; flex: none }
+.vm-search { flex: 1 1 150px; min-width: 130px; border: 1px solid var(--line2); border-radius: 8px; background: var(--gray-bg); padding: 7px 10px; font-family: inherit; font-size: 12.5px; color: #3f3f46; outline: none }
+.vm-search:focus { border-color: var(--dim); background: #fff }
+.vsegs { display: flex; border: 1px solid var(--line2); border-radius: 8px; overflow: hidden }
+.vseg { border: none; background: #fff; font-family: inherit; font-size: 12px; color: var(--sub); padding: 6px 12px; cursor: pointer }
+.vseg + .vseg { border-left: 1px solid var(--line2) }
+.vseg.on { background: var(--ink); color: #fff }
+.vm-bar select { border: 1px solid var(--line2); border-radius: 8px; background: var(--gray-bg); padding: 6px 8px; font-family: inherit; font-size: 12px; color: #3f3f46; outline: none; max-width: 150px }
+.vm-count { font-size: 12px; color: var(--dim); flex: none }
+.vm-list { display: flex; flex-direction: column; border: 1px solid var(--line2); border-radius: 10px; overflow: hidden }
+.vrow { display: flex; align-items: center; gap: 12px; padding: 11px 14px; border-bottom: 1px solid var(--line2); background: #fff }
+.vrow:last-child { border-bottom: none }
+.vrow:hover, .vrow.on { background: var(--gray-bg) }
+.vrow.cur { background: var(--lime-tint) }
+.vplay { flex: none; height: 30px; padding: 0 11px; border-radius: 999px; border: 1px solid var(--line2); background: #fff; cursor: pointer; font-size: 11.5px; font-family: inherit; line-height: 1; color: var(--sub); white-space: nowrap }
+.vplay:hover, .vplay.on { background: var(--lime); border-color: var(--lime); color: var(--lime-ink) }
+.vinfo { flex: 1; min-width: 0 }
+.vname { font-size: 13.5px; font-weight: 700; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.vdesc { font-size: 12px; color: var(--sub); overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.vtags { display: flex; flex-wrap: wrap; gap: 4px; justify-content: flex-end; max-width: 40%; flex: none }
+.vtag { font-size: 11px; color: var(--sub); background: var(--gray-bg); border-radius: 999px; padding: 1px 8px; white-space: nowrap }
+.vtag.cur { background: var(--lime); color: var(--lime-ink); font-weight: 700 }
+.vuse { flex: none; padding: 5px 12px; font-size: 12px; white-space: nowrap; justify-content: center; min-width: 56px }
+.vx { flex: none; border: none; background: transparent; color: var(--dim); cursor: pointer; font-size: 13px; padding: 0 2px; font-family: inherit }
+.vx:hover { color: #b91c1c }
+/* 对话里的音色试听条：执行轨迹默认折叠，听声音的入口单独放一条 */
+.voice-note { margin: 2px 0 4px }
+.vchip.on { background: var(--lime); border-color: var(--lime); color: var(--lime-ink) }
+.vm-up { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; padding: 26px 12px; border: 1.5px dashed var(--faint); border-radius: 12px; color: var(--sub); font-size: 13px; cursor: pointer; text-align: center; flex: none }
+.vm-up:hover, .vm-up.drag { border-color: var(--dim); background: var(--gray-bg); color: var(--ink) }
+.vm-up .hint { font-size: 11.5px; color: var(--dim) }
+.vm-note { font-size: 12px; color: var(--dim); line-height: 1.7; flex: none }
+.vm-empty { padding: 26px 12px; text-align: center; font-size: 12.5px; color: var(--dim) }
 
 /* ===== Toast ===== */
 .toasts { position: fixed; left: 14px; bottom: 14px; display: flex; flex-direction: column; gap: 8px; z-index: 60 }

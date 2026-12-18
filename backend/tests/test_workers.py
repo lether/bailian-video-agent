@@ -643,7 +643,7 @@ def test_story_script_worker_separation():
 
 def test_story_length_contract():
     """故事长度口径（用户裁定）：字数不做硬性限制，按叙事自然展开；
-    但工具描述/Worker 提示词/自检轮/Skill 多层保留"四拍完整不写梗概"质量约束。"""
+    但工具描述/Worker 提示词/自检轮/Skill 多层保留"单章节奏完整不写梗概"质量约束。"""
     from backend.tools import registry
     from backend.harness import skills
     registry._ensure_loaded()

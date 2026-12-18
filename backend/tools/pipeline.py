@@ -457,13 +457,13 @@ async def pipeline_get(ctx, args):
 
 registry.register(
     "brief_create", "S1 主题规划：产出创意故事简报（theme/chapters/story/logline/narrative_arc/style/audience/tone/"
-    "total_duration/aspect/audio_plan）。故事按章生成：chapters=[{title,text}]（每章一个叙事段落，"
-    "字数按叙事自然展开不做硬性限制，四拍完整：目标→阻碍→转折→钩子，禁止写成一句目标一句结果的梗概），"
+    "total_duration/aspect/audio_plan）。故事按章生成：chapters=[{title,text}]（每章一个完整叙事单元，"
+    "字数按叙事自然展开不做硬性限制，单章节奏完整：铺垫→冲突升级→爆发反转→钩子，禁止写成一句目标一句结果的梗概），"
     "story 为各章正文拼接全文；剧本据此改编。用户不想写故事时走 synopsis 直达：content.synopsis=true，"
     "chapters 为幕概要（每幕 1-2 句），随后 script_create 直接产剧本，概要与剧本一并确认。长视频产线起点，草稿需用户确认。",
     {"type": "object", "properties": {
         "content": {"type": "object", "description": "简报内容：theme, chapters(分章故事 [{title,text}]，至少 1 章，"
-                    "字数按叙事自然展开，四拍完整不写梗概；synopsis 幕概要/novel 摘录除外), "
+                    "字数按叙事自然展开，单章节奏完整不写梗概；synopsis 幕概要/novel 摘录除外), "
                     "story(各章正文拼接全文), logline, narrative_arc, style, audience, tone, total_duration, aspect, audio_plan"},
     }, "required": ["content"]},
     brief_create,
@@ -483,7 +483,7 @@ registry.register(
         "mode": {"type": "string", "enum": ["replace", "append"],
                  "description": "replace=整体替换（默认）；append=只传新章追加到末尾"},
         "chapters": {"type": "array", "items": {"type": "object"},
-                     "description": "replace 时为全部章节；append 时仅为新增章，至少 1 章；字数按叙事自然展开，四拍完整不写梗概"},
+                     "description": "replace 时为全部章节；append 时仅为新增章，至少 1 章；字数按叙事自然展开，单章节奏完整不写梗概"},
         "total_duration": {"type": "number", "description": "可选：同步简报总时长（秒）"},
     }, "required": ["brief_id", "chapters"]},
     story_update,

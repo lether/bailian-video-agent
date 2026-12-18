@@ -1202,6 +1202,25 @@ def test_script_density_contract():
     assert "patch" in props["mode"]["enum"] and {"idx", "remove"} <= set(props)
 
 
+def test_storyboard_prompt_formula_contract():
+    """提示词公式多层一致且只用 HappyWan 官方口径（用户裁定：不要其他模型的公式）：
+    基础公式（主体+场景+动作或事件+参考素材）/复杂镜四要素写进工具描述 / 提示词师提示词 / Skill；
+    排除项与素材绑定三态进提示词与自检轮；「万相公式」字样不再出现在任何一层。"""
+    from backend.harness import skills, workers
+    registry._ensure_loaded()
+    skill = skills.load("wan-video-prompting")
+    for text in (registry._TOOLS["storyboard_create"]["description"],
+                 workers.WORKERS["storyboarder"]["system"], skill):
+        assert "动作或事件" in text and "四要素" in text
+        assert "万相" not in text
+    for text in (workers.WORKERS["storyboarder"]["system"], workers.STORYBOARD_CRITIQUE_PROMPT):
+        assert "排除项" in text
+    assert "三态" in skill and "三态" in workers.STORYBOARD_CRITIQUE_PROMPT
+    assert "完整示例" in skill and "交接摘要" in skill   # 对齐官方：要有输入→落库→交接摘要的完整走样，不只片段示例
+    tpl = skills.load("wan-video-prompting", ref="templates/storyboard-template.md")
+    assert "动作或事件" in tpl and "三态" in tpl
+
+
 async def test_script_batch_progress_note(db, session, project):
     """分批落库完成度：首批只写了部分时长 → 工具结果明确提示「尚未写完、继续 append」（防首批写完就交接）；
     写满后不再提示；超出简报时长另行提醒。"""

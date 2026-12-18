@@ -23,7 +23,7 @@ C 是直达接力（story-writer 落库小说 → screenwriter 改编 → storyb
 | character_index / CHAR_xxx | characters 逐字块 + asset_tag | 本名+外观，不用编号 |
 | shots[].shot_id / scene_id | idx + beat_idx | 镜号自动编号，节拍关联显式填 |
 | shots[].duration | shots[].duration | 2-30s 整数 |
-| shots[].description_cn | shots[].prompt | 中文生成提示词（按万相公式/四要素一次写成，落库即可生成） |
+| shots[].description_cn | shots[].prompt | 中文生成提示词（按 HappyWan 官方公式/四要素一次写成，落库即可生成） |
 | shots[].image_prompt / video_prompt | shots[].prompt（一次写成） | 分镜阶段直接写生成提示词，无单独优化阶段 |
 | shots[].characters | anchors/refs 绑定 + characters 注入 | 参考图 asset_id |
 | shots[].reference_image | refs / anchors | 初始为空=先出图再出视频（S3 闸门） |

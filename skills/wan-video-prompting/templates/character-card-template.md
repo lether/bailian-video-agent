@@ -2,7 +2,7 @@
 
 消化自 xiaoshuojubenzhuanfenjing 的 character-card-template（原包 CHAR_xxx 编号+英文立绘 prompt），
 重写为本项目角色卡工艺：编号转译为 canon 本名+asset_tag；英文立绘 prompt 转译为中文画面描述
-（万相中文友好，可直接作为生成提示词）；落盘文件转译为 DB 资产链。
+（HappyWan 中文友好，可直接作为生成提示词）；落盘文件转译为 DB 资产链。
 提示词师职责是**核对**角色卡与 characters 逐字块一致，外观设定源头在 canon/manifest（编剧负责）。
 
 ## 角色卡要素清单（asset_tag 角色卡应包含）

@@ -1,6 +1,6 @@
 # 全流程走查示例（story-writer 对照用）
 
-消化自 fanqie-story-writing 的 execution-example，重写为本项目工具链版本：
+消化自 @laoxi/fanqiexiaoshuoxiezuo的创作流程，重写为本项目工具链版本：
 示例任务"30s 婚姻家庭题材短故事"。各步工艺依据见对应参考文件，此处只走流程与落库形态。
 
 ## 1. 构思（ideation.md）

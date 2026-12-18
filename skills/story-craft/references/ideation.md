@@ -1,6 +1,6 @@
 # 选题与创意评估（story-writer 构思期参考）
 
-消化自 fanqie-story-writing 的 idea-scoring / hotspot-grafting / platform-algorithm，
+消化自 @laoxi/fanqiexiaoshuoxiezuo的 prompt-guide / plot-structures 与爆款故事法则，
 口径适配本项目：产物是 brief_create 的分章故事（chapters），不是长篇连载；
 "读者"即短视频观众，留存指标对应完播率而非翻页率。
 

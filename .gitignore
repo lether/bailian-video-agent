@@ -17,6 +17,7 @@ web/dist/
 .npm_cache/
 .agents/
 skills-lock.json
+.skills_store_lock.json
 .tmp_node/
 
 # 系统

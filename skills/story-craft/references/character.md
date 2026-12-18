@@ -1,6 +1,6 @@
 # 人物铸造工艺（story-writer 设计期参考）
 
-消化自 fanqie-story-writing 的 character-design，落点适配本项目：
+消化自 @laoxi/fanqiexiaoshuoxiezuo的 character-building，落点适配本项目：
 人物设定写进 brief chapters 与角色描述，经用户确认后成为 canon 逐字块；
 外观逐字描述由编剧进 script.manifest.characters（身份锁源头），本文件只管"人物怎么设计才立得住"。
 

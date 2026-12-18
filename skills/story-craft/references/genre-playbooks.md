@@ -1,6 +1,6 @@
 # 品类打法手册（story-writer 按题材选用）
 
-消化自 fanqie-story-writing 的 category-strategies（18 品类），适配本项目：
+消化自 @laoxi/fanqiexiaoshuoxiezuo的 plot-structures 与品类打法（18 品类），适配本项目：
 篇幅/章数不采用长篇口径，按 SKILL.md 时长→章节映射；钩子为句式灵感库，
 用时必须具体化到本故事的人物与场景，禁止照搬原句。品类结构变体见 structure.md。
 

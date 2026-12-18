@@ -17,6 +17,9 @@ def test_l1_summary_stays_thin():
     s = skills.summary()
     assert "story-craft" in s and "screenwriting-craft" in s
     assert "死区判定" not in s                            # 正文不进 L1
+    # L1 description 会拼进每个 Worker 的 system（含 story-writer）：
+    # 不得带短剧/短视频口径，否则故事层被注入短视频先验
+    assert "短剧" not in s and "短视频" not in s
 
 
 def test_builtin_skills_all_bound():
@@ -45,7 +48,8 @@ def test_l2_appends_ref_index():
 
 def test_l3_load_ref_digest():
     text = skills.load("screenwriting-craft", ref="references/adaptation-core.md")
-    assert "短剧" in text
+    assert "改编铁则" in text                              # 通用影视改编工艺（非短剧口径）
+    assert "短剧" not in text and "短视频" not in text
     assert "消化自" in text                               # 有机融合：消化重写非照抄
     assert "script_create" in text
 

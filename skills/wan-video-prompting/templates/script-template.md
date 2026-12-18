@@ -3,7 +3,7 @@
 消化自 xiaoshuojubenzhuanfenjing 的 script-template（原包【场景 NN】文学剧本格式），
 重写为本项目 script_create 的 beats/manifest 结构化载荷。
 文学剧本的场景头/画面/音效/情绪标注转译为 beat 字段；改编铁则见 screenwriting-craft。
-示例题材：悬疑短剧开篇（总时长 30s，节拍时长之和 = brief.total_duration）。
+示例题材：悬疑开篇（节拍时长之和 = brief.total_duration，用户未指定时由故事内容自然展开）。
 
 ## beats 示例
 

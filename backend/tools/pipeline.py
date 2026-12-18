@@ -457,14 +457,17 @@ async def pipeline_get(ctx, args):
 
 registry.register(
     "brief_create", "S1 主题规划：产出创意故事简报（theme/chapters/story/logline/narrative_arc/style/audience/tone/"
-    "total_duration/aspect/audio_plan）。故事按章生成：chapters=[{title,text}]（每章一个完整叙事单元，"
+    "aspect/audio_plan）。故事按章生成：chapters=[{title,text}]（每章一个完整叙事单元，"
     "字数按叙事自然展开不做硬性限制，单章节奏完整：铺垫→冲突升级→爆发反转→钩子，禁止写成一句目标一句结果的梗概），"
-    "story 为各章正文拼接全文；剧本据此改编。用户不想写故事时走 synopsis 直达：content.synopsis=true，"
+    "story 为各章正文拼接全文；剧本据此改编。故事与视频时长解耦：total_duration 可选，仅用户明确指定视频总时长时记录，"
+    "不是故事创作输入，章节数/章长/字数不受其约束，不得据此压缩故事（未指定时由剧本阶段按故事自然累计）。"
+    "用户不想写故事时走 synopsis 直达：content.synopsis=true，"
     "chapters 为幕概要（每幕 1-2 句），随后 script_create 直接产剧本，概要与剧本一并确认。长视频产线起点，草稿需用户确认。",
     {"type": "object", "properties": {
         "content": {"type": "object", "description": "简报内容：theme, chapters(分章故事 [{title,text}]，至少 1 章，"
                     "字数按叙事自然展开，单章节奏完整不写梗概；synopsis 幕概要/novel 摘录除外), "
-                    "story(各章正文拼接全文), logline, narrative_arc, style, audience, tone, total_duration, aspect, audio_plan"},
+                    "story(各章正文拼接全文), logline, narrative_arc, style, audience, tone, aspect, audio_plan, "
+                    "total_duration(可选：仅用户明确指定时填，不约束故事篇幅)"},
     }, "required": ["content"]},
     brief_create,
 )

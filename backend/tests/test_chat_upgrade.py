@@ -236,12 +236,14 @@ async def test_stop_rest_three_states(db, project, session):
     assert s.status == "idle" and not s.pending_json
     assert "已停止" in jload(_msgs(db, session.id, "assistant")[-1].content_json)["text"]
     guardrails.clear_paused(session.id)
-    # 运行中：旗标下达，由 Loop 收尾
+    # 运行中（有存活回合）：旗标下达，由 Loop 收尾
     session.status = "running"
     db.commit()
+    loop._live.add(session.id)
     r = client.post(f"/api/sessions/{session.id}/stop").json()
     assert r["stopping"] is True and guardrails.stop_requested(session.id)
     guardrails.clear_stop(session.id)
+    loop._live.discard(session.id)
     assert client.post("/api/sessions/nope/stop").status_code == 404
 
 
@@ -341,6 +343,61 @@ async def test_skill_upload_md_and_zip(tmp_skills):
         skills.install_upload("evil.zip", evil.getvalue())
     with pytest.raises(ValueError):
         skills.install_upload("bad.txt", b"x")
+
+
+async def test_skill_upload_zip_junk_and_gbk_names(tmp_skills):
+    """压缩包边界：Finder 压缩带的 __MACOSX/._* 与 .DS_Store 不再被当成第二个顶层目录（整包被拒），
+    也不落进技能目录；Windows 本地编码（GBK）文件名还原；隐藏文件不进参考索引。"""
+    buf = BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("pack/SKILL.md", "---\nname: finder-pack\ndescription: 压缩包\n---\n正文")
+        zf.writestr("pack/.DS_Store", b"\x00")
+        zf.writestr("__MACOSX/._pack/SKILL.md", b"\x00\x05\x16\x07")
+        zf.writestr("pack/references/ABCD.md", "# 模板\n示例")   # 占位名与 GBK「模板.md」等长（7 字节）
+    # 模拟 Windows 本地编码打包：条目名是 GBK 字节且未置 UTF-8 标志（zipfile 写不出这种包，按等长字节替换）
+    data = buf.getvalue().replace(b"pack/references/ABCD.md",
+                                  b"pack/references/" + "模板.md".encode("gbk"))
+    s = skills.install_upload("finder.zip", data)
+    assert s["name"] == "finder-pack"
+    root = tmp_skills / "finder-pack"
+    assert not (root / "__MACOSX").exists() and not (root / ".DS_Store").exists()
+    assert skills.list_refs("finder-pack") == ["references/模板.md"]   # 文件名还原 + 隐藏文件不进索引
+    assert "示例" in skills.load("finder-pack", ref="references/模板.md")
+    assert "references/模板.md" in skills.load("finder-pack")       # L2 末尾索引可见
+
+
+async def test_subagent_load_skill_fulltext_and_events(db, project, session, monkeypatch):
+    """子代理加载 Skill：结果不被通用 4000 截断（旧实现硬编码 [:4000]，Skill 参考索引读不到）；
+    System 带 Skill 目录；思考流与工具开始执行事件与 Worker 同口径上屏。"""
+    from backend.harness import events
+    from backend.tools import subagent
+    from backend.tools.registry import ToolContext
+
+    seen = {}
+    pushed = []
+    orig_push = events.push
+    monkeypatch.setattr(events, "push", lambda sid, t, p: (pushed.append((t, p)), orig_push(sid, t, p))[1])
+
+    async def fake_chat(messages, **kw):
+        seen.setdefault("system", messages[0]["content"])
+        if not seen.get("loaded"):
+            seen["loaded"] = True
+            await kw["on_reasoning"]("先读工艺再核查…")
+            return {"text": "", "usage": {}, "tool_calls": [
+                {"id": "s1", "name": "load_skill", "arguments": json.dumps({"name": "wan-video-prompting"})}]}
+        seen["tool"] = messages[-1]["content"]
+        return {"text": "核查完成", "tool_calls": [], "usage": {}}
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    r = await subagent.spawn_subagent(ToolContext(db=db, project=project, session=session),
+                                      {"task": "读分镜工艺后核查"})
+    assert r["summary"] == "核查完成" and r["steps"] == 2
+    assert "可用 Skills" in seen["system"] and "wan-video-prompting" in seen["system"]
+    assert len(seen["tool"]) > config.TOOL_RESULT_CHARS                 # 全文进子代理上下文
+    assert "references/shot-grammar.md" in seen["tool"]               # 末尾参考索引完整
+    calls = [p for t, p in pushed if t == "worker_call"]
+    assert [c["tool"] for c in calls] == ["load_skill"] and calls[0]["role"] == "subagent"
+    assert any(t == "worker_thinking" and p["role"] == "subagent" for t, p in pushed)
 
 
 async def test_skills_rest(db, session, tmp_skills):

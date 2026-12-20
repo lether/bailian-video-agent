@@ -5,6 +5,8 @@
 """
 from __future__ import annotations
 
+import re
+
 from sqlalchemy import select
 
 from .. import config
@@ -157,6 +159,32 @@ def _progress_note(brief, beats, total) -> str:
     return f" 注意：节拍总时长 {total} 秒已超出简报的 {want} 秒，如非用户要求请先与用户确认。"
 
 
+_PROLOGUE_NUM = re.compile(r"\d+(\.\d+)?")   # 序章「总时长」标签值里的秒数（「90 秒」取 90）
+
+
+def _sync_prologue(c: dict, text: str):
+    """序章·基础设定同步：原文落 prologue（canon/快照注入、下游逐字承接的就是这段原文），
+    标签行解析回结构化字段（canon.parse_prologue，与界面保存同口径）；未出现的标签保持旧值。
+    返回校验错误（None 为通过）：总时长先校验再写字段，出错时序章与设定都保持原样。"""
+    fields = canon.parse_prologue(text)
+    td = str(fields.get("total_duration", "")).strip()
+    if td:
+        m = _PROLOGUE_NUM.search(td)
+        sec = float(m.group(0)) if m else 0.0
+        if sec <= 0:
+            return "序章「总时长」需为大于 0 的数字（如「总时长：90 秒」），或不写该行"
+        fields["total_duration"] = sec
+    else:
+        fields.pop("total_duration", None)
+    c["prologue"] = text
+    for key in ("logline", "style", "audio_plan", "total_duration"):
+        if key in fields:
+            c[key] = fields[key]
+    if "aspect" in fields:
+        c["aspect"] = fields["aspect"] or "16:9"
+    return None
+
+
 async def story_update(ctx, args):
     b = ctx.db.get(Brief, args["brief_id"])
     if b is None or b.project_id != ctx.project.id:
@@ -168,34 +196,47 @@ async def story_update(ctx, args):
         if not title or not text:
             return {"error": f"第 {i + 1} 章缺少标题或正文"}
         chapters.append({"title": title, "text": text})
-    if not chapters:
+    # 序章·基础设定全文（可选）：用户诉求涉及一句话故事/风格/声音/画幅/总时长时由 Worker 传入同步；
+    # 只改基础设定可不传 chapters（章节原样保留），未传 prologue 时序章与设定原样保留
+    prologue = str(args.get("prologue") or "").strip()
+    if not chapters and not prologue:
         return {"error": "chapters 不能为空"}
     c = jload(b.content_json)
+    if prologue:
+        err = _sync_prologue(c, prologue)
+        if err:
+            return {"error": err}
     old_story = str(c.get("story") or "")
     appended = 0
-    if args.get("mode") == "append":
-        # 新增章：只传新章，现有章节在库内保留（旧简报无 chapters 按空行分段降级）
-        existing = c.get("chapters") or [
-            {"title": f"第{i + 1}章", "text": p}
-            for i, p in enumerate(x.strip() for x in str(c.get("story") or "").split("\n") if x.strip())]
-        appended = len(chapters)
-        chapters = existing + chapters
-    c["chapters"] = chapters
-    c["story"] = "\n\n".join(ch["text"] for ch in chapters)
+    edited = bool(chapters)
+    if chapters:
+        if args.get("mode") == "append":
+            # 新增章：只传新章，现有章节在库内保留（旧简报无 chapters 按空行分段降级）
+            existing = c.get("chapters") or [
+                {"title": f"第{i + 1}章", "text": p}
+                for i, p in enumerate(x.strip() for x in str(c.get("story") or "").split("\n") if x.strip())]
+            appended = len(chapters)
+            chapters = existing + chapters
+        c["chapters"] = chapters
+        c["story"] = "\n\n".join(ch["text"] for ch in chapters)
+    chapters = c.get("chapters") or []
     if args.get("total_duration"):
         c["total_duration"] = args["total_duration"]  # 剧本加长扩写时同步总时长
     b.content_json = jdump(c)
     b.status = "draft"
     stale = mark_scripts_stale(ctx.db, b.id)
     canon.record_decision(ctx.db, ctx.project,
-                          f"故事改稿（{args.get('mode') or 'replace'}）：现 {len(chapters)} 章，"
-                          f"新章标题={[ch['title'] for ch in chapters[-3:]]}，回草稿待重新确认")
+                          f"故事改稿（{(args.get('mode') or 'replace') if edited else '仅基础设定'}）："
+                          f"现 {len(chapters)} 章，新章标题={[ch['title'] for ch in chapters[-3:]]}，"
+                          f"{'序章·基础设定已同步，' if prologue else ''}回草稿待重新确认")
     ctx.db.flush()
     return {"brief_id": b.id, "status": b.status, "chapters": len(chapters), "updated": True,
             **({"appended": appended} if appended else {}),
+            **({"prologue_updated": True} if prologue else {}),
             **({"stale_scripts": stale} if stale else {}),
-            **(_shrink_warning(old_story, c["story"]) if args.get("mode") != "append" else {}),
-            "note": "故事已更新并回草稿：向用户展示修改后各章，获同意后重新 brief_confirm（剧本需据新故事改编）。"
+            **(_shrink_warning(old_story, c["story"]) if edited and args.get("mode") != "append" else {}),
+            "note": "故事已更新并回草稿：向用户展示修改后各章" + ("与序章·基础设定" if prologue else "")
+                    + "，获同意后重新 brief_confirm（剧本需据新故事改编）。"
                     + (f" 据旧故事改编的 {stale} 份剧本已同步回草稿，需修订后重新确认。" if stale else "")}
 
 
@@ -479,6 +520,7 @@ registry.register(
 registry.register(
     "story_update", "修改文字故事：mode=replace（默认，按用户意见整体重写 chapters [{title,text}]）；"
     "mode=append（新增章节：只传新章，现有章节自动保留，用户给主题时为新章补全标题与正文）。story 自动拼接。"
+    "可选 prologue 同步序章·基础设定（一句话故事/风格/声音/画幅/总时长）：用户诉求涉及基础设定时传入，只改基础设定可不传 chapters。"
     "可选 total_duration 同步总时长（剧本加长扩写时用）。"
     "简报回草稿需重新 brief_confirm；已确认的剧本会同步回草稿（stale），须据新故事 script_update 修订后重新确认。",
     {"type": "object", "properties": {
@@ -486,14 +528,17 @@ registry.register(
         "mode": {"type": "string", "enum": ["replace", "append"],
                  "description": "replace=整体替换（默认）；append=只传新章追加到末尾"},
         "chapters": {"type": "array", "items": {"type": "object"},
-                     "description": "replace 时为全部章节；append 时仅为新增章，至少 1 章；字数按叙事自然展开，单章节奏完整不写梗概"},
+                     "description": "replace 时为全部章节；append 时仅为新增章，至少 1 章；字数按叙事自然展开，单章节奏完整不写梗概；只改序章·基础设定时可不传（章节原样保留）"},
+        "prologue": {"type": "string",
+                     "description": "可选：序章·基础设定全文，按标签行「一句话故事：/风格：/声音：/总时长：N 秒/画幅：」书写，标签行解析回对应字段。"
+                                    "以工件快照 brief.prologue 全文为底只改涉及项、其余逐字保留；用户诉求未涉及基础设定时不传（原样保留）"},
         "total_duration": {"type": "number", "description": "可选：同步简报总时长（秒）"},
-    }, "required": ["brief_id", "chapters"]},
+    }, "required": ["brief_id"]},
     story_update,
 )
 registry.register(
     "script_create", "S2 剧本生成：按简报写场景节拍（scene/action/dialogue_or_narration/emotion/"
-    "duration_sec/shot_hints）与资产清单 manifest（characters/scenes/props）。"
+    "duration_sec/shot_hints）与资产清单 manifest（characters/scenes/props）。节拍只写戏，不写来源章节等出处标注；"
     "剧本密度：每拍 3-5 秒（上限 6 秒）、一拍一个动作或一句台词、一场多拍（至少 3 拍）；"
     "场末拍可写 transition 转场意图（cut 硬切缺省 / dissolve 叠化 / fadeblack 黑场 / fadewhite 白场），页面靠右标记据此显示；"
     f"一场总时长 ≤{config.max_video_duration()} 秒（默认视频模型单次生成的最长时长），超长场拆成多个场；"

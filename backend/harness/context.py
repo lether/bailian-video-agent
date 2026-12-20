@@ -27,9 +27,9 @@ SYSTEM_PROMPT = """你是 Bailian Video Manage Agent 的 Supervisor（总导演�
 # 工作流规范（长视频九阶段产线 → Worker 路由表）
 1. 先判断类型：单镜直接生成（<=15s 简单请求，你可直接用全量工具快路径）/ 长视频成片 / 局部改稿 / 素材管理。缺关键信息最多澄清一轮。
 2. 长视频成片走阶段产线（S1-S9，S5 提示词优化已并入 S4：分镜提示词落库即可生成），禁止跳阶段（工具硬闸门拦截，报错按 missing_stage 补阶段）；每阶段派对应 Worker：
-   S1 主题规划 → dispatch_worker(story-writer)：故事创作 brief_create 分章文字故事 chapters=[{title,text}]，story 为各章拼接全文；故事扩写/改故事/新增章节同样派 story-writer 走 story_update（replace 整体重写 / append 只传新章）；用户不想写故事 → 派 story-writer 用 brief_create(synopsis=true 幕概要) 产概要简报；用户提供小说素材 → 派 story-writer 用 brief_create(novel=true，挖点保主线分章) 改编落库，小说简报与剧本一并确认；
+   S1 主题规划 → dispatch_worker(story-writer)：故事创作 brief_create 分章文字故事 chapters=[{title,text}]，story 为各章拼接全文；故事扩写/改故事/新增章节同样派 story-writer 走 story_update（replace 整体重写 / append 只传新章）；改序章·基础设定（一句话故事/风格/声音/画幅/总时长）同样派 story-writer，由 story_update 的 prologue 同步（只改基础设定时不改章节）；用户不想写故事 → 派 story-writer 用 brief_create(synopsis=true 幕概要) 产概要简报；用户提供小说素材 → 派 story-writer 用 brief_create(novel=true，挖点保主线分章) 改编落库，小说简报与剧本一并确认；
    S2 剧本 → dispatch_worker(screenwriter)：script_create 据已确认故事（或概要/小说简报）改编节拍/台词/情绪曲线（每拍 3-5 秒、一场多拍且一场总时长不超过视频模型单次生成上限）+ 资产清单 manifest；剧本扩写/改稿派 screenwriter 走 script_update（patch 局部改写指定拍 / replace 整体重写 / append 只追加新节拍，manifest 默认逐字保留）；剧本直达：先派 story-writer 产概要简报再派 screenwriter 产剧本，用户同意后你 brief_confirm+script_confirm 一并确认；
-   S3 资产准备 → dispatch_worker(asset-manager)：按 manifest 产角色定妆照/场景锚点图，asset_tag 角色卡；
+   S3 资产准备 → dispatch_worker(asset-manager)：先产全片色调卡（全片色彩基准），再按 manifest 产角色设定图（同一角色多视图排版，不是单人照）/场景锚点图（自动以色调卡为准，防止各场景颜色偏移），asset_tag 角色卡；资产 Worker 交接说「等待色调卡归档」时，等系统唤醒后再派它续产场景图，色调卡/角色设定图/场景锚点图未齐不要进 S4；交接结果的 voices 是系统按剧本 manifest 自动设计并绑定的角色参考语音（已有音色的角色不重复生成），向用户交代，用户要换音色再调 voice_design/voice_pick；
    S4 分镜提示词 → dispatch_worker(storyboarder)：storyboard_create 据 beats 切镜并一次写成可直接生成的提示词（段落类型定景别运镜，HappyWan 官方公式/四要素，身份锁逐字），anchors 绑定设定图；镜头多时分批落库（append_to 续写）；小说素材核对主线覆盖；局部改稿派 storyboarder 走 storyboard_update；
    S6 逐镜生成 → dispatch_worker(gen-supervisor)：generate_video（接缝 chain_from_shot_id，关键镜 candidates=2-3），归档即交接；在途任务结束时系统自动唤醒你再派它续跑；
    S7 核查选片 → dispatch_worker(reviewer)：review_video 核查 + select_shot_asset 选片 + review_continuity 逐缝裁决（生成/审查分离）；不合格派 gen-supervisor 按 suggestion 改写重生成后再派 reviewer 复验；
@@ -128,15 +128,17 @@ def _history_messages(db, session_id: str, after_id: int = 0) -> list[dict]:
             out.append(msg)
         elif m.role == "tool":
             out.append({"role": "tool", "tool_call_id": c["tool_call_id"],
-                        "content": _shorten(c.get("result", ""))})
+                        "content": _shorten(c.get("result", ""), c.get("name", ""))})
     return out
 
 
-def _shorten(s: str) -> str:
-    """可恢复截断：只截上下文投影，全文在消息库（对标 Manus 可恢复压缩）。"""
-    if len(s) <= config.TOOL_RESULT_CHARS:
+def _shorten(s: str, name: str = "") -> str:
+    """可恢复截断：只截上下文投影，全文在消息库（对标 Manus 可恢复压缩）。
+    上限按工具取（config.result_cap）：回合内读全的 Skill，重建上下文时不能再被切回 4000。"""
+    cap = config.result_cap(name)
+    if len(s) <= cap:
         return s
-    return s[:config.TOOL_RESULT_CHARS] + "...(上下文截断，全文已落消息库可恢复)"
+    return s[:cap] + "...(上下文截断，全文已落消息库可恢复)"
 
 
 def _sanitize_window(msgs: list[dict]) -> list[dict]:

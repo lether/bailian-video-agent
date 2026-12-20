@@ -231,6 +231,12 @@ async def test_stage_of_progression(db, session, project):
     assert pipeline.stage_of(db, project)["stage"] == "S2"
     sid = await _script(db, session, bid)
     assert pipeline.stage_of(db, project)["stage"] == "S3"      # 资产准备：manifest 有角色但无设定图
+    assert "先产全片色调卡" in pipeline.stage_of(db, project)["next"]
+    db.add(Asset(project_id=project.id, kind="image", source="generated", path="/tmp/tone.png",
+                 meta_json=jdump({"tone_card": True, "tone_note": "暖黄色调"})))
+    db.flush()
+    st = pipeline.stage_of(db, project)
+    assert st["stage"] == "S3" and "色调卡已就绪" in st["next"]   # 色调卡只是色彩基准，不算资产就绪
     sb = await _sb(db, session)
     db.add(Asset(project_id=project.id, kind="image", source="generated", path="/tmp/anchor.png"))
     db.flush()
@@ -1202,6 +1208,17 @@ def test_script_density_contract():
     assert "patch" in props["mode"]["enum"] and {"idx", "remove"} <= set(props)
 
 
+def test_script_no_source_annotation_contract():
+    """剧本不写出处（用户裁定）：改编铁则与审查量规不再要求「标注来源章节」（旧口径会让每拍带上
+    「来源第一章」），工具描述 / 自检轮 / Skill / 审查量规四层一致改为明确禁止。"""
+    from backend.harness import skills, workers
+    registry._ensure_loaded()
+    for text in (registry._TOOLS["script_create"]["description"], workers.SCRIPT_CRITIQUE_PROMPT,
+                 skills.load("screenwriting-craft"), skills.load("review-craft")):
+        assert "标注来源章节" not in text and "来源章节" in text
+    assert "来源第一章" in skills.load("screenwriting-craft")   # 点名要删掉的写法
+
+
 def test_storyboard_prompt_formula_contract():
     """提示词公式多层一致且只用 HappyWan 官方口径（用户裁定：不要其他模型的公式）：
     基础公式（主体+场景+动作或事件+参考素材）/复杂镜四要素写进工具描述 / 提示词师提示词 / Skill；
@@ -1316,3 +1333,65 @@ async def test_story_update_syncs_duration(db, session, project):
         "chapters": [{"title": "第二章", "text": "续写。"}], "total_duration": 20}))
     assert r["status"] == "draft" and r["appended"] == 1
     assert jload(db.get(Brief, bid).content_json)["total_duration"] == 20
+
+
+async def test_story_update_prologue_syncs_settings(db, session, project):
+    """Agent 改稿同步序章·基础设定：story_update 传 prologue 时原文落库（下游逐字承接），
+    标签行解析回 logline/style/audio_plan/total_duration/aspect（与界面保存同口径，未出现的标签保持旧值）；
+    只改基础设定可不传 chapters（章节原样保留）；不传 prologue 时序章与设定逐字不变。"""
+    from backend.models import Project
+    from backend.harness import canon
+
+    bid = await _brief(db, session)                            # 已确认
+    b = db.get(Brief, bid)
+    old_prologue = "一句话故事：男孩与海\n风格：绘本暖调\n声音：童声独白\n总时长：60 秒\n画幅：16:9"
+    chapters = [{"title": "第一章", "text": "海边的清晨。"}, {"title": "第二章", "text": "灯塔亮起。"}]
+    b.content_json = jdump({
+        "theme": "海边", "logline": "男孩与海", "style": "绘本暖调", "audio_plan": "童声独白",
+        "total_duration": 60, "aspect": "16:9", "prologue": old_prologue,
+        "chapters": chapters, "story": "海边的清晨。\n\n灯塔亮起。"})
+    db.flush()
+    # 只改基础设定：章节与正文原样保留，涉及的字段随标签行同步（半角冒号也认，后续行并入当前字段）
+    text = "一句话故事：男孩与灯塔\n风格: 水墨留白\n构图大量留白\n总时长：90 秒\n画幅：9:16"
+    r = await registry.dispatch(db, session, _call("story_update", {"brief_id": bid, "prologue": text}))
+    assert r["updated"] is True and r["prologue_updated"] is True and r["chapters"] == 2
+    c = jload(b.content_json)
+    assert c["prologue"] == text and b.status == "draft"
+    assert c["chapters"] == chapters and c["story"] == "海边的清晨。\n\n灯塔亮起。"
+    assert c["logline"] == "男孩与灯塔" and c["style"] == "水墨留白\n构图大量留白"
+    assert c["total_duration"] == 90 and c["aspect"] == "9:16"
+    assert c["audio_plan"] == "童声独白"        # 未出现的标签保持旧值
+    assert "序章·基础设定已同步" in jload(db.get(Project, project.id).canon_json)["decisions"][-1]["text"]
+    # 追加新章 + 同步序章同一次生效；显式 total_duration 参数优先于序章里的「总时长」标签
+    r = await registry.dispatch(db, session, _call("story_update", {
+        "brief_id": bid, "mode": "append", "total_duration": 30,
+        "chapters": [{"title": "第三章", "text": "归航。"}],
+        "prologue": "一句话故事：男孩与灯塔\n风格：水墨留白\n声音：海浪与风\n总时长：120 秒\n画幅：9:16"}))
+    assert r["appended"] == 1 and r["chapters"] == 3 and r["prologue_updated"] is True
+    c = jload(b.content_json)
+    assert c["chapters"][-1]["title"] == "第三章"
+    assert c["audio_plan"] == "海浪与风" and c["style"] == "水墨留白" and c["total_duration"] == 30
+    # 改章不传 prologue（追加/自检修订轮）：序章原文与基础设定逐字不变
+    keys = ("prologue", "logline", "style", "audio_plan", "total_duration", "aspect")
+    before = {k: c[k] for k in keys}
+    r = await registry.dispatch(db, session, _call("story_update", {
+        "brief_id": bid, "chapters": [{"title": "第一章", "text": "重写的开场。"}]}))
+    assert r["updated"] is True and "prologue_updated" not in r
+    c = jload(b.content_json)
+    assert {k: c[k] for k in keys} == before and [ch["title"] for ch in c["chapters"]] == ["第一章"]
+    # 无标签的自由文本：只更新序章原文，不动结构化字段
+    r = await registry.dispatch(db, session, _call("story_update", {"brief_id": bid, "prologue": " 全片改冷色调 "}))
+    assert r["prologue_updated"] is True
+    c = jload(b.content_json)
+    assert c["prologue"] == "全片改冷色调" and c["style"] == before["style"]
+    assert canon.parse_prologue(c["prologue"]) == {}
+    # 校验：总时长非正数报错且不写库；chapters 与 prologue 都不传报错
+    b.status = "confirmed"
+    db.flush()
+    r = await registry.dispatch(db, session, _call("story_update", {
+        "brief_id": bid, "chapters": [{"title": "x", "text": "y"}], "prologue": "总时长：不设限"}))
+    assert "总时长" in r["error"]
+    c = jload(b.content_json)
+    assert c["prologue"] == "全片改冷色调" and b.status == "confirmed" and len(c["chapters"]) == 1
+    assert "error" in await registry.dispatch(db, session, _call("story_update", {"brief_id": bid}))
+    assert "error" in await registry.dispatch(db, session, _call("story_update", {"brief_id": "nope", "prologue": "风格：x"}))

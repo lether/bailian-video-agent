@@ -8,4 +8,5 @@ services:
       - BV_DATA_DIR=/app/data
     volumes:
       - ./data:/app/data
+      - ./skills:/app/skills   # 自定义 Skill 落在宿主机：重建容器不丢失
     restart: unless-stopped

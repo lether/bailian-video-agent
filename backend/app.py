@@ -319,8 +319,9 @@ async def post_message(sid: str, text: str = Form(""), files: Optional[list[Uplo
         user_text = "\n".join(p for p in parts if p)
         if not user_text.strip():
             raise HTTPException(400, "消息为空")
-        if s.status == "running":
-            # 运行中插话：立即落库+排队，Loop 步边界重建上下文优先响应；暂停意图确定性生效
+        if s.status == "running" and loop.is_live(sid):
+            # 运行中插话：立即落库+排队，Loop 步边界重建上下文优先响应；暂停意图确定性生效。
+            # 残留的 running（无存活回合）不在此列：照常起回合，不让发言排进无人消费的插话队列
             db.add(Message(session_id=sid, role="user", content_json=jdump({"text": user_text})))
             db.flush()
             events.emit(db, sid, "user_message", {"text": user_text, "system_event": False})
@@ -350,7 +351,8 @@ def get_pending(sid: str):
         s = db.get(Session, sid)
         if s is None:
             raise HTTPException(404, "会话不存在")
-        return {"status": s.status,
+        # live：running 是否真有回合在跑（残留的 running 为 False，前端等待看门狗据此对账，不再干等）
+        return {"status": s.status, "live": s.status != "running" or loop.is_live(sid),
                 "pending": jload(s.pending_json) if s.pending_json else None,
                 "paused": bool(s.paused) or guardrails.is_paused(sid)}
 
@@ -381,11 +383,15 @@ def stop_session(sid: str):
             events.emit(db, sid, "confirmation_resolved", {"approved": False, "stopped": True})
             events.emit(db, sid, "message_done", {"text": text, "stopped": True})
             return {"stopped": True, "note": "待确认事项已取消"}
-        if s.status == "running":
+        if s.status == "running" and loop.is_live(sid):
             guardrails.request_stop(sid)
             return {"stopping": True, "note": "停止指令已下达：流式读取/步边界即时中断"}
+        if s.status == "running":
+            # 残留的 running（进程重启/收尾失败）：没有回合可停，直接回空闲，否则前端会一直等停止收尾
+            log.warning("会话 %s 状态为 running 但无存活回合（残留状态），停止时直接回空闲", sid)
         guardrails.set_paused(sid)
         s.paused = 1
+        s.status = "idle"
         return {"stopped": True, "note": "会话空闲：已置暂停态，自动唤醒不会续跑"}
 
 
@@ -588,6 +594,8 @@ def list_assets(pid: str, kind: Optional[str] = None):
                         "voice_source": meta.get("voice_source") or ("design" if meta.get("voice_prompt") else ""),   # tts / design / upload
                         "voice_ok": a.kind == "audio" and verr is None, "voice_error": verr,   # 面板「浏览语音」据此置灰
                         "edit_plan_id": meta.get("edit_plan_id"),
+                        "tone_card": bool(meta.get("tone_card")),   # 全片色调卡（素材面板色彩基准分组）
+                        "tone_note": meta.get("tone_note") or "",   # 色调说明：场景图与每镜提示词逐字注入的色彩基准
                         "prompt": tp.get("prompt") or (tp.get("input") or {}).get("prompt") or "",
                         "model": meta.get("model") or (t.model_id if t is not None else None),
                         "refs": tp.get("refs") or [],

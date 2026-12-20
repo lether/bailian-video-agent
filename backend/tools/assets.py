@@ -1,16 +1,20 @@
 """素材工具 + Skill 加载。素材引用化：上下文只见 ID 与描述。"""
 from __future__ import annotations
 
+import logging
 import shutil
 import uuid
 
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 
-from ..harness import skills
+from ..harness import events, skills
 from ..models import Asset, jdump, jload
-from ..providers.errors import ProviderError
+from ..providers.errors import ProviderError, error_text
 from . import registry
 from .generation import audio_ref_error
+
+log = logging.getLogger("bv.assets")
 
 
 async def asset_list(ctx, args):
@@ -155,6 +159,71 @@ async def voice_design(ctx, args):
         r["note"] = (f"已生成并绑定。voice_id={r['voice_id']}；试听音频 {r['asset_id']} 即该角色的声音样本，"
                      "之后它出镜的镜头生成时自动只借音色、台词仍按分镜所写。同一描述可重新生成择优（每次音色可能不同）。")
     return r
+
+
+AUTO_VOICE_MAX = 8   # 单次交接最多补多少个角色的参考语音：群像再多也不把 S3 交接拖成分钟级，其余下次派发再补
+
+
+def _first_line(beats: list[dict], name: str) -> str | None:
+    """剧本里该角色的首句台词（长度落在试听文本限制内才用，否则交给默认台词）。"""
+    from ..providers import voice
+
+    for b in beats:
+        if b.get("speaker") != name:
+            continue
+        t = str(b.get("dialogue_or_narration") or "").strip()
+        if voice.PREVIEW_MIN <= len(t) <= voice.PREVIEW_MAX:
+            return t
+    return None
+
+
+async def auto_design_voices(db, session, project, step: int = 0) -> list[dict]:
+    """角色参考语音随定妆照一并生成：资产管理 Worker 交接时，给剧本 manifest 里尚无音色绑定的角色
+    各设计一段声音样本并绑定（创建免费；已有绑定不覆盖，换音色仍走 voice_design / 语音面板）。
+    音色描述取自角色设定（manifest 的 appearance），试听台词取剧本里该角色的首句台词。
+    单个角色失败不影响其余角色；用户停止/暂停即不再发起。返回逐角色结果，供 Supervisor 交接交代。"""
+    from ..harness import guardrails, pipeline
+    from ..providers import voice
+
+    script = pipeline.latest_script(db, project.id)
+    if script is None:
+        return []
+    content = jload(script.content_json)
+    beats = content.get("beats") or []
+    bound = jload(project.voices_json, {})
+    out: list[dict] = []
+    mf = content.get("manifest")
+    for item in (mf.get("characters") if isinstance(mf, dict) else None) or []:
+        if isinstance(item, dict):
+            name = str(item.get("name") or "").strip()
+            look = str(item.get("appearance") or item.get("description") or "").strip()
+        else:
+            name, look = str(item or "").strip(), ""
+        if not name or name in bound or len(out) >= AUTO_VOICE_MAX:
+            continue
+        if guardrails.stop_requested(session.id) or guardrails.is_paused(session.id):
+            break   # 用户停止/暂停：不再发起新的语音设计
+        prompt = (f"{name}：{look}" if look else name)[:voice.PROMPT_MAX]
+        # 与 Worker 工具步同一套上屏：逐角色一行「生成中…」，结果由 voice_auto 事件就地收口
+        events.push(session.id, "worker_call", {"role": "asset-manager", "step": step,
+                                                 "tool": "voice_auto", "character": name})
+        try:
+            r = await design_and_bind(db, project, name, prompt, _first_line(beats, name))
+        except Exception as e:
+            # 单个角色的意外异常（写盘/入库/绑定失败）只记为该角色失败：旧实现只兜 ProviderError/ValueError，
+            # 其余异常会一路抛到 dispatch_worker，整次定妆照交接被报成工具调用出错
+            if isinstance(e, SQLAlchemyError):
+                db.rollback()   # 写库失败后会话不可继续用：回滚后再处理其余角色
+            log.exception("角色 %s 参考语音自动生成失败", name)
+            r = {"error": error_text(e)}
+        if r.get("ok"):
+            bound[name] = r["asset_id"]
+        events.emit(db, session.id, "voice_auto", {
+            "role": "asset-manager", "character": name, "ok": bool(r.get("ok")),
+            **({"asset_id": r["asset_id"]} if r.get("ok") else {"error": str(r.get("error", ""))}),
+        })
+        out.append({"character": name, **r})
+    return out
 
 
 async def fetch_preset_sample(voice_id: str | None, query: str | None = None) -> dict:

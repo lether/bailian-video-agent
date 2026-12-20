@@ -3,11 +3,44 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from contextlib import asynccontextmanager
 
 from ..models import Event, jdump
 
 _subscribers: dict[str, list[asyncio.Queue]] = {}
+
+THINKING_PUSH_INTERVAL = 0.3   # 思考流节流：平台按小段推送，逐条转发会刷爆 SSE
+THINKING_TAIL_CHARS = 200     # 每次只推末尾一段（界面展示用），全文不落库不累积
+
+
+class ThinkingFeed:
+    """模型思考流（reasoning_content）节流上屏：缓冲分片，按间隔推末尾一段。
+
+    推理档模型动笔前先思考几十秒到几分钟，期间没有任何事件，界面完全静止——用户只能干等，
+    看起来就是卡死。推思考末尾让用户知道模型在想什么；模型吐字后前端即撤下。
+    """
+
+    def __init__(self, session_id: str, event: str, **extra):
+        self.session_id, self.event, self.extra = session_id, event, extra
+        self.buf: list[str] = []
+        self.total = 0
+        self.last = 0.0
+
+    async def feed(self, text: str):
+        self.buf.append(text)
+        self.total += len(text)
+        if sum(len(x) for x in self.buf) > 4096:   # 节流窗口内也不无限累积
+            self.buf = ["".join(self.buf)[-4096:]]
+        now = time.monotonic()
+        if now - self.last >= THINKING_PUSH_INTERVAL:
+            self._flush(now)
+
+    def _flush(self, now: float):
+        tail = "".join(self.buf)[-THINKING_TAIL_CHARS:]
+        self.buf = []
+        self.last = now
+        push(self.session_id, self.event, {"chars": self.total, "tail": tail, **self.extra})
 
 
 def push(session_id: str | None, type_: str, payload: dict):

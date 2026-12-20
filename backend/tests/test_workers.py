@@ -400,6 +400,95 @@ async def test_worker_streams_tokens(db, project, session, monkeypatch):
     assert toks and toks[0] == {"role": "story-writer", "text": "创作中…"}
 
 
+async def test_worker_streams_tool_args(db, project, session, monkeypatch):
+    """正文写在工具参数里的长创作：参数分片实时推 worker_tool_arg（前端对应视图边写边看）。
+
+    只推上屏清单内的工具：故事分章 / 剧本节拍 / 分镜提示词（shots[].prompt）/ 素材生成提示词
+    （generate_image 的 prompt）；无上屏工具的角色不挂参数回调。
+    """
+    from backend.harness import events
+
+    pushed = []
+    orig_push = events.push
+    monkeypatch.setattr(events, "push", lambda sid, t, p: (pushed.append((t, p)), orig_push(sid, t, p))[1])
+
+    async def fake_chat(messages, **kw):
+        on_tool_arg = kw.get("on_tool_arg")
+        assert callable(on_tool_arg), "故事 Worker 必须透传 on_tool_arg 才能边写边上屏"
+        await on_tool_arg("brief_create", '{"content":{"chapters":[')
+        await on_tool_arg("brief_create", '{"title":"第一章","text":"正文"}]}}')
+        await on_tool_arg("script_create", '{"beats":[]}')   # 不在该角色的上屏清单：不得推送
+        return {"text": "交接", "tool_calls": [], "usage": {}}
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    await workers.run_worker(db, session, project, "story-writer", "S1 写故事")
+    args = [p for t, p in pushed if t == "worker_tool_arg"]
+    assert [a["delta"] for a in args] == ['{"content":{"chapters":[', '{"title":"第一章","text":"正文"}]}}']
+    assert all(a["role"] == "story-writer" and a["tool"] == "brief_create" for a in args)
+
+    pushed.clear()
+
+    async def script_chat(messages, **kw):
+        on_tool_arg = kw.get("on_tool_arg")
+        assert callable(on_tool_arg), "编剧 Worker 必须透传 on_tool_arg：剧本节拍边写边上屏"
+        await on_tool_arg("script_update", '{"script_id":"s1","mode":"append","beats":[{"idx":3,')
+        await on_tool_arg("script_update", '"scene":"外 夜 天台","action":"她推开门"}]')
+        await on_tool_arg("pipeline_get", "{}")   # 不在上屏清单：不得推送
+        return {"text": "交接", "tool_calls": [], "usage": {}}
+
+    monkeypatch.setattr(llm, "chat", script_chat)
+    await workers.run_worker(db, session, project, "screenwriter", "S2 写剧本")
+    args = [p for t, p in pushed if t == "worker_tool_arg"]
+    assert [a["delta"] for a in args] == [
+        '{"script_id":"s1","mode":"append","beats":[{"idx":3,',
+        '"scene":"外 夜 天台","action":"她推开门"}]']
+    assert all(a["role"] == "screenwriter" and a["tool"] == "script_update" for a in args)
+
+    pushed.clear()
+
+    async def board_chat(messages, **kw):
+        on_tool_arg = kw.get("on_tool_arg")
+        assert callable(on_tool_arg), "提示词师 Worker 必须透传 on_tool_arg：分镜提示词边写边上屏"
+        await on_tool_arg("storyboard_create", '{"title":"分镜","shots":[{"prompt":"林小满推开门，')
+        await on_tool_arg("storyboard_create", '"duration":4,"beat_idx":0}]')
+        await on_tool_arg("storyboard_get", "{}")   # 不在清单：只读工具不得推送
+        return {"text": "交接", "tool_calls": [], "usage": {}}
+
+    monkeypatch.setattr(llm, "chat", board_chat)
+    await workers.run_worker(db, session, project, "storyboarder", "S4 写分镜")
+    args = [p for t, p in pushed if t == "worker_tool_arg"]
+    assert [a["delta"] for a in args] == ['{"title":"分镜","shots":[{"prompt":"林小满推开门，',
+                                           '"duration":4,"beat_idx":0}]']
+    assert all(a["role"] == "storyboarder" and a["tool"] == "storyboard_create" for a in args)
+
+    pushed.clear()
+
+    async def asset_chat(messages, **kw):
+        on_tool_arg = kw.get("on_tool_arg")
+        assert callable(on_tool_arg), "资产管理 Worker 必须透传 on_tool_arg：素材提示词边写边上屏"
+        await on_tool_arg("generate_image", '{"prompt":"林小满：二十多岁的女孩，')
+        await on_tool_arg("generate_image", '黑色短发","description":"林小满"}')
+        await on_tool_arg("task_status", '{"task_id":"t1"}')   # 不在清单：查进度不得推送
+        return {"text": "交接", "tool_calls": [], "usage": {}}
+
+    monkeypatch.setattr(llm, "chat", asset_chat)
+    await workers.run_worker(db, session, project, "asset-manager", "S3 产定妆照")
+    args = [p for t, p in pushed if t == "worker_tool_arg"]
+    assert [a["delta"] for a in args] == ['{"prompt":"林小满：二十多岁的女孩，', '黑色短发","description":"林小满"}']
+    assert all(a["role"] == "asset-manager" and a["tool"] == "generate_image" for a in args)
+    assert set(workers.STREAM_ARG_TOOLS) == {"story-writer", "screenwriter", "storyboarder", "asset-manager"}
+
+    pushed.clear()
+
+    async def no_arg_chat(messages, **kw):
+        assert kw.get("on_tool_arg") is None, "无上屏工具的角色不挂参数回调（参数中断可自动重试一次）"
+        return {"text": "交接", "tool_calls": [], "usage": {}}
+
+    monkeypatch.setattr(llm, "chat", no_arg_chat)
+    await workers.run_worker(db, session, project, "gen-supervisor", "S6 逐镜生成")
+    assert not [p for t, p in pushed if t == "worker_tool_arg"]
+
+
 async def test_worker_stop_mid_stream(db, project, session, monkeypatch):
     """停止即时生效：流内 token 回调检查停止旗标，不等本次长 LLM 调用自然结束。"""
     async def fake_chat(messages, **kw):
@@ -688,6 +777,29 @@ def test_story_fulltext_copy_source(db, project):
     assert len(cut["content"]) <= config.TOOL_RESULT_CHARS
 
 
+def test_snapshot_prologue_mirrors_ui(db, project):
+    """快照序章·基础设定 = 界面序章面板所见：已存原文用原文；brief_create 只带结构化字段的简报按标签行合成，
+    story-writer 改基础设定才有全文底稿（canon.parse_prologue 为其逆过程：Agent 工具与界面保存同口径）。"""
+    from backend.harness import skills
+    from backend.models import Brief
+    db.add(Brief(project_id=project.id, status="draft", content_json=jdump({
+        "theme": "海边", "logline": "男孩与海", "style": "绘本暖调", "audio_plan": "童声独白",
+        "total_duration": 90, "aspect": "16:9", "chapters": [{"title": "章1", "text": "正文"}]})))
+    db.flush()
+    pro = workers.snapshot(db, project)["brief"]["prologue"]
+    assert pro == "一句话故事：男孩与海\n风格：绘本暖调\n声音：童声独白\n总时长：90 秒\n画幅：16:9"
+    assert canon.parse_prologue(pro) == {"logline": "男孩与海", "style": "绘本暖调", "audio_plan": "童声独白",
+                                         "total_duration": "90 秒", "aspect": "16:9"}
+    assert canon.parse_prologue("风格: 暗黑\n冷色\n自由发挥的一行") == {"style": "暗黑\n冷色\n自由发挥的一行"}
+    assert canon.parse_prologue("全片改冷色调") == {}
+    # 提示词层同口径：Worker 系统提示/自检轮/Skill/工具 schema 都要求改基础设定时同步序章
+    registry._ensure_loaded()
+    for text in (workers.WORKERS["story-writer"]["system"], workers.STORY_CRITIQUE_PROMPT,
+                 skills.load("story-craft"),
+                 registry._TOOLS["story_update"]["parameters"]["properties"]["prologue"]["description"]):
+        assert "prologue" in text
+
+
 def test_reviewer_separation():
     """生成/审查分离：裁决工具只在 reviewer；生成督导/剪辑师不裁决自己的产物；审查官无创作工具。"""
     rv = workers.WORKERS["reviewer"]
@@ -731,3 +843,138 @@ def test_task_book_must_not_ban_skill_loading():
     assert "不得限制 Worker 加载 Skill" in context.SYSTEM_PROMPT
     task = registry._TOOLS["dispatch_worker"]["parameters"]["properties"]["task"]
     assert "不得限制 Worker 加载 Skill" in task["description"]
+
+
+def _image_call(cid: str, prompt: str, **extra) -> dict:
+    return {"id": cid, "name": "generate_image",
+            "arguments": json.dumps({"prompt": prompt, **extra}, ensure_ascii=False)}
+
+
+async def test_worker_parallel_calls_execute_first(db, project, session, monkeypatch):
+    """一轮并行多个工具调用（快速档资产管理 Worker 常一轮发多张定妆照）：只执行第一个，其余逐个回顺延。
+
+    旧实现连第一个都不执行、且只回第一条 tool 消息：其余 tool_call 没有结果，Worker 零进展，
+    模型原样重发又触发重复失败熔断——表现为「素材生成时工具调用老是出错」。
+    """
+    from backend.harness import events
+
+    pushed = []
+    orig_push = events.push
+    monkeypatch.setattr(events, "push", lambda sid, t, p: (pushed.append((t, p)), orig_push(sid, t, p))[1])
+    seen = []
+    turns = iter([
+        {"text": "", "usage": {}, "tool_calls": [
+            _image_call("g1", "林小满 定妆照"), _image_call("g2", "栓伯 定妆照"),
+            _image_call("g3", "石屋 场景图")]},
+        {"text": "定妆照已逐张提交", "tool_calls": [], "usage": {}},
+    ])
+
+    async def fake_chat(messages, **kw):
+        seen.append(list(messages))
+        return next(turns)
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    r = await workers.run_worker(db, session, project, "asset-manager", "S3 按 manifest 产角色定妆照")
+    assert r["summary"] == "定妆照已逐张提交" and r["steps"] == 2
+    assert not r.get("repeated_failure") and not r.get("error")
+    # 只提交了第一个调用的任务，后两个顺延（不并行执行副作用）
+    tasks = db.scalars(select(Task).where(Task.project_id == project.id)).all()
+    assert [jload(t.params_json)["prompt"] for t in tasks] == ["林小满 定妆照"]
+    # 下一步模型看到：assistant 的 3 个 tool_call 都有对应的 tool 消息，顺序一致
+    msgs = seen[1]
+    ai = max(i for i, m in enumerate(msgs) if m["role"] == "assistant")
+    assert [tc["id"] for tc in msgs[ai]["tool_calls"]] == ["g1", "g2", "g3"]
+    results = msgs[ai + 1:]
+    assert [m["role"] for m in results] == ["tool", "tool", "tool"]
+    assert [m["tool_call_id"] for m in results] == ["g1", "g2", "g3"]
+    assert json.loads(results[0]["content"])["task_id"] == tasks[0].id
+    for extra in results[1:]:
+        assert "单步单调用约束" in json.loads(extra["content"])["error"]
+    # 轨迹只记已执行的那一步：成功、不带失败原因
+    steps = [p for t, p in pushed if t == "worker_step"]
+    assert steps == [{"role": "asset-manager", "step": 1, "tool": "generate_image", "ok": True}]
+
+
+async def test_worker_parallel_calls_suspend_resume(db, project, session, monkeypatch):
+    """同轮多调用撞上闸口：第一个调用挂起时，顺延的其余调用随信封保存；用户处理后先补回顺延结果
+    再续跑（恢复后的上下文里每个 tool_call 都有结果）。"""
+    sb = _setup_compose_gate(db, project, "wrk-dummy-multi")
+    first = _compose_call(sb, "w1")
+    first["tool_calls"].append({"id": "w2", "name": "estimate_cost",
+                                "arguments": json.dumps({"items": [{"kind": "video", "duration": 2}]})})
+    seen = []
+    turns = iter([first, {"text": "已调整方案，交接", "tool_calls": [], "usage": {}}])
+
+    async def fake_chat(messages, **kw):
+        seen.append(list(messages))
+        return next(turns)
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    with pytest.raises(ConfirmationRequired) as ei:
+        await workers.run_worker(db, session, project, "editor", "S8 合成成片")
+    env = ei.value.worker
+    assert env["call"]["id"] == "w1"
+    assert [c["id"] for c in env["deferred"]] == ["w2"]
+    assert env["messages"][-1]["role"] == "assistant"  # 断点仍停在调用后、结果前
+    assert len(env["messages"][-1]["tool_calls"]) == 2
+
+    r = await workers.resume_worker(db, session, project, env, approved=False)
+    assert r["summary"] == "已调整方案，交接"
+    msgs = seen[1]
+    ai = max(i for i, m in enumerate(msgs) if m["role"] == "assistant")
+    results = msgs[ai + 1:]
+    assert [m["tool_call_id"] for m in results] == ["w1", "w2"]
+    assert json.loads(results[0]["content"])["rejected"] is True
+    assert json.loads(results[1]["content"])["error"].startswith("单步单调用约束")
+
+
+async def test_worker_step_failure_shows_reason(db, project, session, monkeypatch):
+    """失败步骤的 worker_step 事件带失败原因（界面红行直接显示）；单次失败不触发熔断。"""
+    from backend.harness import events
+
+    pushed = []
+    orig_push = events.push
+    monkeypatch.setattr(events, "push", lambda sid, t, p: (pushed.append((t, p)), orig_push(sid, t, p))[1])
+    turns = iter([{"text": "", "usage": {}, "tool_calls": [_image_call("g1", "林小满 定妆照", size="16:9")]},
+                  {"text": "已改用默认尺寸提交，交接", "tool_calls": [], "usage": {}}])
+
+    async def fake_chat(messages, **kw):
+        return next(turns)
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    r = await workers.run_worker(db, session, project, "asset-manager", "S3 定妆照")
+    assert r["summary"] == "已改用默认尺寸提交，交接" and r["steps"] == 2
+    steps = [p for t, p in pushed if t == "worker_step"]
+    assert len(steps) == 1 and steps[0]["ok"] is False
+    assert "size 格式不正确" in steps[0]["error"]
+    assert not db.scalars(select(Task).where(Task.project_id == project.id)).all()
+
+
+def test_asset_manager_requires_character_sheet():
+    """角色参考图是角色设定图（多视图排版），不是单人照片：资产管理 Worker 的提示词把 sheet=true 写成硬要求，
+    generate_image 提供 sheet 参数（版式由系统确定性追加）。"""
+    sys_prompt = workers.WORKERS["asset-manager"]["system"]
+    assert "sheet=true" in sys_prompt and "不是单张单人照片" in sys_prompt
+    assert "sheet" in registry._TOOLS["generate_image"]["parameters"]["properties"]
+
+
+def test_asset_manager_tone_card_first(db, project):
+    """场景图之前先有全片色调卡（色彩基准）：资产管理 Worker 的提示词把顺序写成硬要求
+    （tone_card=true 先于场景图），generate_image 提供 tone_card 参数；工件快照带当前色调卡，
+    Worker 据此判断是否已产、提示词师据此不把它绑进 anchors。"""
+    from backend.models import Asset
+
+    sys_prompt = workers.WORKERS["asset-manager"]["system"]
+    assert "tone_card=true" in sys_prompt and "waiting_tone_card" in sys_prompt
+    assert sys_prompt.index("tone_card=true") < sys_prompt.index("③ 场景锚点图")
+    assert "tone_card" in registry._TOOLS["generate_image"]["parameters"]["properties"]
+    assert "全片色调卡除外" in workers.WORKERS["storyboarder"]["system"]
+    assert workers.snapshot(db, project)["tone_card"] is None
+    old = Asset(project_id=project.id, kind="image", source="generated", path="/tmp/tone-old.png",
+                created_at=1.0, meta_json=jdump({"tone_card": True, "tone_note": "旧色调"}))
+    cur = Asset(project_id=project.id, kind="image", source="generated", path="/tmp/tone.png",
+                created_at=2.0, meta_json=jdump({"tone_card": True, "tone_note": "暖黄色调，琥珀橙主色"}))
+    db.add_all([old, cur])
+    db.flush()
+    snap = workers.snapshot(db, project)["tone_card"]   # 重新生成后新卡接替
+    assert snap == {"asset_id": cur.id, "tone": "暖黄色调，琥珀橙主色"}

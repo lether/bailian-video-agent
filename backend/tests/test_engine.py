@@ -9,9 +9,10 @@ import pytest
 from backend.engine.worker import TaskEngine
 from backend.models import (
     ARCHIVED, CONTENT_BLOCKED, FAILED, POLLING, QUEUED, SUBMITTING,
-    Asset, Ledger, Project, Task, jdump,
+    Asset, Ledger, Project, Task, jdump, jload,
 )
 from backend.providers.errors import ProviderError
+from backend.tools import generation
 
 
 def _mk_task(db, project, key=None, status=QUEUED, est=330):
@@ -58,6 +59,46 @@ async def test_full_lifecycle(db, project, fake_provider):
     assert t.cost_est_cents == 330 and project.spent_cents == 300
     led = db.query(Ledger).filter(Ledger.task_id == tid).first()
     assert led.actual_cents == 300 and led.est_cents == 330
+
+
+async def test_image_sheet_marked_on_asset(db, project, fake_provider):
+    """角色设定图归档时把 sheet 记入素材 meta：逐镜生成/核查据此把设定图当角色外观参考。"""
+    engine = TaskEngine()
+    t = Task(project_id=project.id, idempotency_key=uuid.uuid4().hex, model_id="qwen-image-3.0-pro",
+             kind="image", params_json=jdump({"prompt": "林小满 角色设定图", "sheet": True,
+                                              "ref_urls": [], "parameters": {"n": 1}}),
+             status=QUEUED, cost_est_cents=100)
+    db.add(t)
+    db.flush()
+    db.add(Ledger(project_id=project.id, task_id=t.id, model_id=t.model_id, est_cents=100))
+    db.flush()
+    for _ in range(3):
+        await _tick(engine, db, t)          # 提交 → 成功 → 下载归档
+    assert t.status == ARCHIVED
+    assert jload(db.get(Asset, t.result_asset_id).meta_json)["sheet"] is True
+
+
+async def test_image_tone_card_marked_on_asset(db, project, fake_provider):
+    """全片色调卡归档时把 tone_card 与色调说明记入素材 meta：之后的场景图与每镜提示词据此取色彩基准。"""
+    engine = TaskEngine()
+    note = "全片色调：暖黄色调，琥珀橙主色，青灰辅色"
+    t = Task(project_id=project.id, idempotency_key=uuid.uuid4().hex, model_id="qwen-image-3.0-pro",
+             kind="image", params_json=jdump({"prompt": note + "\n\n" + generation.TONE_CARD_BLOCK,
+                                              "tone_card": True, "tone_note": note,
+                                              "ref_urls": [], "parameters": {"n": 1}}),
+             status=QUEUED, cost_est_cents=100)
+    db.add(t)
+    db.flush()
+    db.add(Ledger(project_id=project.id, task_id=t.id, model_id=t.model_id, est_cents=100))
+    db.flush()
+    for _ in range(3):
+        await _tick(engine, db, t)          # 提交 → 成功 → 下载归档
+    assert t.status == ARCHIVED
+    card = db.get(Asset, t.result_asset_id)
+    meta = jload(card.meta_json)
+    assert meta["tone_card"] is True and meta["tone_note"] == note and "sheet" not in meta
+    assert generation.is_tone_card(card) and generation.tone_card_of(db, project.id).id == card.id
+    assert generation.tone_note_of(db, project.id) == note
 
 
 async def test_recovery_never_resubmits(db, project, fake_provider):

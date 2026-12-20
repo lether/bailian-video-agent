@@ -21,8 +21,8 @@ from backend import config
 from backend.app import app
 from backend.harness import workers
 from backend.media import ffmpeg
-from backend.models import Asset, Project, Shot, Task, jdump, jload
-from backend.providers import upload, voice
+from backend.models import Asset, Event, Project, Shot, Task, jdump, jload
+from backend.providers import llm, upload, voice
 from backend.providers.errors import ProviderError
 from backend.tools import registry
 
@@ -377,3 +377,122 @@ async def test_voice_design_tool(db, project, session, monkeypatch):
     assert "voice_design" in workers.SUPERVISOR_TOOLS
     r = await registry.dispatch(db, session, _call("voice_design", {"character": " ", "voice_prompt": "低沉的男声"}, "v2"))
     assert "角色名" in r["error"]
+
+
+async def test_auto_voices_with_character_assets(db, project, session, monkeypatch):
+    """角色参考语音随定妆照一并生成：资产管理 Worker 交接时，剧本 manifest 里没有音色绑定的角色
+    各设计一段声音样本并绑定；已有绑定不覆盖；单个失败不影响其余；暂停态不发起；其他角色不触发。"""
+    from backend.harness import guardrails, workers
+    from backend.models import Script
+
+    line = "风从山那边吹过来，我在这儿等你，一直等到天黑。"
+    db.add(Script(project_id=project.id, brief_id="", status="draft", content_json=jdump({
+        "beats": [{"idx": 0, "scene": "外 日 海边", "speaker": "林小满", "dialogue_or_narration": line},
+                  {"idx": 1, "scene": "外 日 海边", "speaker": "栓伯", "dialogue_or_narration": "好。"}],
+        "manifest": {"characters": [{"name": "林小满", "appearance": "二十多岁的女孩，黑色短发"},
+                                    {"name": "栓伯", "appearance": "六十岁的老人，嗓音沙哑"}]}})))
+    db.flush()
+    calls = []
+    fail = {"栓伯"}
+
+    async def fake_design(voice_prompt, preview_text=None, prefix=None):
+        calls.append((voice_prompt, preview_text))
+        if voice_prompt.split("：")[0] in fail:
+            raise ProviderError("NOT_OPENED", "模型服务未开通")
+        return {"audio": b"RIFF" + b"\0" * 8192, "format": "wav", "sample_rate": 24000,
+                "voice_id": "qwen-audio-3.1-tts-plus-vd-bv1234abcd-x", "target_model": "qwen-audio-3.1-tts-plus"}
+
+    async def fake_probe(path):
+        return {"duration_sec": 6.5}
+
+    async def fake_chat(messages, **kw):
+        return {"text": "定妆照已提交", "tool_calls": [], "usage": {}}
+
+    monkeypatch.setattr(voice, "design_voice", fake_design)
+    monkeypatch.setattr(ffmpeg, "probe_info", fake_probe)
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    r = await workers.run_worker(db, session, project, "asset-manager", "S3 按 manifest 产角色定妆照")
+    assert r["summary"] == "定妆照已提交"
+    assert [v["character"] for v in r["voices"]] == ["林小满", "栓伯"]
+    assert r["voices"][0]["ok"] and "音色生成失败" in r["voices"][1]["error"]
+    # 音色描述取自角色设定；试听台词取剧本里该角色首句长度合规的台词（过短的交给默认台词）
+    assert calls == [("林小满：二十多岁的女孩，黑色短发", line), ("栓伯：六十岁的老人，嗓音沙哑", None)]
+    db.expire_all()
+    assert set(jload(db.get(Project, project.id).voices_json)) == {"林小满"}   # 失败的角色不绑定，其余照常
+    evs = db.scalars(select(Event).where(Event.session_id == session.id, Event.type == "voice_auto")).all()
+    assert [jload(e.payload_json)["ok"] for e in evs] == [True, False]
+
+    # 再次派发：已绑定的角色不重复生成；上次失败的角色重试成功后绑定
+    fail.clear()
+    calls.clear()
+    r = await workers.run_worker(db, session, project, "asset-manager", "S3 续跑")
+    assert [v["character"] for v in r["voices"]] == ["栓伯"] and r["voices"][0]["ok"]
+    db.expire_all()
+    assert set(jload(db.get(Project, project.id).voices_json)) == {"林小满", "栓伯"}
+
+    # 暂停态：不发起新的语音设计（用户说「先别生成」后，语音同样不自动生成）
+    db.add(Script(project_id=project.id, brief_id="", status="draft", content_json=jdump({
+        "manifest": {"characters": ["旁白"]}})))
+    db.flush()
+    calls.clear()
+    guardrails.set_paused(session.id)
+    try:
+        r = await workers.run_worker(db, session, project, "asset-manager", "S3 暂停期间")
+        assert r["voices"] == [] and calls == []
+    finally:
+        guardrails.clear_paused(session.id)
+
+    # 只有资产管理角色触发：其他 Worker 交接不附带 voices
+    r = await workers.run_worker(db, session, project, "storyboarder", "S4 据剧本切镜")
+    assert "voices" not in r and calls == []
+
+
+async def test_auto_voices_unexpected_error_isolated(db, project, session, monkeypatch):
+    """单个角色语音链路的意外异常（写盘/入库等，不是 ProviderError）：只记该角色失败，
+    其余角色照常生成并绑定。旧实现只兜 ProviderError/ValueError，意外异常会一路抛到 dispatch_worker，
+    整次定妆照交接被报成工具调用出错。"""
+    from backend.models import Script
+
+    db.add(Script(project_id=project.id, brief_id="", status="draft", content_json=jdump({
+        "manifest": {"characters": [{"name": "林小满", "appearance": "二十多岁的女孩"},
+                                    {"name": "栓伯", "appearance": "六十岁的老人"}]}})))
+    db.flush()
+
+    async def fake_design(voice_prompt, preview_text=None, prefix=None):
+        if voice_prompt.startswith("栓伯"):
+            raise OSError("disk full")
+        return {"audio": b"RIFF" + b"\0" * 8192, "format": "wav", "sample_rate": 24000,
+                "voice_id": "qwen-audio-3.1-tts-plus-vd-bv1234abcd-x", "target_model": "qwen-audio-3.1-tts-plus"}
+
+    async def fake_probe(path):
+        return {"duration_sec": 6.5}
+
+    async def fake_chat(messages, **kw):
+        return {"text": "定妆照已提交", "tool_calls": [], "usage": {}}
+
+    monkeypatch.setattr(voice, "design_voice", fake_design)
+    monkeypatch.setattr(ffmpeg, "probe_info", fake_probe)
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    r = await workers.run_worker(db, session, project, "asset-manager", "S3 按 manifest 产角色定妆照")
+    assert r["summary"] == "定妆照已提交"
+    assert [v["character"] for v in r["voices"]] == ["林小满", "栓伯"]
+    assert r["voices"][0]["ok"] and r["voices"][1]["error"] == "disk full"
+    db.expire_all()
+    assert set(jload(db.get(Project, project.id).voices_json)) == {"林小满"}
+
+
+async def test_handoff_survives_voice_plumbing_failure(db, project, session, monkeypatch):
+    """交接附带的自动语音链路整体异常：不让已完成的资产交接变成工具报错（结果里记 voices_error）。"""
+    from backend.tools import assets
+
+    async def boom(*args, **kw):
+        raise RuntimeError("voices plumbing down")
+
+    async def fake_chat(messages, **kw):
+        return {"text": "定妆照已提交", "tool_calls": [], "usage": {}}
+
+    monkeypatch.setattr(assets, "auto_design_voices", boom)
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    r = await workers.run_worker(db, session, project, "asset-manager", "S3 按 manifest 产角色定妆照")
+    assert r["summary"] == "定妆照已提交" and "error" not in r
+    assert r["voices"] == [] and r["voices_error"] == "voices plumbing down"

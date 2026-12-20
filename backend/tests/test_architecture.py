@@ -335,9 +335,11 @@ async def test_missed_auto_wake_rescheduled(db, project, session, monkeypatch):
     loop._missed_wakes.pop(session.id, None)
     session.status = "running"
     db.commit()                                             # runner 用独立 session_scope 读状态
+    loop._live.add(session.id)                              # 运行中 = 有存活回合（仅库中 running 而无回合属于残留状态）
     loop.schedule_auto_wake(session.id, "[系统事件] 生成任务已终态：t1→ARCHIVED")
     await asyncio.sleep(0.05)                               # 让 runner 跑到「忙」分支
     assert loop._missed_wakes.get(session.id)               # 暂存而非丢弃
+    loop._live.discard(session.id)
 
     seen = []
 
@@ -478,6 +480,36 @@ async def test_llm_retries_transient_before_first_text(db, monkeypatch):
     calls = _fake_client([['data: {"error":{"code":"Throttling","message":"rate limit"}}'], _OK], monkeypatch)
     r = await llm.chat([{"role": "user", "content": "你好"}])
     assert r["text"] == "重试后成功" and len(calls) == 2
+
+
+_TOOL_ARG_CHUNKS = [
+    'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"brief_create","arguments":""}}]}}]}',
+    'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\\"content\\":{"}}]}}]}',
+    'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\\"chapters\\":[]}"}}]}}]}',
+]
+
+
+async def test_llm_streams_tool_arg_deltas(db, monkeypatch):
+    """工具参数分片实时回调：故事正文写在参数里，边生成边上屏（不等整段 JSON 生成完）。
+
+    参数分片一经上屏，中断同样不重试：重试会让前端把同一段故事重复拼接。
+    """
+    seen = []
+
+    async def on_tool_arg(name, delta):
+        seen.append((name, delta))
+
+    calls = _fake_client([_TOOL_ARG_CHUNKS + ["data: [DONE]"]], monkeypatch)
+    r = await llm.chat([{"role": "user", "content": "写故事"}], on_tool_arg=on_tool_arg)
+    assert r["tool_calls"][0]["name"] == "brief_create"
+    assert r["tool_calls"][0]["arguments"] == '{"content":{"chapters":[]}'
+    assert seen == [("brief_create", '{"content":{'), ("brief_create", '"chapters":[]}')]
+
+    seen.clear()
+    calls = _fake_client([_TOOL_ARG_CHUNKS + [httpx.ReadError("连接中断")], _OK], monkeypatch)
+    with pytest.raises(errors.ProviderError):
+        await llm.chat([{"role": "user", "content": "写故事"}], on_tool_arg=on_tool_arg)
+    assert len(calls) == 1                               # 参数已上屏：不重试
 
 
 async def test_llm_no_retry_after_partial_text(db, monkeypatch):
@@ -656,6 +688,7 @@ async def test_running_message_interrupt_api(db, session, project, monkeypatch):
     monkeypatch.setattr(llm, "chat", fake_chat)
     session.status = "running"
     db.commit()                                             # REST 另开连接，先提交可见
+    loop._live.add(session.id)                              # 有存活回合在跑才按插话排队
     client = TestClient(app)
     r = client.post(f"/api/sessions/{session.id}/messages", data={"text": "先别生图"})
     assert r.status_code == 200, r.text
@@ -668,6 +701,7 @@ async def test_running_message_interrupt_api(db, session, project, monkeypatch):
     assert loop._interrupts.get(session.id)
     guardrails.clear_paused(session.id)
     loop._interrupts.pop(session.id, None)
+    loop._live.discard(session.id)
 
 
 async def test_run_turn_running_falls_back_to_interrupt(db, session, monkeypatch):
@@ -683,6 +717,7 @@ async def test_run_turn_running_falls_back_to_interrupt(db, session, monkeypatch
     monkeypatch.setattr(llm, "chat", fake_chat)
     session.status = "running"
     db.flush()
+    loop._live.add(session.id)                              # 存活回合（含 running 尚未提交的窗口）才走插话
     await loop.run_turn(db, session.id, "先别生图")
     assert not calls                                        # 不另起新回合
     rows = db.scalars(select(Message).where(Message.session_id == session.id,
@@ -691,6 +726,150 @@ async def test_run_turn_running_falls_back_to_interrupt(db, session, monkeypatch
     assert loop._interrupts.get(session.id) and guardrails.is_paused(session.id)
     guardrails.clear_paused(session.id)
     loop._interrupts.pop(session.id, None)
+    loop._live.discard(session.id)
+
+
+async def test_stale_running_status_self_heals(db, project, session, monkeypatch):
+    """残留的 running（收尾落库失败/异常退出，进程未重启）：没有存活回合时——
+    新发言照常起回合、停止直接回空闲、/pending 标记 live=False 供前端看门狗对账。
+    旧实现把这种状态下的每条发言都当成插话排进无人消费的队列：恢复指令发出去没有任何反应。"""
+    from fastapi.testclient import TestClient
+    from backend.app import app
+    from backend.harness import guardrails
+
+    calls = []
+
+    async def fake_chat(messages, **kw):
+        calls.append(1)
+        return {"text": "ok", "tool_calls": [], "usage": {}}
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    session.status = "running"                            # 模拟残留：库中 running，进程内无存活回合
+    db.commit()
+    client = TestClient(app)
+    assert client.get(f"/api/sessions/{session.id}/pending").json()["live"] is False
+    r = client.post(f"/api/sessions/{session.id}/stop").json()
+    assert r["stopped"] is True and "stopping" not in r   # 没有回合可停：不进入「停止中」干等
+    db.expire_all()
+    assert session.status == "idle" and session.paused == 1
+    guardrails.clear_paused(session.id)
+    session.status = "running"
+    db.commit()
+    await loop.run_turn(db, session.id, "继续")
+    assert calls and session.status == "idle" and not loop.is_live(session.id)
+
+
+async def test_stop_finalize_keeps_resume_interrupt(db, project, session, monkeypatch):
+    """停止收尾撞上「继续」插话：恢复指令不得随其它插话一起丢弃。
+
+    用户点停止后紧接着说「继续」/点「恢复生成」，消息按插话排队；旧实现在停止收尾里连同其它
+    插话一起丢弃并照常置暂停——恢复指令凭空消失，界面停在暂停态什么都不动。"""
+    from backend.harness import guardrails
+
+    seen = []
+
+    async def fake_chat(messages, **kw):
+        seen.append(1)
+        if len(seen) == 1:
+            return {"text": "", "tool_calls": [{"id": "s1", "name": "asset_list", "arguments": "{}"}], "usage": {}}
+        if len(seen) == 2:
+            loop.queue_interrupt(session.id, "继续")         # 停止指令下达的同一时刻用户要求恢复
+            guardrails.request_stop(session.id)
+            await kw["on_token"]("写到一半")               # 流内遇停止旗标即中断
+        return {"text": "已恢复推进", "tool_calls": [], "usage": {}}
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    await loop.run_turn(db, session.id, "开始生成")
+    assert len(seen) == 3                                  # 停止收尾后紧接着起了恢复回合
+    assert not guardrails.is_paused(session.id) and not session.paused
+    assert session.status == "idle" and not loop.is_live(session.id)
+    replies = [jload(m.content_json)["text"] for m in db.scalars(select(Message).where(
+        Message.session_id == session.id, Message.role == "assistant")).all()]
+    notes = [t for t in replies if "[已停止]" in t]      # 首条 assistant 是带 tool_calls 的空文本消息
+    assert notes and "随即恢复推进" in notes[0]
+    assert replies[-1] == "已恢复推进"
+
+
+async def test_stop_finalize_retries_after_write_conflict(db, project, session, monkeypatch):
+    """停止收尾落库遇写冲突（database is locked）：重试一次，不让会话停在 running。
+    收尾事务整体回滚 = 前端等不到 message_done，一直显示运行中。"""
+    from sqlalchemy.exc import OperationalError
+
+    async def fake_chat(messages, **kw):
+        guardrails.request_stop(session.id)
+        await kw["on_token"]("x")
+        return {"text": "", "tool_calls": [], "usage": {}}
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    real_emit = events.emit
+    state = {"n": 0}
+
+    def flaky_emit(db_, sid, type_, payload):
+        if type_ == "message_done":
+            state["n"] += 1
+            if state["n"] == 1:
+                db_.rollback()                             # 模拟收尾事务整体回滚
+                raise OperationalError("insert", {}, Exception("database is locked"))
+        return real_emit(db_, sid, type_, payload)
+
+    monkeypatch.setattr(events, "emit", flaky_emit)
+    await loop.run_turn(db, session.id, "开始")
+    assert state["n"] == 2
+    assert session.status == "idle" and not loop.is_live(session.id)
+    rows = db.scalars(select(Message).where(Message.session_id == session.id, Message.role == "assistant")).all()
+    assert len(rows) == 1 and "[已停止]" in jload(rows[0].content_json)["text"]
+
+
+async def test_reasoning_stream_feed(db, session, monkeypatch):
+    """推理档思考流：reasoning_content 分片透传给 on_reasoning（不进正文）；ThinkingFeed 节流推送末尾一段。"""
+    lines = ['data: {"choices":[{"delta":{"reasoning_content":"先想一下"}}]}',
+             'data: {"choices":[{"delta":{"reasoning_content":"镜头顺序"}}]}',
+             'data: {"choices":[{"delta":{"content":"正文"}}]}',
+             'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}',
+             "data: [DONE]"]
+
+    class Stream:
+        status_code = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            pass
+
+        async def aiter_lines(self):
+            for ln in lines:
+                yield ln
+
+    class Client:
+        def stream(self, *args, **kw):
+            return Stream()
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            pass
+
+    monkeypatch.setattr(llm.httpx, "AsyncClient", lambda **kw: Client())
+    got = []
+    feed = events.ThinkingFeed(session.id, "worker_thinking", role="screenwriter")
+    pushed = []
+    monkeypatch.setattr(events, "push", lambda sid, t, p: pushed.append((t, p)))
+
+    async def on_reasoning(t):
+        got.append(t)
+        await feed.feed(t)
+
+    r = await llm.chat([{"role": "user", "content": "x"}], on_reasoning=on_reasoning)
+    assert got == ["先想一下", "镜头顺序"] and r["text"] == "正文"   # 思考不进正文
+    tails = [p["tail"] for t, p in pushed if t == "worker_thinking"]
+    assert tails == ["先想一下"]                           # 节流窗口内只推了第一段
+    await asyncio.sleep(0.35)
+    await feed.feed("。")
+    tails = [p["tail"] for t, p in pushed if t == "worker_thinking"]
+    assert tails[-1] == "镜头顺序。" and pushed[-1][1]["role"] == "screenwriter"
+    assert pushed[-1][1]["chars"] == len("先想一下镜头顺序。")
 
 
 # ---- 内容审核拦截（HTTP 200 但 finish_reason 被滤网拦下）识别 ----

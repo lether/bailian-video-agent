@@ -69,6 +69,20 @@ def _clause_intent(clause: str):
     return None
 
 
+def user_intent(text: str):
+    """整条发言的净意图："pause" / "resume" / None（中性，不改变暂停态）。分句判定，同一条消息内暂停句优先。"""
+    has_pause = has_resume = False
+    for clause in _CLAUSE_SPLIT_RE.split(text):
+        intent = _clause_intent(clause)
+        has_pause = has_pause or intent == "pause"
+        has_resume = has_resume or intent == "resume"
+    if has_pause:
+        return "pause"
+    if has_resume:
+        return "resume"
+    return None
+
+
 def apply_user_intent(session_id: str, text: str):
     """按用户最新发言更新暂停态（分句判定，同一条消息内暂停句优先）。
 
@@ -77,14 +91,10 @@ def apply_user_intent(session_id: str, text: str):
     生成仍被硬拦截——旧实现为避开 Worker 死锁把它判成「不暂停」，等于解除了用户明确的生成禁令。
     """
     _known.add(session_id)
-    has_pause = has_resume = False
-    for clause in _CLAUSE_SPLIT_RE.split(text):
-        intent = _clause_intent(clause)
-        has_pause = has_pause or intent == "pause"
-        has_resume = has_resume or intent == "resume"
-    if has_pause:
+    intent = user_intent(text)
+    if intent == "pause":
         _paused[session_id] = True
-    elif has_resume:
+    elif intent == "resume":
         _paused.pop(session_id, None)
 
 

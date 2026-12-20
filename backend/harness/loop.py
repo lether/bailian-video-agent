@@ -27,6 +27,13 @@ _missed_wakes: dict[str, str] = {}
 # 连续自动唤醒达上限的提示只发一次（用户发言/确认后重置）
 _cap_notified: set[str] = set()
 
+# 存活回合登记（进程内）：run_turn / resume 进入时登记、收尾时注销。库中 status=running 但这里查不到
+# = 残留状态（进程重启、收尾落库失败）：按空闲处理，新发言照常起回合，不再被当成插话排队后无人消费。
+# 单进程部署口径（README：uvicorn 单进程）；多进程部署需换成共享存储。
+_live: set[str] = set()
+# 停止收尾时保住的恢复指令：收尾落库后立即起回合续跑（消息已落库，不重复保存）
+_follow_up: dict[str, str] = {}
+
 
 def queue_interrupt(session_id: str, text: str):
     """运行中插话：暂停意图立即生效，文本排队等步边界消费。"""
@@ -39,25 +46,64 @@ def _save_message(db, session_id: str, role: str, content: dict):
     db.flush()
 
 
-def _truncate(s: str) -> str:
-    if len(s) <= config.TOOL_RESULT_CHARS:
+def is_live(session_id: str) -> bool:
+    """会话是否有存活回合在跑（与库中 running 状态对账用）。"""
+    return session_id in _live
+
+
+def _truncate(s: str, name: str = "") -> str:
+    # 上限按工具取：load_skill 结果末尾是参考文件索引，按通用 4000 截会让模型读不到索引（见 config.result_cap）
+    cap = config.result_cap(name)
+    if len(s) <= cap:
         return s
-    return s[:config.TOOL_RESULT_CHARS] + "...(上下文截断，全文已落消息库可恢复)"
+    return s[:cap] + "...(上下文截断，全文已落消息库可恢复)"
+
+
+def _settle(db, session_id: str, text: str, payload: dict):
+    """回合收尾落库：会话回空闲 + 收尾消息 + message_done（连带提交）。偶发写冲突（database is locked）重试一次。
+
+    收尾事务整体回滚会让会话停在 running：前端等不到 message_done 一直显示运行中，
+    新发言全被当成插话排队——表现为「点停止/恢复后界面卡住不动」。
+    """
+    for attempt in (0, 1):
+        try:
+            session = db.get(Session, session_id)
+            if session is not None:
+                session.status = "idle"
+            _save_message(db, session_id, "assistant", {"text": text})
+            events.emit(db, session_id, "message_done", payload)
+            return
+        except Exception:
+            db.rollback()
+            if attempt:
+                raise
+            log.warning("会话 %s 收尾落库失败，重试一次", session_id, exc_info=True)
 
 
 def _finalize_stop(db, session, project, partial=()):
-    """用户停止的统一收尾：清旗标、置暂停、会话回空闲；已生成的内容保留不丢。"""
+    """用户停止的统一收尾：清旗标、置暂停、会话回空闲；已生成的内容保留不丢。
+
+    停止与「继续」撞车（用户点停止后紧接着说「继续」/点「恢复生成」，消息按插话排进了队列）：
+    恢复指令保住——不置暂停，收尾落库后立即起回合续跑。其余排队插话丢弃：停止后不再自动续跑。
+    """
     guardrails.clear_stop(session.id)
-    guardrails.set_paused(session.id)  # 停止即暂停：防任务终态自动唤醒违背用户意图续跑
-    session.paused = 1  # 暂停态落库：服务重启后仍生效，说「继续」解除
-    _interrupts.pop(session.id, None)  # 丢弃排队插话：停止后不再自动续跑
+    pending = _interrupts.pop(session.id, None) or []
     _missed_wakes.pop(session.id, None)  # 忙时错过的系统唤醒同样作废：停止即暂停
-    session.status = "idle"
+    resume_text = next((t for t in reversed(pending)
+                        if not t.startswith("[系统事件] ") and guardrails.user_intent(t) == "resume"), None)
+    if resume_text is not None:
+        guardrails.clear_paused(session.id)  # 恢复意图优先于「停止即暂停」
+    else:
+        guardrails.set_paused(session.id)  # 停止即暂停：防任务终态自动唤醒违背用户意图续跑
+    session.paused = 1 if guardrails.is_paused(session.id) else 0  # 暂停态落库：服务重启后仍生效，说「继续」解除
     text = "".join(partial)
-    note = "[已停止] 本轮已按你的要求停止。在途生成任务不受影响（平台侧继续完成并归档），说「继续」可恢复推进。"
+    note = ("[已停止] 本轮已按你的要求停止。在途生成任务不受影响（平台侧继续完成并归档），"
+            "收到你随后发来的继续指令，随即恢复推进。" if resume_text is not None else
+            "[已停止] 本轮已按你的要求停止。在途生成任务不受影响（平台侧继续完成并归档），说「继续」可恢复推进。")
     text = (text + "\n\n" + note) if text else note
-    _save_message(db, session.id, "assistant", {"text": text})
-    events.emit(db, session.id, "message_done", {"text": text, "stopped": True})
+    _settle(db, session.id, text, {"text": text, "stopped": True})
+    if resume_text is not None:
+        _follow_up[session.id] = resume_text  # 收尾已落库：交给本回合出口的 _drain_follow_up 续跑
     progress.update(db, project, session)
 
 
@@ -79,12 +125,10 @@ def _finalize_crash(db, session_id: str, exc: BaseException, prior_status: str |
         return  # 进入前已是 running、现被外部置非 running（停止/闸口挂起收尾落库）：不重复处理
     guardrails.clear_stop(session_id)
     _interrupts.pop(session.id, None)  # 未消费的插话已落消息库（重建上下文可见），不遗留到下一轮
-    session.status = "idle"
     guardrails.sync_session_paused(session)
     text = (f"[系统异常] 本轮执行中断（{errors.error_text(exc)}），已完成的进展已保存。"
             "说「继续」可从中断处恢复推进。")
-    _save_message(db, session.id, "assistant", {"text": text})
-    events.emit(db, session.id, "message_done", {"text": text, "error": True})
+    _settle(db, session_id, text, {"text": text, "error": True})
     project = db.get(Project, session.project_id)
     if project is not None:
         progress.update(db, project, session)
@@ -97,9 +141,12 @@ async def run_turn(db, session_id: str, user_text: str, system_event: bool = Fal
     if session is None:
         raise KeyError(f"会话不存在: {session_id}")
     guardrails.adopt_paused(session.id, bool(session.paused))  # 进程内首次接触：以库中暂停态为准
+    if session.status == "running" and session_id not in _live:
+        # 残留的 running（进程重启 / 收尾落库失败）：没有回合在跑，按空闲起回合，不让发言排进无人消费的插话队列
+        log.warning("会话 %s 状态为 running 但无存活回合（残留状态），按空闲起回合", session_id)
     if not pre_saved:
-        if session.status == "running":
-            # 并发连发/插话竞态：落库+排队交给运行中回合步边界消费，不另起新回合丢消息
+        if session_id in _live:
+            # 并发连发/插话竞态（含刚起跑、running 尚未提交的窗口）：落库+排队交给运行中回合步边界消费
             content = {"text": user_text}
             if system_event:
                 content["system_event"] = True
@@ -113,6 +160,7 @@ async def run_turn(db, session_id: str, user_text: str, system_event: bool = Fal
             raise RuntimeError("会话有待确认事项，请先调用确认接口")
     project = db.get(Project, session.project_id)
     prior_status = session.status  # 进入本回合前的状态：崩溃兜底据此区分「本回合置 running」与「外部已收尾」
+    _live.add(session_id)
     try:
         session.status = "running"
         if not system_event:
@@ -137,6 +185,16 @@ async def run_turn(db, session_id: str, user_text: str, system_event: bool = Fal
     except Exception as e:
         # 回合任意环节的意外异常（设置/上下文构建/落库/压缩）：统一收尾，会话不卡在 running
         _finalize_crash(db, session_id, e, prior_status=prior_status)
+    finally:
+        _live.discard(session_id)
+    await _drain_follow_up(db, session_id)
+
+
+async def _drain_follow_up(db, session_id: str):
+    """停止收尾时保住的恢复指令：立刻起新回合续跑（消息已落库，不重复保存）。"""
+    text = _follow_up.pop(session_id, None)
+    if text:
+        await run_turn(db, session_id, text, pre_saved=True)
 
 
 def schedule_auto_wake(session_id: str, text: str):
@@ -156,8 +214,9 @@ def schedule_auto_wake(session_id: str, text: str):
                 s = db.get(Session, session_id)
                 if s is None:
                     return
-                if s.status != "idle":
-                    # 运行中/待确认：不打断（状态里的任务信息已可见）；暂存等回合结束置空闲时补发
+                if s.status == "awaiting_confirmation" or (s.status != "idle" and session_id in _live):
+                    # 运行中/待确认：不打断（状态里的任务信息已可见）；暂存等回合结束置空闲时补发。
+                    # 残留的 running（无存活回合）不算运行中：照常唤醒，否则产线会一直停摆
                     _missed_wakes[session_id] = text
                     return
                 if guardrails.is_paused(session_id) or s.paused or guardrails.stop_requested(session_id):
@@ -212,7 +271,7 @@ def _notify_wake_cap(session_id: str):
                 db.add(Message(session_id=session_id, role="user",
                                content_json=jdump({"text": sys_text, "system_event": True})))
                 events.emit(db, session_id, "user_message", {"text": sys_text, "system_event": True})
-                if s.status == "running":
+                if s.status == "running" and session_id in _live:
                     _interrupts.setdefault(session_id, []).append(sys_text)
     except Exception:
         log.exception("自动唤醒上限提示落库失败")
@@ -234,12 +293,16 @@ async def resume(db, session_id: str, approved: bool):
     guardrails.clear_paused(session_id)  # 确认即同意推进：解除暂停态
     session.paused = 0
     events.emit(db, session_id, "confirmation_resolved", {"approved": approved, "call": call["name"]})
+    _live.add(session_id)
     try:
         await _resume_pending(db, session, project, pending, approved)
     except TurnStopped:
         _finalize_stop(db, session, project)  # 确认后的执行被停止中断
     except Exception as e:
         _finalize_crash(db, session_id, e)  # 挂起调用的执行/续跑意外异常：会话不卡在 running
+    finally:
+        _live.discard(session_id)
+    await _drain_follow_up(db, session_id)
 
 
 async def _resume_pending(db, session, project, pending: dict, approved: bool):
@@ -288,7 +351,7 @@ async def _resume_pending(db, session, project, pending: dict, approved: bool):
     _save_message(db, session_id, "tool", {
         "tool_call_id": call["id"], "name": call["name"], "result": result_full,
     })
-    result_str = _truncate(result_full)
+    result_str = _truncate(result_full, call["name"])
     events.emit(db, session_id, "tool_result", {"name": call["name"], "result": result_str[:500]})
     messages = context.build(db, session, project)
     await _continue(db, session, project, messages)
@@ -300,6 +363,13 @@ async def _continue(db, session, project, messages: list[dict]):
     partial: list[str] = []  # 流式部分文本：停止时保留已生成内容不丢
     fail_key = None           # 重复失败熔断：上一失败调用的（工具名, 参数）
     fail_count = 0
+    thinking = events.ThinkingFeed(session.id, "agent_thinking")
+
+    async def on_reasoning(t: str):
+        # 模型思考流（推理档动笔前先想几十秒到几分钟）：实时推给前端等待指示，界面不再毫无动静
+        if guardrails.stop_requested(session.id):
+            raise TurnStopped()
+        await thinking.feed(t)
 
     async def on_token(t: str):
         if guardrails.stop_requested(session.id):
@@ -335,7 +405,7 @@ async def _continue(db, session, project, messages: list[dict]):
         try:
             # 模型挂起不吐字时停止也能即时中断（巡检取消请求），见 guardrails.chat_guarded
             resp = await guardrails.chat_guarded(
-                session.id, llm.chat(messages, tools=schemas, on_token=on_token))
+                session.id, llm.chat(messages, tools=schemas, on_token=on_token, on_reasoning=on_reasoning))
         except TurnStopped:
             finalize_stop()
             return
@@ -413,7 +483,7 @@ async def _continue(db, session, project, messages: list[dict]):
                 _save_message(db, session.id, "tool", {
                     "tool_call_id": call["id"], "name": call["name"], "result": result_full,
                 })
-                result_str = _truncate(result_full)  # 只截上下文投影，全文已落库
+                result_str = _truncate(result_full, call["name"])  # 只截上下文投影，全文已落库
                 messages.append({"role": "tool", "tool_call_id": call["id"], "content": result_str})
                 events.emit(db, session.id, "tool_result", {
                     "name": call["name"], "result": result_str[:500],

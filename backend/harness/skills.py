@@ -31,6 +31,45 @@ def _decode_utf8(data: bytes, what: str) -> str:
         raise ValueError(f"{what} 不是 UTF-8 文本（请另存为 UTF-8 编码后重传）") from None
 
 
+def _hidden(path: Path) -> bool:
+    """隐藏/系统垃圾文件：macOS 的 .DS_Store 与 ._* 资源分叉、编辑器点开头配置。"""
+    return any(part.startswith(".") for part in path.parts)
+
+
+def _zip_name(info: zipfile.ZipInfo) -> str:
+    """zip 条目名还原：未置 UTF-8 标志（bit 11）的条目名被 zipfile 按 cp437 解码，Windows 本地编码
+    （GBK）打包的中文文件名会变成乱码——还原原始字节后按 UTF-8 / GBK 重解。"""
+    if info.flag_bits & 0x800:
+        return info.filename
+    try:
+        raw = info.filename.encode("cp437")
+    except UnicodeEncodeError:
+        return info.filename
+    for enc in ("utf-8", "gbk"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return info.filename
+
+
+def _zip_entries(zf: zipfile.ZipFile) -> list[tuple[zipfile.ZipInfo, str]]:
+    """zip 内的可解压文件（保留 ZipInfo 供按原名读取，文件名已还原）：滤掉目录项与压缩工具垃圾
+    （__MACOSX、.DS_Store、._*）。旧实现把 __MACOSX 当成第二个顶层目录（整包被拒），
+    或把这些垃圾解压进技能目录（污染参考文件索引）。"""
+    out = []
+    for info in zf.infolist():
+        if info.is_dir():
+            continue
+        name = _zip_name(info).replace("\\", "/")
+        parts = [p for p in name.split("/") if p]
+        # 「..」不算垃圾（留给调用方的穿越检查显式拒绝），其余点开头一律视为隐藏文件
+        if not parts or parts[0] == "__MACOSX" or any(p.startswith(".") and p != ".." for p in parts):
+            continue
+        out.append((info, "/".join(parts)))
+    return out
+
+
 def _frontmatter(text: str) -> dict:
     """解析 YAML frontmatter 顶层 key: value（不引第三方依赖）。"""
     lines = text.splitlines()
@@ -99,7 +138,8 @@ def list_refs(name: str) -> list[str]:
     for sub in _RESOURCE_DIRS:
         d = root / sub
         if d.is_dir():
-            out += [str(p.relative_to(root)) for p in sorted(d.rglob("*")) if p.is_file()]
+            out += [str(p.relative_to(root)) for p in sorted(d.rglob("*"))
+                    if p.is_file() and not _hidden(p.relative_to(root))]
     return out
 
 
@@ -186,7 +226,8 @@ def install_upload(filename: str, data: bytes) -> dict:
     if ext != ".zip":
         raise ValueError("仅支持 .md 单文件或 .zip 技能包（根目录含 SKILL.md）")
     with zipfile.ZipFile(BytesIO(data)) as zf:
-        names = [n for n in zf.namelist() if not n.endswith("/")]
+        entries = _zip_entries(zf)
+        names = [n for _, n in entries]
         if any(n.startswith(("/", "\\")) or ".." in Path(n).parts for n in names):
             raise ValueError("zip 含非法路径（绝对路径/穿越），已拒绝")
         if sum(i.file_size for i in zf.infolist()) > SKILL_MAX_BYTES * 4:
@@ -207,17 +248,17 @@ def install_upload(filename: str, data: bytes) -> dict:
         root = config.SKILLS_DIR / name
         root.mkdir(parents=True)
         try:
-            for n in names:
+            for info, n in entries:
                 if not n.startswith(prefix):
                     continue
                 rel = n[len(prefix):]
-                if not rel or rel == ".user" or rel == ".disabled":
-                    continue
+                if not rel:
+                    continue  # .user/.disabled 标记与隐藏文件已在 _zip_entries 滤掉
                 target = (root / rel).resolve()
                 if not target.is_relative_to(root.resolve()):
                     raise ValueError("zip 含非法路径，已拒绝")
                 target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes(zf.read(n))
+                target.write_bytes(zf.read(info))
             if not (root / "SKILL.md").exists():
                 raise ValueError("zip 内未找到 SKILL.md")
         except BaseException:

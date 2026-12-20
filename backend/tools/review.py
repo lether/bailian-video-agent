@@ -50,7 +50,7 @@ async def review_video(ctx, args):
     if args.get("ref_asset_id"):
         ref_asset = ctx.db.get(Asset, args["ref_asset_id"])
         if ref_asset is None or ref_asset.project_id != ctx.project.id or ref_asset.kind != "image":
-            return {"error": "定妆参考图不存在或不是本项目图片素材"}
+            return {"error": "设定参考图不存在或不是本项目图片素材"}
 
     with tempfile.TemporaryDirectory(prefix="bv_review_") as tmp:
         # 首/中/尾帧：首尾状态完整性与漂移最容易在两端暴露
@@ -62,7 +62,15 @@ async def review_video(ctx, args):
                 "首尾帧状态是否完整可用（能否作衔接锚点）、明显瑕疵（肢体畸变/文字乱码/画面崩坏）。")
         content = [{"type": "text", "text": text}]
         if ref_asset is not None:
-            content.append({"type": "text", "text": "角色/场景定妆参考图（身份比对基准）："})
+            from . import generation
+            ref_note = "角色设定图/场景锚点图（身份比对基准）"
+            if generation.is_sheet(ref_asset):
+                # 角色设定图是同一角色的多视图排版：说清比对基准，避免把「视频里没有多视图」当成身份问题
+                ref_note += ("。该图是角色设定图（同一角色的多视图排版）：以主形象为准比对身份，"
+                             "视频画面里只应出现该角色本身，不要求出现多视图排版")
+            elif generation.is_tone_card(ref_asset):
+                ref_note = "全片色调卡（色彩基准）：只核对画面整体色调、影调是否与它一致，不比对主体与构图"
+            content.append({"type": "text", "text": ref_note + "："})
             content += _frame_content([ref_asset.path])
             content.append({"type": "text", "text": "以上为视频首/中/尾帧。"
                             '只输出 JSON：{"pass": true/false, "issues": ["..."], "suggestion": "重生成时的提示词修改建议"}'})
@@ -206,7 +214,7 @@ registry.register(
         "asset_id": {"type": "string"},
         "shot_id": {"type": "string", "description": "以该分镜提示词为比对基准"},
         "requirement": {"type": "string", "description": "自定义比对要求"},
-        "ref_asset_id": {"type": "string", "description": "角色/场景定妆参考图（身份锁比对）"},
+        "ref_asset_id": {"type": "string", "description": "角色设定图/场景锚点图（身份锁比对）"},
     }, "required": ["asset_id"]},
     review_video,
 )

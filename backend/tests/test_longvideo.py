@@ -98,6 +98,78 @@ async def test_anchor_quality_gate(db, project, session):
     assert "设定参考图" in r["error"]  # 上游资产质量门
 
 
+async def test_character_sheet_as_reference(db, project, session, monkeypatch):
+    """角色设定图（同一角色多视图排版）作参考：逐镜生成在提示词里写明只取角色外观，不把分格排版带进画面；
+    被当作首帧（i2v）时改走参考模式；普通锚点图不加这段说明。"""
+    await _fake_resolve(monkeypatch)
+    sheet = Asset(project_id=project.id, kind="image", source="generated", path="/tmp/sheet.png",
+                  meta_json=jdump({"sheet": True}))
+    plain = Asset(project_id=project.id, kind="image", source="generated", path="/tmp/scene.png")
+    db.add_all([sheet, plain])
+    db.flush()
+    r = await registry.dispatch(db, session, _call("storyboard_create", {
+        "anchors": [sheet.id, plain.id],
+        "shots": [{"prompt": "女主走过街道"}, {"prompt": "女主回头", "mode": "i2v", "refs": [sheet.id]}],
+    }))
+    assert "storyboard_id" in r, r
+    await registry.dispatch(db, session, _call("storyboard_confirm", {"storyboard_id": r["storyboard_id"]}, "c2"))
+
+    r1 = await registry.dispatch(db, session, _call("generate_video", {"shot_id": r["shots"][0]["shot_id"]}, "c3"))
+    assert "task_id" in r1, r1
+    p1 = jload(db.get(Task, r1["task_id"]).params_json)
+    assert p1["mode"] == "r2v" and "warnings" not in r1
+    assert "[参考图说明] @图1 是角色设定图" in p1["prompt"]   # 只点名设定图（图1），场景锚点（图2）不提
+    assert "@图1、@图2" not in p1["prompt"]
+
+    # 设定图被当首帧：不能作首帧（否则成片第一帧就是设定图），改走参考模式并如实告知
+    r2 = await registry.dispatch(db, session, _call("generate_video", {"shot_id": r["shots"][1]["shot_id"]}, "c4"))
+    assert "task_id" in r2, r2
+    p2 = jload(db.get(Task, r2["task_id"]).params_json)
+    assert p2["mode"] == "r2v" and "img_url" not in p2["input"]
+    assert any("角色设定图" in w for w in r2["warnings"])
+    assert "[参考图说明] @图1 是角色设定图" in p2["prompt"]
+
+    # 普通锚点图（非设定图）：不加参考图说明
+    r3 = await registry.dispatch(db, session, _call("storyboard_create", {
+        "anchors": [plain.id], "shots": [{"prompt": "空镜：街灯亮起"}]}, "c5"))
+    await registry.dispatch(db, session, _call("storyboard_confirm", {"storyboard_id": r3["storyboard_id"]}, "c6"))
+    r4 = await registry.dispatch(db, session, _call(
+        "generate_video", {"shot_id": r3["shots"][0]["shot_id"]}, "c7"))
+    assert "[参考图说明]" not in jload(db.get(Task, r4["task_id"]).params_json)["prompt"]
+
+
+async def test_tone_card_not_sent_to_video(db, project, session, monkeypatch):
+    """全片色调卡是色彩基准，不是画面参考：误进 anchors/refs 时逐镜生成把它从参考图里剔除并如实告知，
+    色调以文字说明逐镜注入提示词（色卡排版不会被画进画面）；首帧是色调卡时直接拦下。"""
+    await _fake_resolve(monkeypatch)
+    note = "全片色调：暖黄色调，琥珀橙主色，青灰辅色"
+    tone = Asset(project_id=project.id, kind="image", source="generated", path="/tmp/tone.png",
+                 meta_json=jdump({"tone_card": True, "tone_note": note}))
+    plain = Asset(project_id=project.id, kind="image", source="generated", path="/tmp/scene.png")
+    db.add_all([tone, plain])
+    db.flush()
+    r = await registry.dispatch(db, session, _call("storyboard_create", {
+        "anchors": [tone.id, plain.id], "shots": [{"prompt": "女主走过街道"}],
+    }))
+    assert "storyboard_id" in r, r
+    await registry.dispatch(db, session, _call("storyboard_confirm", {"storyboard_id": r["storyboard_id"]}, "c2"))
+    r1 = await registry.dispatch(db, session, _call("generate_video", {"shot_id": r["shots"][0]["shot_id"]}, "c3"))
+    assert "task_id" in r1, r1
+    p1 = jload(db.get(Task, r1["task_id"]).params_json)
+    assert p1["refs"] == [plain.id]   # 色调卡不进参考图
+    assert len(p1["input"]["ref_images_url"]) == 1
+    assert p1["prompt"].startswith("[全片色调] " + note)   # 色调锁逐字注入每镜
+    assert any("已忽略全片色调卡" in w for w in r1["warnings"])
+
+    # 首帧是色调卡且没有别的参考图：拦下（否则成片第一帧就是色卡排版）
+    r2 = await registry.dispatch(db, session, _call("storyboard_create", {
+        "anchors": [tone.id], "shots": [{"prompt": "空镜：街灯亮起", "mode": "i2v", "refs": [tone.id]}]}, "c4"))
+    await registry.dispatch(db, session, _call("storyboard_confirm", {"storyboard_id": r2["storyboard_id"]}, "c5"))
+    r3 = await registry.dispatch(db, session, _call(
+        "generate_video", {"shot_id": r2["shots"][0]["shot_id"]}, "c6"))
+    assert "task_id" not in r3 and "全片色调卡" in r3["error"], r3
+
+
 async def test_chain_requires_upstream(db, project, session):
     r = await _mk_sb(db, project, ["镜一", "镜二"])
     s0, s1 = r["shots"][0]["shot_id"], r["shots"][1]["shot_id"]

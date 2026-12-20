@@ -160,8 +160,10 @@ class TaskEngine:
         batch, self._wake_batch = self._wake_batch, {}
         for sid, items in batch.items():
             loop.schedule_auto_wake(sid, "[系统事件] 生成任务已终态：" + "；".join(items)
-                                    + "。请继续推进：成功产物及时核查选片（长视频模式派 reviewer 做核查，"
-                                      "直接生成模式自行 review_video），失败按错误语义处理；"
+                                    + "。请继续推进：视频产物及时核查选片（长视频模式派 reviewer 做核查，"
+                                      "直接生成模式自行 review_video）；图像素材按产线阶段推进"
+                                      "（全片色调卡归档后，派 asset-manager 续产角色设定图与场景锚点图）；"
+                                      "失败按错误语义处理；"
                                       "全部就绪则推进下一镜头或合成。用户最新指令优先于本系统事件。")
 
     # ---- 提交 ----
@@ -259,7 +261,12 @@ class TaskEngine:
                 a = await archive.archive_url(
                     db, t.project_id, url, t.kind,
                     description=params.get("description", ""),
-                    meta={"task_id": t.id, "model": t.model_id},
+                    meta={"task_id": t.id, "model": t.model_id,
+                          **({"sheet": True} if params.get("sheet") else {}),   # 角色设定图：逐镜生成/核查据此只取角色外观
+                          # 全片色调卡：之后出的场景图自动以它为色彩基准，色调说明逐字注入场景图与每镜提示词
+                          **({"tone_card": True,
+                              **({"tone_note": params["tone_note"]} if params.get("tone_note") else {})}
+                             if params.get("tone_card") else {})},
                 )
                 assets.append(a)
         except Exception as e:

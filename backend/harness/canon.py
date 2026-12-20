@@ -38,6 +38,57 @@ def record_decision(db, project, text: str, source: str = "user"):
     db.flush()
 
 
+# 序章·基础设定：标签行 ↔ 结构化字段。与前端 PROLOGUE_LABELS / prologueSerialize / prologueParse
+# 同口径（web/app.js），改一处须同步另一处。
+PROLOGUE_LABELS = (("一句话故事", "logline"), ("风格", "style"), ("声音", "audio_plan"),
+                   ("总时长", "total_duration"), ("画幅", "aspect"))
+
+
+def _prologue_label(line: str):
+    """标签行识别（全角/半角冒号均可）：返回 (字段名, 标签后的值)，非标签行返回 None。"""
+    for label, key in PROLOGUE_LABELS:
+        for colon in ("：", ":"):
+            if line.startswith(label + colon):
+                return key, line[len(label) + 1:].strip()
+    return None
+
+
+def parse_prologue(text: str) -> dict:
+    """序章全文按标签行拆成结构化字段：标签行起新字段，其后的非空行并入该字段（多行风格/声音不丢）；
+    未出现的标签不在返回值里（调用方保持旧值）。"""
+    out: dict = {}
+    cur = None
+    for raw in str(text or "").splitlines():
+        line = raw.strip()
+        hit = _prologue_label(line) if line else None
+        if hit:
+            cur = hit[0]
+            out[cur] = hit[1]
+        elif cur and line:
+            out[cur] += ("\n" if out[cur] else "") + line
+    return out
+
+
+def brief_prologue(c: dict) -> str:
+    """简报的序章·基础设定全文：已存原文优先（canon/快照注入、下游逐字承接的就是这段原文）；
+    从未落原文的简报（brief_create 只带结构化字段）按标签行合成——Worker 快照所见与界面序章面板一致。"""
+    if c.get("prologue"):
+        return str(c["prologue"])
+    parts = []
+    if c.get("logline"):
+        parts.append(f"一句话故事：{c['logline']}")
+    if c.get("style"):
+        parts.append(f"风格：{c['style']}")
+    audio = c.get("audio_plan")
+    if audio:
+        parts.append(f"声音：{audio if isinstance(audio, str) else jdump(audio)}")
+    td = c.get("total_duration")
+    if td is not None and td != "":
+        parts.append(f"总时长：{td} 秒")
+    parts.append(f"画幅：{c.get('aspect') or '16:9'}")
+    return "\n".join(parts)
+
+
 def _brief_lines(brief, chapter_chars: int) -> list[str]:
     """简报段：章节正文按 chapter_chars 压缩（0=只留标题），元信息与标题始终保留。"""
     c = jload(brief.content_json)

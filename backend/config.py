@@ -40,6 +40,9 @@ MAAS_REGION = os.getenv("BV_MAAS_REGION", "cn-beijing")
 MAX_STEPS = int(os.getenv("BV_MAX_STEPS", "25"))          # 单轮工具调用步数上限
 HISTORY_WINDOW = 120                                      # 逐字保留的最近消息条数（滑出尾窗的旧消息必须经压缩进摘要，防静默遗忘）
 TOOL_RESULT_CHARS = 4000                                  # 工具结果进上下文的截断长度（全文落库可恢复）
+# 全文读类工具豁免通用截断：pipeline_get 是章节/节拍逐字复制源（截尾丢章）；load_skill 是 Skill 正文 + 末尾的参考
+# 文件索引（按 4000 截会把索引切掉：模型读不到可用参考、只能反复试加载，自定义 Skill 表现为「加载不全」）
+FULLTEXT_TOOL_CHARS = {"pipeline_get": 24000, "load_skill": 30000}
 AUTO_WAKE = os.getenv("BV_AUTO_WAKE", "1").lower() not in ("0", "false", "no")  # 任务终态自动唤醒主循环
 MAX_AUTO_WAKES = int(os.getenv("BV_MAX_AUTO_WAKES", "12"))  # 连续自动唤醒上限（防失控，用户发言后重置）
 SESSION_TOKEN_BUDGET = int(os.getenv("BV_SESSION_TOKEN_BUDGET", "1000000"))  # 会话累计 token 告警线
@@ -57,6 +60,11 @@ LLM_CALL_DEADLINE_SEC = int(os.getenv("BV_LLM_CALL_DEADLINE_SEC", "600"))
 ALLOWED_HOSTS = {h.strip().lower() for h in os.getenv("BV_ALLOWED_HOSTS", "").split(",") if h.strip()}
 
 _registry: dict | None = None
+
+
+def result_cap(name: str) -> int:
+    """工具结果进上下文的字符上限：全文读类工具取豁免上限，其余 TOOL_RESULT_CHARS。"""
+    return FULLTEXT_TOOL_CHARS.get(name, TOOL_RESULT_CHARS)
 
 
 def registry() -> dict:

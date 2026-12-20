@@ -7,12 +7,13 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from pathlib import Path
 
 from sqlalchemy import select
 
 from .. import config
-from ..harness import guardrails
+from ..harness import guardrails, pipeline
 from ..models import (
     ARCHIVED, CANCELLED, CONTENT_BLOCKED, FAILED, QUEUED, TERMINAL, TIMEOUT,
     Asset, Ledger, Shot, Storyboard, Task, jdump, jload,
@@ -125,6 +126,86 @@ def _unknown_model_error(model: str, kind: str) -> dict:
             "available_models": avail}
 
 
+_SIZE_RE = re.compile(r"^\s*(\d{2,5})\s*[xX×*]\s*(\d{2,5})\s*$")
+
+
+def _norm_size(size) -> str | None:
+    """图片尺寸统一成平台要求的 <宽>*<高>；不是「宽 x 高」形式返回 None。"""
+    m = _SIZE_RE.match(str(size))
+    return f"{m.group(1)}*{m.group(2)}" if m else None
+
+
+# 角色设定图版式：角色参考图的标准排版。版式由系统确定性追加，不依赖模型每次自觉写全——
+# 「某某的定妆照」这类提示词出图往往只是一张单人照片，而逐镜生成要靠多视图设定图锁住角色外观。
+CHARACTER_SHEET_BLOCK = (
+    "角色设定图，角色设计参考图：同一张图内完整呈现这一个角色的设定。"
+    "左侧一幅大幅全身主形象；右侧依次排列正面、侧面、背面三个全身视图；"
+    "下方一排表情特写头像（微笑、大笑、惊讶、生气、难过）；"
+    "眼睛、发型、服饰标志物等局部细节放大；角色随身道具；配色色板。"
+    "所有视图是同一个角色，外观、比例、配色完全一致；白色背景，不画场景；"
+    "各分区可加简短中文标注；整体排布规整、留白清晰、风格统一。"
+)
+_SHEET_MARK = "角色随身道具；配色色板"   # 版式指纹：原提示词已带版式时不重复追加
+
+
+def sheet_prompt(prompt: str) -> str:
+    """角色设定图提示词：追加标准版式；原提示词已含版式（如按素材原提示词重新生成）则原样返回。"""
+    return prompt if _SHEET_MARK in prompt else f"{prompt.rstrip()}\n\n{CHARACTER_SHEET_BLOCK}"
+
+
+def is_sheet(asset) -> bool:
+    """素材是否角色设定图（generate_image sheet=true 的产物，归档时记在 meta.sheet）。"""
+    return asset is not None and bool(jload(asset.meta_json).get("sheet"))
+
+
+# 全片色调卡版式：长视频的场景图逐张出，没有共同的色彩基准时颜色各走各的。色调卡先于场景图产出，
+# 之后每张场景图都挂它作参考并注入同一段色调说明。版式同样由系统确定性追加。
+TONE_CARD_BLOCK = (
+    "全片色彩基调卡，调色参考板：同一张图内呈现整部影片统一的色彩基调。"
+    "上方一排大色块，依次为主色、辅色、点缀色、阴影色、高光色，每个色块下方用简短中文标注色名；"
+    "中间一条由暗到亮的连续渐变条，体现整体明度、饱和度与色温走向；"
+    "下方三幅同一影调的小幅氛围示意图（日景外景、夜景、室内），只表现光线与色调氛围，不出现人物与剧情；"
+    "整体排布规整、留白清晰，像一张专业调色参考板。"
+)
+_TONE_MARK = "像一张专业调色参考板"   # 版式指纹：原提示词已带版式时不重复追加
+_TONE_TAG = "[全片色调]"               # 提示词里的色调锁块：已注入过不重复注入
+_TONE_NOTE_MAX = 300
+
+
+def tone_card_prompt(prompt: str) -> str:
+    """全片色调卡提示词：追加色卡版式；原提示词已含版式则原样返回。"""
+    return prompt if _TONE_MARK in prompt else f"{prompt.rstrip()}\n\n{TONE_CARD_BLOCK}"
+
+
+def is_tone_card(asset) -> bool:
+    """素材是否全片色调卡（generate_image tone_card=true 的产物，归档时记在 meta.tone_card）。"""
+    return asset is not None and bool(jload(asset.meta_json).get("tone_card"))
+
+
+def tone_card_of(db, project_id):
+    """项目当前生效的全片色调卡：最近归档的一张（重新生成即替换，之后出的图以新卡为准）。"""
+    for a in db.scalars(select(Asset).where(Asset.project_id == project_id, Asset.kind == "image")
+                        .order_by(Asset.created_at.desc())).all():
+        if is_tone_card(a):
+            return a
+    return None
+
+
+def tone_note_of(db, project_id) -> str:
+    """全片色调说明（色调卡归档时留存的那段文字）：场景图与每镜提示词逐字注入的色彩基准。"""
+    card = tone_card_of(db, project_id)
+    return str(jload(card.meta_json).get("tone_note") or "").strip() if card is not None else ""
+
+
+def _needs_tone_card(ctx) -> bool:
+    """长视频 S3（资产管理 Worker 按剧本 manifest 出图）且剧本有场景图要产：场景图必须排在全片色调卡之后。"""
+    if ctx.worker_role != "asset-manager":
+        return False
+    script = pipeline.latest_script(ctx.db, ctx.project.id)
+    mf = jload(script.content_json).get("manifest") if script is not None else None
+    return bool(mf.get("scenes")) if isinstance(mf, dict) else False
+
+
 async def generate_video(ctx, args):
     shot = None
     if args.get("shot_id"):
@@ -186,9 +267,24 @@ async def generate_video(ctx, args):
         mode = "i2v"
         ref_ids = [fr["asset_id"]] + [r for r in ref_ids if r != fr["asset_id"]]
 
+    warnings: list[str] = []
+    if any(is_tone_card(ctx.db.get(Asset, r)) for r in ref_ids):
+        # 全片色调卡不进视频参考图（色卡排版会被画进画面）：色调以文字说明逐镜注入（见下方 [全片色调]）
+        ref_ids = [r for r in ref_ids if not is_tone_card(ctx.db.get(Asset, r))]
+        if mode == "i2v" and not ref_ids:
+            return {"error": "首帧图不能是全片色调卡（色卡排版）：请为本镜绑定单张首帧图。"}
+        warnings.append("已忽略全片色调卡参考图：全片色调以文字说明注入提示词，不把色卡画面传给视频模型。")
+    tone = tone_note_of(ctx.db, ctx.project.id)
+    if tone:
+        # 全片色调锁：色调卡的色调说明逐字注入每镜（与身份锁同理，防各镜头颜色漂移）
+        prompt = f"{_TONE_TAG} {tone}（全片统一的色彩基调，各镜头保持一致）\n" + prompt
+
     if not args.get("model"):
         model = config.current_model(model)   # 旧默认档自动继任：分镜建版时钉住的 wan3.0 → happywan
-    m = config.get_model(model)
+    try:
+        m = config.get_model(model)
+    except KeyError:
+        return _unknown_model_error(model, "video")
     if m["type"] != "video":
         return {"error": f"{model} 不是视频模型"}
     if mode not in m.get("capabilities", []):
@@ -206,7 +302,6 @@ async def generate_video(ctx, args):
         if aid not in audio_ids and name in base_prompt:
             audio_ids.append(aid)
             voice_of[aid] = name
-    warnings: list[str] = []
     if audio_ids:
         if not m.get("audio_ref"):
             avail = [mid for mid, mm in config.registry()["models"].items() if mm.get("audio_ref")]
@@ -247,6 +342,18 @@ async def generate_video(ctx, args):
         prompt += "\n[声音参考] " + "\n".join(
             f"{name}的说话音色参考@音频{num[aid]}，只借用音色，不使用@音频{num[aid]} 的原台词、背景音乐或其他声音；"
             f"台词按本镜所写。" for aid, name in voice_of.items())
+    if mode == "i2v" and ref_ids and is_sheet(ctx.db.get(Asset, ref_ids[0])):
+        # 首帧图是角色设定图（多视图排版）：不能作首帧（否则成片第一帧就是设定图），改走参考模式
+        if "r2v" not in m.get("capabilities", []):
+            return {"error": "首帧图不能是角色设定图（多视图排版）：请为本镜绑定单张首帧图，或改用参考模式 r2v。"}
+        mode = "r2v"
+        warnings.append("本镜首帧图是角色设定图（多视图排版），已改为参考模式：设定图只作角色外观参考，不再作首帧。")
+    sheet_imgs = [i for i, aid in enumerate(ref_ids, 1) if is_sheet(ctx.db.get(Asset, aid))]
+    if sheet_imgs:
+        # 角色设定图（同一角色的多视图排版）作参考：写明只取角色外观，避免把设定图的分格排版带进画面
+        prompt += "\n[参考图说明] " + "、".join(f"@图{i}" for i in sheet_imgs) + (
+            " 是角色设定图（同一角色的多视图排版）：只取其中角色的五官、发型、服装与配色，"
+            "画面里只出现该角色在镜头中的样子。")
     input_dict: dict = {"prompt": prompt}
     if mode == "i2v":
         input_dict["img_url"] = ref_urls[0]
@@ -301,24 +408,76 @@ async def generate_video(ctx, args):
 
 async def generate_image(ctx, args):
     model = args.get("model") or config.default_model("image")
-    m = config.get_model(model)
+    try:
+        m = config.get_model(model)
+    except KeyError:
+        # 旧实现未注册模型直接抛 KeyError，模型只看到一句 'xxx'，无从自纠只能原样重试
+        return _unknown_model_error(model, "image")
     if m["type"] != "image":
         return {"error": f"{model} 不是图像模型"}
     n = max(1, min(int(args.get("n", 1)), config.MAX_CANDIDATES))  # 单次张数上限，防误传大额批量
     est = config.estimate_image_cost_cents(model, n)
     if not ctx.confirm_override:
         guardrails.check_budget(ctx.db, ctx.project, est)
-    ref_ids = args.get("refs", [])
-    ref_urls = await _resolve_refs(ctx, ref_ids, model)
     parameters = {"n": n}
     if args.get("size"):
-        parameters["size"] = args["size"]
-    params = {"prompt": args["prompt"], "ref_urls": ref_urls, "parameters": parameters,
+        # 平台只认 <宽>*<高>：模型常写成 1024x1024，旧实现原样透传，任务到平台才报 InvalidParameter
+        norm = _norm_size(args["size"])
+        if not norm:
+            return {"error": f"size 格式不正确：{args['size']}。请写成 <宽>*<高>（如 1024*1024、1280*720），"
+                             "或不传用模型默认尺寸。"}
+        parameters["size"] = norm
+    ref_ids = list(args.get("refs") or [])
+    raw_prompt = args["prompt"]
+    prompt = raw_prompt
+    # 提示词已自带版式（如素材精修按原提示词重新生成、未再传标记）同样按对应的卡归档，标记不丢
+    tone_card = bool(args.get("tone_card")) or _TONE_MARK in prompt
+    sheet = (not tone_card) and (bool(args.get("sheet")) or _SHEET_MARK in prompt)
+    if tone_card:
+        # 全片色调卡：色卡版式由系统确定性追加；模型写的色调说明单独留存，之后的场景图与每镜提示词逐字注入
+        prompt = tone_card_prompt(prompt)
+    elif sheet:
+        # 角色设定图：版式由系统确定性追加（模型只写一句「某某的定妆照」时，出图往往只是一张单人照片）
+        prompt = sheet_prompt(prompt)
+    card = None
+    if not tone_card and not sheet:
+        card = tone_card_of(ctx.db, ctx.project.id)
+        if card is None and _needs_tone_card(ctx):
+            # 长视频 S3：场景图必须排在全片色调卡之后——各场景逐张出图而没有共同色彩基准时，颜色各走各的
+            pending = next((t for t in ctx.db.scalars(select(Task).where(
+                Task.project_id == ctx.project.id, Task.kind == "image",
+                Task.status.not_in(TERMINAL))).all()
+                if jload(t.params_json).get("tone_card")), None)
+            if pending is not None:
+                return {"waiting_tone_card": True, "task_id": pending.id,
+                        "message": "全片色调卡还在生成中，场景图要等它归档后才能提交（系统届时自动挂它作色彩参考）。"
+                                   "请立即结束本次交接，色调卡归档后系统会再派你续产场景图；等待期间可以先提交角色设定图。"}
+            return {"error": "本项目还没有全片色调卡：请先 generate_image(tone_card=true) 产一张全片色调卡"
+                             "（提示词只写全片色调：影调冷暖、饱和度、主色、辅色、光线氛围），归档后再产场景图。"
+                             "系统会让之后的场景图自动以它为准，防止各场景颜色偏移。"}
+        if card is not None:
+            # 场景图等其他图自动以全片色调卡为准：色调说明逐字注入 + 色卡挂为参考图（防各场景颜色漂移）
+            note = str(jload(card.meta_json).get("tone_note") or "").strip()
+            if note and _TONE_TAG not in prompt:
+                prompt += f"\n\n{_TONE_TAG} {note}"
+            if card.id not in ref_ids and (m.get("endpoint") == "multimodal" or not ref_ids):
+                # image-synthesis 协议只认一张参考图：调用方自带参考图时不抢占，色调只靠文字说明
+                ref_ids.append(card.id)
+                if "是全片色调卡" not in prompt:
+                    prompt += ("\n[参考图说明] 附上的最后一张参考图是全片色调卡：只沿用它的配色、影调与光线基调，"
+                               "不要把色卡、色块或色板排版画进画面。")
+    ref_urls = await _resolve_refs(ctx, ref_ids, model)
+    params = {"prompt": prompt, "ref_urls": ref_urls, "parameters": parameters,
               "refs": sorted(ref_ids)}   # refs 留存供素材精修面板回显参考图
+    if sheet:
+        params["sheet"] = True   # 归档时记入素材 meta.sheet：逐镜生成/核查据此把设定图当角色外观参考
+    if tone_card:
+        params["tone_card"] = True   # 归档时记入素材 meta：之后的场景图自动以它为色彩基准
+        params["tone_note"] = raw_prompt.replace(TONE_CARD_BLOCK, "").strip()[:_TONE_NOTE_MAX]
 
     attempt = 0
     spec = {"kind": "image", "project": ctx.project.id,
-            "model": model, "prompt": args["prompt"], "refs": sorted(ref_ids), "params": parameters}
+            "model": model, "prompt": prompt, "refs": sorted(ref_ids), "params": parameters}
     while True:
         key = _idem_key(spec, attempt)
         existing = _find_existing(ctx.db, key)
@@ -329,9 +488,17 @@ async def generate_image(ctx, args):
                     "est_cents": existing.cost_est_cents, "est_yuan": round(existing.cost_est_cents / 100, 2),
                     "note": "相同生成请求已存在（幂等拦截）。"}
         attempt += 1
-    t = _create_task(ctx, "image", model, params, est, key, None, args.get("description", args["prompt"][:80]))
-    return {"task_id": t.id, "status": t.status, "est_cents": est, "est_yuan": round(est / 100, 2), "model": model,
-            "note": "异步任务已入队，完成后自动归档为素材。est_cents 单位为分，向用户报价用 est_yuan（元）。"}
+    t = _create_task(ctx, "image", model, params, est, key, None, args.get("description") or prompt[:80])
+    out = {"task_id": t.id, "status": t.status, "est_cents": est, "est_yuan": round(est / 100, 2), "model": model,
+           "note": "异步任务已入队，完成后自动归档为素材。est_cents 单位为分，向用户报价用 est_yuan（元）。"}
+    if tone_card:
+        out["tone_card"] = True
+        out["note"] = ("全片色调卡已入队，完成后自动归档。之后的场景图与其他图会自动以它为色彩基准"
+                       "（系统注入色调说明并挂为参考图），角色设定图不受影响。")
+    elif card is not None:
+        out["tone_card_asset_id"] = card.id
+        out["note"] += "已自动以全片色调卡为色彩基准。"
+    return out
 
 
 async def task_status(ctx, args):
@@ -390,12 +557,25 @@ registry.register(
     generate_video,
 )
 registry.register(
-    "generate_image", "提交图像生成异步任务（计费）：参考图、角色三视图、海报等。",
+    "generate_image", "提交图像生成任务（计费）：全片色调卡（tone_card=true，长视频先出，作为全片色彩基准）、"
+    "角色设定图（sheet=true，角色参考图一律用它）、场景锚点图、海报等；完成后自动归档为素材。"
+    "色调卡归档后，场景图等其他图自动以它为准（注入色调说明并挂为参考图）。",
     {"type": "object", "properties": {
         "prompt": {"type": "string"},
-        "refs": {"type": "array", "items": {"type": "string"}},
-        "model": {"type": "string"}, "n": {"type": "integer", "minimum": 1, "maximum": 3}, "size": {"type": "string"},
-        "description": {"type": "string"},
+        "tone_card": {"type": "boolean",
+                      "description": "全片色调卡：true 时系统在提示词后追加色卡版式（主色/辅色/点缀色/阴影/高光色块"
+                                     "+明暗渐变条+影调示意图），提示词只写全片色调（影调冷暖、饱和度、主色、辅色、光线氛围）。"
+                                     "长视频 S3 第一步先产一张；之后场景图等其他图自动以它为色彩基准，角色设定图不受影响"},
+        "sheet": {"type": "boolean",
+                  "description": "角色设定图：true 时系统在提示词后自动追加标准设定图版式（主形象+正面/侧面/背面三视图"
+                                 "+表情+局部细节+道具+色板）。角色参考图一律传 true；场景图、海报不传"},
+        "refs": {"type": "array", "items": {"type": "string"},
+                  "description": "参考图 asset_id（仅限本项目已有素材；没有就不传）"},
+        "model": {"type": "string", "description": "图像模型 ID；不传用默认精品档"},
+        "n": {"type": "integer", "minimum": 1, "maximum": 3, "description": "单次生成张数，默认 1"},
+        "size": {"type": "string",
+                 "description": "图片尺寸，格式 <宽>*<高>（如 1024*1024、1280*720）；不传用模型默认尺寸"},
+        "description": {"type": "string", "description": "素材名称或描述（如角色名），便于素材库检索"},
     }, "required": ["prompt"]},
     generate_image,
 )

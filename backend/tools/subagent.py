@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 
 from .. import config
-from ..harness import context, events, guardrails
+from ..harness import context, events, guardrails, skills
 from ..harness.guardrails import TurnStopped
 from ..providers import errors, llm
 from . import registry
@@ -25,8 +25,9 @@ SUB_SYSTEM = """你是视频创作项目的子代理，只负责完成派发的�
 async def spawn_subagent(ctx, args):
     task = args["task"]
     schemas = [s for s in registry.openai_schemas() if s["function"]["name"] in SUB_TOOLS]
+    # 子代理同样带 Skill 目录：旧 system 不列目录，子代理不知道有哪些工艺可 load_skill
     messages = [
-        {"role": "system", "content": SUB_SYSTEM},
+        {"role": "system", "content": SUB_SYSTEM + "\n\n# 可用 Skills（用 load_skill 加载全文）\n" + skills.summary()},
         {"role": "user", "content": task},
     ]
     steps = 0
@@ -38,6 +39,14 @@ async def spawn_subagent(ctx, args):
             raise TurnStopped()  # 流内即时中断：不等本次长 LLM 调用自然结束
         events.push(ctx.session.id, "worker_token", {"role": "subagent", "text": t})
 
+    thinking = events.ThinkingFeed(ctx.session.id, "worker_thinking", role="subagent")
+
+    async def on_reasoning(t: str):
+        # 思考流与 Worker 同口径：推理档动笔前先想几十秒，推给前端等待指示（界面不再静止）
+        if guardrails.stop_requested(ctx.session.id):
+            raise TurnStopped()
+        await thinking.feed(t)
+
     for _ in range(config.SUBAGENT_MAX_STEPS):
         if guardrails.stop_requested(ctx.session.id):
             events.emit(ctx.db, ctx.session.id, "worker_done",
@@ -45,7 +54,8 @@ async def spawn_subagent(ctx, args):
             return {"summary": "用户已停止本轮：子代理中断。", "steps": steps, "stopped": True}
         try:
             resp = await guardrails.chat_guarded(
-                ctx.session.id, llm.chat(messages, tools=schemas, on_token=on_token))
+                ctx.session.id, llm.chat(messages, tools=schemas, on_token=on_token,
+                                        on_reasoning=on_reasoning))
         except TurnStopped:
             events.emit(ctx.db, ctx.session.id, "worker_done",
                         {"role": "subagent", "steps": steps, "stopped": True})
@@ -73,6 +83,8 @@ async def spawn_subagent(ctx, args):
         })
         # 子 Loop 同样单步单调用
         call = resp["tool_calls"][0]
+        # 工具开始执行即上屏（与 Worker 同口径）：结果出来前不再是「上一步之后毫无动静」
+        events.push(ctx.session.id, "worker_call", {"role": "subagent", "step": steps, "tool": call["name"]})
         try:
             result = await registry.dispatch(ctx.db, ctx.session, call)
         except TurnStopped:
@@ -82,8 +94,9 @@ async def spawn_subagent(ctx, args):
             return {"summary": "用户已停止本轮：子代理中断。", "steps": steps, "stopped": True}
         except Exception as e:  # 子代理内闸口不挂起主会话，直接结构化回传
             result = {"error": str(e)}
+        # 上限按工具取（config.result_cap）：load_skill 全文 + 参考索引不得按通用 4000 截断
         messages.append({"role": "tool", "tool_call_id": call["id"],
-                         "content": json.dumps(result, ensure_ascii=False)[:4000]})
+                         "content": json.dumps(result, ensure_ascii=False)[:config.result_cap(call["name"])]})
         events.push(ctx.session.id, "worker_step", {
             "role": "subagent", "step": steps, "tool": call["name"],
             "ok": not (isinstance(result, dict) and result.get("error")),

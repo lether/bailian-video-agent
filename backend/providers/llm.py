@@ -14,6 +14,10 @@ from .errors import CONTENT_BLOCKED, ProviderError, error_text, from_response, h
 log = logging.getLogger("bv.llm")
 
 TokenCallback = Optional[Callable[[str], Awaitable[None]]]
+# 工具参数分片回调：(工具名, 本次新增的参数文本)。正文写在工具参数里的长创作（故事分章）据此边写边上屏
+ToolArgCallback = Optional[Callable[[str, str], Awaitable[None]]]
+# 模型思考流回调（推理档的 reasoning_content 分片）：只用于让前端看到「模型在想」，不进上下文、不落库
+ReasoningCallback = Optional[Callable[[str], Awaitable[None]]]
 
 RETRY_DELAY_SEC = 1.5   # 可重试异常（限流/网络抖动/5xx）重试一次前的退避
 # 读超时不重试：300 秒无响应多为服务端卡死，重试只会把卡死时间翻倍（连接超时仍重试）
@@ -44,6 +48,8 @@ async def chat(
     stream: bool = True,
     on_token: TokenCallback = None,
     temperature: float = 0.7,
+    on_tool_arg: ToolArgCallback = None,
+    on_reasoning: ReasoningCallback = None,
 ) -> dict:
     """返回 {"text": str, "tool_calls": [{"id","name","arguments": str}], "truncated": bool}。
 
@@ -52,6 +58,8 @@ async def chat(
 
     可重试异常（限流/网络抖动/5xx）在收到首段正文前自动重试一次；已有正文上屏后不重试
     （重试会重复拼接同一段文本）。用户停止（on_token 抛 TurnStopped）不属于异常，原样穿透。
+    on_tool_arg（仅流式）：工具调用参数每新增一段就回调一次——长正文写在工具参数里的创作
+    （如故事分章）不必等整段 JSON 生成完才可见；参数分片一经上屏同样不重试，防前端重复拼接。
     """
     body: dict = {
         "model": model or config.default_model("reasoning"),
@@ -73,10 +81,15 @@ async def chat(
         if on_token:
             await on_token(t)
 
+    async def on_arg(name: str, delta: str):
+        nonlocal got_text
+        got_text = True  # 参数分片已实时上屏：此后中断不重试
+        await on_tool_arg(name, delta)
+
     async with httpx.AsyncClient(timeout=httpx.Timeout(300, connect=15)) as client:
         for attempt in (0, 1):
             try:
-                return await _request(client, body, stream, on_text)
+                return await _request(client, body, stream, on_text, on_arg if on_tool_arg else None, on_reasoning)
             except ProviderError as e:
                 if attempt or got_text or not e.retryable:
                     raise
@@ -89,7 +102,8 @@ async def chat(
     raise AssertionError("unreachable")
 
 
-async def _request(client: httpx.AsyncClient, body: dict, stream: bool, on_text) -> dict:
+async def _request(client: httpx.AsyncClient, body: dict, stream: bool, on_text,
+                  on_tool_arg: ToolArgCallback = None, on_reasoning: ReasoningCallback = None) -> dict:
     if not stream:
         resp = await client.post(f"{config.LLM_BASE}/chat/completions", headers=_headers(), json=body)
         data = _check(resp)
@@ -131,6 +145,9 @@ async def _request(client: httpx.AsyncClient, body: dict, stream: bool, on_text)
                 if choice.get("finish_reason"):
                     finish_reason = choice["finish_reason"]
                 delta = choice.get("delta") or {}
+                if delta.get("reasoning_content") and on_reasoning:
+                    # 推理档思考过程：不进正文（接口不会把 reasoning_content 拼进 content）
+                    await on_reasoning(delta["reasoning_content"])
                 if delta.get("content"):
                     text_parts.append(delta["content"])
                     await on_text(delta["content"])
@@ -144,6 +161,8 @@ async def _request(client: httpx.AsyncClient, body: dict, stream: bool, on_text)
                         slot["name"] += fn["name"]
                     if fn.get("arguments"):
                         slot["arguments"] += fn["arguments"]
+                        if on_tool_arg:
+                            await on_tool_arg(slot["name"], fn["arguments"])
     _check_finish_reason(finish_reason)
     return {"text": "".join(text_parts), "tool_calls": [calls[i] for i in sorted(calls)],
             "usage": usage, "finish_reason": finish_reason, "truncated": finish_reason == "length"}

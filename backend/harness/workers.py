@@ -48,6 +48,8 @@ WORKERS: dict[str, dict] = {
                   "用户不想写故事时按任务书用概要模式（synopsis=true，chapters 为幕概要）；"
                   "用户提供小说素材时改编落库（novel=true，挖点保主线，分章承接小说章节）；"
                   "②故事扩写/改稿：story_update（append 只传新章；replace 时未涉及章节逐字保留；太短按扩充技巧自然补足不注水）。"
+                  "用户诉求涉及基础设定（一句话故事/风格/声音/画幅/总时长）时，同一次 story_update 传 prologue 同步序章·基础设定："
+                  "以快照 brief.prologue 全文为底只改涉及项、其余逐字保留；未涉及时不传；只改基础设定可不传 chapters。"
                   "产出草稿即结束任务（用户确认由 Supervisor 负责）。",
         "tools": ["brief_create", "story_update", "pipeline_get", "asset_list", "load_skill"],
         "skills": ["story-craft"],
@@ -75,10 +77,23 @@ WORKERS: dict[str, dict] = {
         "max_steps": 16,     # 长剧本分批落库（每批 ≤30 拍：20 分钟约 10 批）后再走一轮自检修订，8 步不够
     },
     "asset-manager": {
-        "title": "资产管理员（S3 定妆照/场景锚点 + 角色卡）",
-        "system": "你是资产管理 Worker：按剧本 manifest 产角色定妆照与场景锚点图。"
-                  "定妆照提示词必须逐字携带 canon 角色设定（身份锁）；产物归档后 asset_tag 打角色卡标签"
-                  "（tags 含『角色』，description 逐字复制角色设定）。异步任务提交后查一次进度即可结束交接。",
+        "title": "资产管理员（S3 全片色调卡/角色设定图/场景锚点 + 角色卡）",
+        "system": "你是资产管理 Worker：按剧本 manifest 产全片色调卡、角色设定图与场景锚点图，按下面的顺序。"
+                  "① 全片色调卡（全片统一的色彩基准，防止各场景颜色各走各的）：工件快照的 tone_card 为空时先产一张，"
+                  "generate_image 传 tone_card=true；提示词只写全片色调（影调冷暖、饱和度、主色、辅色、光线氛围，"
+                  "取自简报风格与剧本情绪，不写具体场景），系统会追加色卡版式并留存这段色调说明；快照里已有色调卡时跳过这一步。"
+                  "② 角色设定图：角色图一律是角色设定图（同一角色的多视图排版），不是单张单人照片：generate_image 传 sheet=true，"
+                  "系统会在提示词后追加标准设定图版式（主形象+正面/侧面/背面三视图+表情+局部细节+道具+色板）；"
+                  "角色图提示词只写角色外观与画风，逐字携带 canon 角色设定（身份锁），"
+                  "不写场景、景别（半身/特写）或「单人照」之类的描述。"
+                  "③ 场景锚点图：必须等色调卡归档后才能提交——工具返回 waiting_tone_card 表示色调卡还在生成，"
+                  "此时立即结束交接，系统会在色调卡归档后再派你续产；场景图提示词只写地点、时间与光线氛围，"
+                  "不传 sheet、不传 tone_card，系统自动挂上色调卡作参考并注入色调说明，不用自己找它的 asset_id。"
+                  "产物归档后 asset_tag 打角色卡标签"
+                  "（tags 含『角色』，description 逐字复制角色设定；色调卡 tags 含『色调卡』）。"
+                  "异步任务提交后查一次进度即可结束交接。"
+                  "每步只调用一个工具：一轮里并行发多个调用时只有第一个会执行，其余会被顺延，请下一步逐个重发。"
+                  "角色参考语音由系统在交接时按剧本 manifest 自动生成并绑定，你不用调用 voice_design。",
         "tools": ["generate_image", "asset_tag", "asset_list", "asset_get",
                   "task_status", "estimate_cost", "load_skill"],
         "skills": ["bailian-pitfalls"],
@@ -97,7 +112,8 @@ WORKERS: dict[str, dict] = {
                   "【主体】【动作事件】【镜头控制】【声音】四要素分段；i2v/chain 镜只写运动+运镜；"
                   "一镜一条运镜路径不镜内切镜；台词按约4.5字/秒核算，核算过程只写交接摘要严禁入提示词"
                   "（指令式写法与算式入提示词会被工具拦截）；排除项写排除什么+范围+保留什么；规格只放 duration/resolution；"
-                  "style/characters 逐字复用 canon 身份锁、不在每镜重复外观；anchors 绑定设定图；"
+                  "style/characters 逐字复用 canon 身份锁、不在每镜重复外观；anchors 绑定设定图"
+                  "（全片色调卡除外：它的色调说明由系统逐镜注入提示词，不进 anchors）；"
                   "角色固定音色（快照 voices）由系统在生成时自动附带：提示词照常写说话人名字与台词原话，不要为它写 @音频N，"
                   "只有逐镜 audio_refs（台词复刻/音效/BGM）才按数组顺序在提示词里写 @音频N。"
                   "镜头多时分批落库（每批不超过 20 镜）：首批 storyboard_create，后续传 append_to 续写到同一草稿；"
@@ -158,10 +174,28 @@ SUPERVISOR_TOOLS = [
     "brief_confirm", "script_confirm", "storyboard_confirm",
 ]
 
+# 工具参数实时上屏：正文写在工具参数里的长创作，参数分片边生成边推到前端，对应视图边写边看，
+# 不再等整段 JSON 生成完才第一次可见（长故事/长剧本/整份分镜要干等数分钟）：
+# - 故事分章 → 故事版；剧本节拍 → 剧本版；分镜提示词（shots[].prompt）→ 提示词页；
+# - 素材生成提示词（generate_image 的 prompt）→ 素材面板。
+# 只列用户要盯着看的创作工具：逐镜生成（generate_video）参数短且成批，不上屏。
+# 注意：参数分片一经上屏，本次模型调用中断后不再自动重试（见 llm.chat）——与故事/剧本同一取舍。
+STREAM_ARG_TOOLS = {
+    "story-writer": ("brief_create", "story_update"),
+    "screenwriter": ("script_create", "script_update"),
+    "storyboarder": ("storyboard_create", "storyboard_update"),
+    "asset-manager": ("generate_image",),
+}
+
 # 暂停态（用户说过"先别生成"/点过停止）只禁新生成任务，与 registry._pause_pre 同口径：
 # 改稿/查状态/改提示词等非生成工作照常推进。否则暂停态会一直粘滞到下一条含「继续」的发言，
 # 用户停止后下达的新指令（如"先改镜 1 提示词"）会让每个 Worker 空转让位。
 GENERATION_TOOLS = {"generate_image", "generate_video"}
+
+# 一轮里模型并行发来多个工具调用：只执行第一个，其余逐个回结构化顺延（与主 Loop 同口径，不并行执行副作用）。
+# 旧实现连第一个都不执行、且只回第一条 tool 消息：其余调用没有结果，Worker 零进展；模型原样重发又触发
+# 重复失败熔断——快速档资产管理 Worker 一轮发多张定妆照时，表现为「工具调用老是出错」。
+DEFERRED_RESULT = {"error": "单步单调用约束：本调用被顺延，请在下一步重新发起（每步只执行一个工具）。"}
 
 # 创作自检修订轮：草稿落库后强制一轮对照本角色 Skill 清单的自检（代码级保证，不靠模型自觉）
 STORY_CRITIQUE_PROMPT = (
@@ -169,7 +203,8 @@ STORY_CRITIQUE_PROMPT = (
     "每章叙事是否自然完整（字数不设硬性限制，但开头/发展/高潮/结尾钩子齐全，有不可删除的核心事件，不是被压缩的梗概；太短按扩充技巧自然补足）/"
     "开篇（第一章前 20% 有即时冲突与情感冲击、避开避雷针）/单章节奏（铺垫→冲突升级→爆发反转→钩子）/章末钩子类型轮换且强度不降/"
     "单章至少 3 次情绪变化/节奏控制（张弛有度、信息密度高低交替）/展示而非讲述（无直接陈述情绪与形容词总结）/"
-    "可视化动作而非情绪宣布/与 canon 逐字块一致/扩写改稿时未涉及章节是否逐字保留（复制源用快照全文，canon 是压缩投影）。"
+    "可视化动作而非情绪宣布/与 canon 逐字块一致/扩写改稿时未涉及章节是否逐字保留（复制源用快照全文，canon 是压缩投影）/"
+    "用户改了基础设定（一句话故事/风格/声音/画幅/总时长）时序章·基础设定是否已同步（story_update 的 prologue）且未涉及项逐字保留。"
     "有硬伤：用 story_update 修订一次（无需改动的章节从快照全文逐字复制）；"
     "全部达标：直接输出交接摘要。只允许这一轮修订，不要循环自检。"
 )
@@ -179,7 +214,7 @@ SCRIPT_CRITIQUE_PROMPT = (
     "是否写成了小说（抒情句、比喻、心理描写代替画面动作的，改成看得见的动作与细节；用对白交代剧情的改成动作或删掉）/"
     "每场是否有冲突与价值变化（场景四问：谁驱动、矛盾是什么、价值怎么变、多长；没有冲突与变化的场合并或删除）/"
     "每拍 scene 格式/action 与台词分离/单句台词≤15字/动作优先于台词/冲突密度与情绪曲线起伏/"
-    "manifest 与 canon 逐字一致/扩写时未涉及节拍是否逐字保留/无 AI 味表达（不由得/顿时/心中暗道）。"
+    "manifest 与 canon 逐字一致/扩写时未涉及节拍是否逐字保留/无 AI 味表达（不由得/顿时/心中暗道）/无来源章节等出处标注（剧本只写戏）。"
     "长剧本若还有未写的批次，先续写完再修订。"
     "有硬伤：用 script_update 修订一次——只涉及部分位置用 mode=patch（idx/remove/beats，只重写涉及的拍），"
     "整体重写才用 mode=replace（传全部节拍，未改动的逐字保留）；"
@@ -216,11 +251,15 @@ def snapshot(db, project, full_story: bool = False) -> dict:
     out: dict = {"stage": pipeline.stage_of(db, project),
                  # 角色固定音色：生成时系统自动附带，Worker 只需在提示词里写清说话人
                  "voices": jload(project.voices_json, {})}
+    from ..tools import generation
+    tone = generation.tone_card_of(db, project.id)   # 全片色调卡：之后出图与每镜提示词的色彩基准
+    out["tone_card"] = ({"asset_id": tone.id, "tone": jload(tone.meta_json).get("tone_note") or ""}
+                        if tone is not None else None)
     if brief is not None:
         c = jload(brief.content_json)
         out["brief"] = {"brief_id": brief.id, "status": brief.status,
                         "theme": c.get("theme"), "style": c.get("style"),
-                        "prologue": c.get("prologue"),   # 序章·基础设定原文：整个创作的基础信息
+                        "prologue": canon.brief_prologue(c),   # 序章·基础设定全文：整个创作的基础信息（与界面序章面板所见一致）
                         "chapters": ([{"title": ch.get("title"), "text": ch.get("text")}
                                       for ch in c.get("chapters") or []] if full_story
                                      else [ch.get("title") for ch in c.get("chapters") or []])}
@@ -283,13 +322,10 @@ def build_messages(db, project, role: str, task: str) -> list[dict]:
             {"role": "user", "content": "\n\n".join(parts)}]
 
 
-FULLTEXT_CHARS = 24000   # pipeline_get 全文读豁免投影截断：章节/节拍全文是逐字复制源，截尾会丢章
-
-
 def _result_message(call_id: str, result: dict, name: str = "") -> dict:
-    cap = FULLTEXT_CHARS if name == "pipeline_get" else config.TOOL_RESULT_CHARS
+    """工具结果进 Worker 上下文：上限按工具取（config.result_cap：pipeline_get / load_skill 全文读豁免通用截断）。"""
     return {"role": "tool", "tool_call_id": call_id,
-            "content": json.dumps(result, ensure_ascii=False)[:cap]}
+            "content": json.dumps(result, ensure_ascii=False)[:config.result_cap(name)]}
 
 
 async def run_worker(db, session, project, role: str, task: str,
@@ -352,10 +388,32 @@ async def run_worker(db, session, project, role: str, task: str,
                 raise TurnStopped()
             events.push(session.id, "worker_token", {"role": role, "text": t})
 
+        stream_tools = STREAM_ARG_TOOLS.get(role, ())
+        thinking = events.ThinkingFeed(session.id, "worker_thinking", role=role)
+
+        async def on_reasoning(t: str):
+            # 模型思考流（推理档动笔前先想几十秒到几分钟）：实时推给前端，口径与正文 token 一致
+            if guardrails.stop_requested(session.id) or (
+                    guardrails.is_paused(session.id) and not paused_at_start):
+                raise TurnStopped()
+            await thinking.feed(t)
+
+        async def on_tool_arg(name: str, delta: str):
+            # 故事/剧本正文写在工具参数里：分片实时推给前端对应视图边写边看（停止/暂停口径与正文 token 一致）
+            if name not in stream_tools:
+                return
+            if guardrails.stop_requested(session.id) or (
+                    guardrails.is_paused(session.id) and not paused_at_start):
+                raise TurnStopped()
+            events.push(session.id, "worker_tool_arg", {"role": role, "tool": name, "delta": delta})
+
         try:
             # 模型挂起不吐字时停止/插话暂停也能即时让位（巡检取消请求），见 guardrails.chat_guarded
+            # 不在参数上屏清单的角色不挂参数回调：参数分片一经上屏本次调用中断后不再自动重试（见 llm.chat）
             resp = await guardrails.chat_guarded(
-                session.id, llm.chat(messages, tools=schemas, model=model, on_token=on_token),
+                session.id, llm.chat(messages, tools=schemas, model=model, on_token=on_token,
+                                     on_tool_arg=on_tool_arg if stream_tools else None,
+                                     on_reasoning=on_reasoning),
                 pause_blocks=not paused_at_start)
         except TurnStopped:
             return interrupted()
@@ -375,21 +433,32 @@ async def run_worker(db, session, project, role: str, task: str,
                 # 纯文本交接被单次输出长度上限截断：标注未写完，Supervisor 不把它当完整结论
                 resp["text"] = (resp["text"] or "") + (
                     "\n[系统提示] 以上内容因达到单次输出长度上限被截断，未写完，请拆小任务后重新派发续写。")
+            out = {"role": role, "summary": resp["text"], "steps": steps}
+            if role == "asset-manager":
+                # 角色参考语音随定妆照一并生成：剧本 manifest 里还没有音色绑定的角色，各设计一段声音样本并绑定
+                from ..tools import assets
+                try:
+                    out["voices"] = await assets.auto_design_voices(db, session, project, step=steps)
+                except Exception as e:
+                    # 语音是定妆照交接的附带动作：任何意外都不让已完成的资产交接变成工具报错
+                    log.exception("角色参考语音自动生成失败")
+                    out["voices"] = []
+                    out["voices_error"] = errors.error_text(e)
+            out["artifacts"] = artifacts[-20:]
             events.emit(db, session.id, "worker_done", {
                 "role": role, "steps": steps, "summary": resp["text"][:300]})
-            return {"role": role, "summary": resp["text"], "steps": steps, "artifacts": artifacts[-20:]}
+            return out
+        calls = resp["tool_calls"]
         messages.append({
             "role": "assistant", "content": resp["text"] or "",
             "tool_calls": [
                 {"id": tc["id"], "type": "function",
                  "function": {"name": tc["name"], "arguments": tc["arguments"]}}
-                for tc in resp["tool_calls"]
+                for tc in calls
             ],
         })
-        call = resp["tool_calls"][0]  # 单步单调用（与主 Loop 同约束）
-        if len(resp["tool_calls"]) > 1:
-            result = {"error": "单步单调用约束：本调用被顺延，请在下一步重新发起。"}
-        elif resp.get("truncated"):
+        call = calls[0]  # 单步单调用（与主 Loop 同约束）：一轮多个调用只执行第一个，其余结构化顺延
+        if resp.get("truncated"):
             # 输出被长度上限截断：工具参数多半不完整，不派发；提示减小单次输出规模
             result = {"error": "本次输出达到单次长度上限被截断，工具参数不完整，未执行。"
                                "请减小单次输出规模（一次只提交一章/一个镜头或一小段内容），分多次完成。"}
@@ -398,12 +467,16 @@ async def run_worker(db, session, project, role: str, task: str,
             result = {"error": "用户已要求暂停生成：生成工具已停用。请只完成非生成类工作（查状态/改稿/"
                                 "改提示词等）后交接，待生成的事项写进 summary，等用户明确恢复后再生成。"}
         else:
+            # 工具开始执行即上屏：长工具（合成/转码/查任务/加载长文）执行期间不再是「上一步之后毫无动静」
+            events.push(session.id, "worker_call", {"role": role, "step": steps, "tool": call["name"]})
             try:
                 result = await registry.dispatch(db, session, call, worker_role=role)
             except ConfirmationRequired as cr:
-                # 挂起穿透：信封携带 Worker 断点，用户确认后 resume_worker 重入
+                # 挂起穿透：信封携带 Worker 断点，用户确认后 resume_worker 重入；
+                # 同轮被顺延的其余调用一并带上，恢复后先补回顺延结果再续跑
                 cr.worker = {"role": role, "task": task, "call": call,
-                             "messages": messages, "artifacts": artifacts, "steps": steps}
+                             "messages": messages, "artifacts": artifacts, "steps": steps,
+                             "deferred": calls[1:]}
                 raise
             except TurnStopped:
                 # 工具内模型调用（核查/拉片）被停止/插话中断：不让它变成工具错误结果
@@ -412,6 +485,11 @@ async def run_worker(db, session, project, role: str, task: str,
                 log.exception("Worker %s 工具 %s 执行失败", role, call["name"])
                 result = {"error": errors.error_text(e)}
         messages.append(_result_message(call["id"], result, call["name"]))
+        for extra in calls[1:]:
+            # 同轮多出的调用逐个回「顺延」：assistant 的每个 tool_call 都要有对应的 tool 消息
+            # （截断时整轮参数都不可信，同第一条一样回截断提示）
+            messages.append(_result_message(extra["id"], result if resp.get("truncated") else DEFERRED_RESULT,
+                                            extra["name"]))
         if isinstance(result, dict):
             artifacts.append({"tool": call["name"], **result})
         # 创作草稿落库后注入一次自检修订轮（故事/剧本各对照本角色 Skill；从 messages 推导已注入标记，断点重入不重复）
@@ -425,14 +503,16 @@ async def run_worker(db, session, project, role: str, task: str,
             # 工具层确定性检测到的问题（如剧本过稀）随自检一并下达：比静态清单更具体，模型不易忽略
             messages.append({"role": "user", "content": rule[2]
                              + (f"\n\n[系统检测] {result['warning']}" if result.get("warning") else "")})
+        failed = guardrails.call_failed(result)
         events.push(session.id, "worker_step", {
-            "role": role, "step": steps, "tool": call["name"],
-            "ok": not guardrails.call_failed(result),
+            "role": role, "step": steps, "tool": call["name"], "ok": not failed,
+            # 失败原因随事件上屏：界面此前只显示红行「工具名 第 N 步」，看不出为什么出错
+            **({"error": guardrails.failure_text(result)[:300]} if failed else {}),
         })
         db.commit()  # 步边界提交：工具产物/token 用量落库即事实，下一步长 LLM await 不持写锁
         # 重复失败熔断：同一调用（工具+参数）连续失败达阈值即提前交接，不靠步数耗尽兜底
         # （运行记录里旧架构曾对同一失败调用连续重试 24 次直到步数耗尽）
-        if guardrails.call_failed(result):
+        if failed:
             fail_count = fail_count + 1 if (call["name"], call["arguments"]) == fail_key else 1
             fail_key = (call["name"], call["arguments"])
             if fail_count >= config.MAX_SAME_FAILURES:
@@ -467,6 +547,9 @@ async def resume_worker(db, session, project, envelope: dict, approved: bool) ->
         result = {"rejected": True,
                   "message": "用户拒绝了本次执行。请调整方案（降低成本/换档位）或结束任务交由 Supervisor 询问用户，不要原样重试。"}
     messages.append(_result_message(call["id"], result, call["name"]))
+    for extra in envelope.get("deferred") or []:
+        # 挂起那一轮被顺延的同轮调用：先补回顺延结果（每个 tool_call 都有 tool 消息）再续跑
+        messages.append(_result_message(extra["id"], DEFERRED_RESULT, extra["name"]))
     artifacts = envelope.get("artifacts") or []
     if isinstance(result, dict):
         artifacts.append({"tool": call["name"], **result})

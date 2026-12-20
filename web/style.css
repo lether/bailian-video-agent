@@ -116,6 +116,12 @@ textarea.sp-in { display: block; resize: none; overflow: hidden; min-height: 1.9
 .sp-dial { text-align: center; max-width: 62%; margin: 0 auto 12px }
 /* 第七元素镜头提示：独立成行靠左、置于该拍动作之前（INSERT - 主体 / CLOSE ON - 主体），极少用 */
 .sp-shot { margin: 0 0 10px; letter-spacing: .04em }
+/* 剧本创作直播：节拍只读上屏（落库后换回可编辑全文）；空段落不占版面，光标挂在正在写的段 */
+.sp-ro { white-space: pre-wrap; word-break: break-word }
+.sp-ro:empty { display: none }
+.sp-ro.live-cur { display: block }
+.sp-ro.live-cur::after { content: "▍"; color: var(--ink); animation: wblink 1s steps(2) infinite }
+.sp-live-head { margin: 0 auto 26px; font-size: 12.5px; color: var(--dim); display: flex; align-items: center; gap: 8px; font-family: "Geist", "PingFang SC", "Noto Sans SC", system-ui, sans-serif }
 /* 开场转场 FADE IN: 靠左，与场末靠右标记呼应 */
 .sp-fadein { letter-spacing: .08em; margin: 0 0 30px }
 /* 拍号：左缘极淡的小数字，供「第 N 拍」改稿指令定位，不占正文宽度 */
@@ -179,6 +185,21 @@ textarea.sp-in { display: block; resize: none; overflow: hidden; min-height: 1.9
 .novel-title:focus { border-bottom-color: var(--dim) }
 /* 正文输入区不设边框与内部滚动：高度由 JS 按内容设定（storyFitText），该多长就多长 */
 .novel-text { width: 100%; border: none; outline: none; resize: none; overflow: hidden; background: transparent; font-family: "Songti SC", "STSong", "Noto Serif SC", serif; font-size: 16px; line-height: 2.15; letter-spacing: .02em; color: #3f3f46; min-height: 160px; display: block }
+/* 故事创作直播：参数分片边写边显示（只读长卷，落库后换回可编辑正文） */
+.story-live-head { max-width: 720px; width: 100%; margin: 0 auto 26px; font-size: 12.5px; color: var(--dim); display: flex; align-items: center; gap: 8px }
+.live-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--lime-ink); animation: wblink 1s steps(2) infinite; flex: none }
+.live-chars { color: var(--sub) }
+.story-live-ch .live-tag { font-size: 11px; color: var(--lime-ink); background: var(--lime-tint); border-radius: 999px; padding: 2px 9px }
+.story-live-ch .novel-title { cursor: default }
+.novel-plain, .novel-live { white-space: pre-wrap; word-break: break-word }
+.story-live-ch:last-child .novel-live::after { content: "▍"; color: var(--ink); animation: wblink 1s steps(2) infinite }
+/* 分镜提示词直播（S4）：提示词写在分镜参数里边写边显示，落库后让位给可编辑的正式视图 */
+.pw-live-bar b { font-size: 12.5px; color: var(--ink) }
+.desc-edit.live-ro { cursor: default; background: #fbfbfc }
+.desc-edit.live-ro:hover { border-color: var(--line) }
+.desc-edit.live-cur { border-color: var(--lime-ink); box-shadow: 0 0 0 3px var(--lime-tint) } /* 光标：正在写的镜头 */
+.pw-live-row .m-live:not(:empty) { color: var(--lime-ink); font-weight: 700 }
+.trace .wprog { font-size: 12px; color: var(--dim); padding: 3px 0; white-space: pre-wrap; word-break: break-word }
 .ch-head { display: flex; align-items: center; gap: 10px; margin-bottom: 8px }
 .ch-n { font-size: 11px; font-weight: 700; color: var(--lime-ink); background: var(--lime-tint); border-radius: 999px; padding: 2px 9px; flex: none }
 /* 章节内联 AI 改稿对话块：正文下方 composer + 提案线程 */
@@ -241,6 +262,11 @@ textarea.sp-in { display: block; resize: none; overflow: hidden; min-height: 1.9
 .stylechip .nm { font-size: 13px; font-weight: 600 }
 .stylechip .ds { font-size: 11.5px; color: var(--dim); line-height: 1.5 }
 .charblock { border: 1px solid var(--line2); background: #fbfbfc; border-radius: 10px; padding: 10px 14px; font-size: 12px; color: var(--sub); line-height: 1.7; margin-bottom: 12px; white-space: pre-wrap }
+/* 素材提示词直播（S3）：面板顶部的直播卡（提示词边写边显示），任务提交后转为出图占位 */
+.msec.asset-live { margin-top: 0 }
+.mcard.live-card { cursor: default }
+.mcard.live-card .ph { flex-direction: column; gap: 10px; font-size: 13px; color: var(--dim) }
+.mcard.live-card .ds { white-space: pre-wrap; word-break: break-word; line-height: 1.65; max-height: 9.9em; overflow-y: auto }
 
 /* ===== 分镜提示词表（栅格 / 横拉条 / 状态条；.sb-row 四列基础由 .pw-row 束状行覆盖） ===== */
 .board-main { flex: 1; min-width: 0; display: flex; flex-direction: column } /* 表头与逐镜行对齐，目录在左侧独立滚动 */
@@ -545,6 +571,9 @@ textarea.sp-in { display: block; resize: none; overflow: hidden; min-height: 1.9
 .trace .worker .steps { padding: 2px 10px 6px; border-top: 1px dashed var(--line) }
 .trace .wstream { white-space: pre-wrap; word-break: break-word; color: var(--sub); line-height: 1.6; padding: 3px 0 }
 .trace .wstream.live::after { content: "▍"; color: var(--ink); animation: wblink 1s steps(2) infinite }
+.trace .running { color: #b7791f }   /* 执行中的工具行 */
+.trace .wthink { white-space: pre-wrap; word-break: break-word; color: var(--sub); line-height: 1.6; padding: 3px 0 }
+.wait-line { align-self: center; max-width: 100%; text-align: center; font-size: 12px; line-height: 1.6; color: var(--dim); white-space: pre-wrap; word-break: break-word }
 @keyframes wblink { 50% { opacity: 0 } }
 .gate { border: 1px solid var(--line); border-radius: 10px; background: #fff; padding: 11px 13px; margin-top: 6px; box-shadow: 0 1px 3px rgba(0,0,0,.06) }
 .gate .gt { display: flex; align-items: center; gap: 7px; font-size: 12.5px; font-weight: 700; margin-bottom: 6px }
@@ -793,6 +822,8 @@ textarea.sp-in { display: block; resize: none; overflow: hidden; min-height: 1.9
 .errdetail .row span { word-break: break-all }
 .errdetail .hint, .ledger .hint { margin-top: 12px; color: var(--dim); font-size: 12px; line-height: 1.7 }
 .ledger { padding: 16px 20px; font-size: 12px; color: var(--body); min-width: 460px; max-height: 70vh; overflow: auto }
+/* 文本型弹层内容铺满并给白底：账本/任务失败详情落在黑色视频底上时，深灰字整块不可见（点开像没反应） */
+.errdetail, .ledger { background: #fff; width: 100%; align-self: stretch; box-sizing: border-box }
 .ledger .sum { font-size: 13px; margin-bottom: 10px }
 .ledger .sum b { color: var(--ink) }
 .ledger table { width: 100%; border-collapse: collapse }

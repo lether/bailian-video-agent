@@ -61,6 +61,29 @@ def test_l3_rejects_traversal_and_missing():
         skills.load("story-craft", ref="references/nope.md")
 
 
+def test_load_skill_fulltext_not_truncated():
+    """load_skill 结果豁免通用 4000 截断（主循环 / Worker / 上下文重建三处同口径）：
+    Skill 正文 + 末尾参考文件索引必须完整可读——旧实现把索引切掉，模型读不到可用参考只能反复试加载。"""
+    from backend import config
+    from backend.harness import context, loop, workers
+
+    result = {"name": "big-craft", "content": "字" * (config.TOOL_RESULT_CHARS + 2000)
+              + "\n## 参考文件\n- references/x.md"}
+    full = json.dumps(result, ensure_ascii=False)
+    assert workers._result_message("t1", result, "load_skill")["content"] == full
+    assert len(workers._result_message("t2", result, "asset_list")["content"]) == config.TOOL_RESULT_CHARS
+    assert loop._truncate(full, "load_skill") == full
+    assert "references/x.md" not in loop._truncate(full, "asset_list")   # 普通工具仍可恢复截断
+    assert context._shorten(full, "load_skill") == full
+    assert context._shorten(full, "asset_list") != full
+    # 超过豁免上限的巨长 Skill 仍是可恢复截断，不是无限入上下文
+    huge = "x" * (config.FULLTEXT_TOOL_CHARS["load_skill"] + 10)
+    assert loop._truncate(huge, "load_skill").endswith("...(上下文截断，全文已落消息库可恢复)")
+    # 内置最长 Skill（wan-video-prompting 正文远超 4000）：末尾参考索引完整进 Worker 上下文
+    r = {"name": "wan-video-prompting", "content": skills.load("wan-video-prompting")}
+    assert "references/shot-grammar.md" in workers._result_message("t3", r, "load_skill")["content"]
+
+
 async def test_load_skill_tool_ref(db, session, project):
     r = await registry.dispatch(db, session, _call("load_skill", {
         "name": "story-craft", "ref": "references/chapter-craft.md"}))

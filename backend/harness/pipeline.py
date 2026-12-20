@@ -108,14 +108,22 @@ def stage_of(db, project) -> dict:
             # 故事改稿后剧本被同步回草稿：需按新故事修订，而不是原样重新确认
             return st("S2", "剧本修订", "故事已改稿：script_update 按新故事修订剧本，展示后 script_confirm")
         return st("S2", "剧本生成", "向用户展示剧本，获同意后 script_confirm")
-    # S3 资产先行：剧本 manifest 要求设定图且项目尚无图片素材 → 先产定妆照/场景锚点
+    # S3 资产先行：剧本 manifest 要求设定图且项目尚无图片素材 → 先产全片色调卡，再产角色设定图/场景锚点图
     manifest = jload(script.content_json).get("manifest") or {}
     needs_assets = bool(manifest.get("characters") or manifest.get("scenes"))
-    has_image = db.scalars(select(Asset).where(Asset.project_id == project.id,
-                                               Asset.kind == "image",
-                                               Asset.source.in_(("generated", "upload"))).limit(1)).first()
+    from ..tools import generation   # 延迟导入：工具层依赖 harness，避免模块级循环
+    has_image = None
+    for a in db.scalars(select(Asset).where(Asset.project_id == project.id, Asset.kind == "image",
+                                            Asset.source.in_(("generated", "upload")))
+                         .order_by(Asset.created_at.desc()).limit(50)).all():
+        if not generation.is_tone_card(a):   # 色调卡只是后续出图的色彩基准，不算资产就绪
+            has_image = a
+            break
     if needs_assets and has_image is None:
-        return st("S3", "资产准备", "按剧本 manifest generate_image 产角色定妆照/场景锚点图")
+        nxt = ("全片色调卡已就绪：继续产角色设定图（sheet=true，多视图排版）与场景锚点图（自动以色调卡为准）"
+               if generation.tone_card_of(db, project.id) is not None else
+               "先产全片色调卡（generate_image tone_card=true，全片色彩基准），再产角色设定图（sheet=true）/场景锚点图")
+        return st("S3", "资产准备", nxt)
     if sb is None:
         return st("S4", "分镜", "storyboard_create 按剧本 beats 切镜并一次写成可直接生成的提示词，anchors 绑定设定图（填景别/运镜/接缝预设）")
     if sb.status == "draft":

@@ -11,6 +11,13 @@ const state = {
   storySel: 0, storyWork: null, storyTalk: {},
   scriptDirty: false, scriptSid: null, scriptWork: null, scriptTalk: {}, promptEdit: null,
   streamEl: null, streamRaw: "", mdTimer: null, ctx: null, lastTrace: null, gateEl: null, refreshTimer: null, workerEls: {},
+  storyLive: null,   // 故事创作直播：工具参数分片累积出的实时草稿（见 storyLiveFeed）
+  scriptLive: null,  // 剧本创作直播：节拍参数分片累积出的实时草稿（见 scriptLiveFeed）
+  promptLive: null, // 分镜提示词直播：shots[].prompt 参数分片累积出的实时草稿（见 promptLiveFeed）
+  assetLive: null,  // 素材提示词直播：generate_image 参数分片累积出的实时草稿（见 assetLiveFeed）
+  // 等待指示 + 看门狗：最近事件/发言时刻、模型思考尾部、停止中标记、执行中的工具行（见 waitTick）
+  waitSince: 0, aliveAt: 0, thinkTail: "", thinkChars: 0, thinkAt: 0, thinkRole: "", lastSync: 0,
+  stopping: false, toolRun: null, workerCalls: {}, esOpen: false,
 };
 resetTlState();   // 剪辑工作态（定义见剪辑段，函数声明已提升）
 
@@ -75,11 +82,21 @@ function go(view) {
   if (sc && $(sc)) requestAnimationFrame(() => $(sc).dispatchEvent(new Event("scroll")));
   // 时间线隐藏期间无法量宽，切回后按真实容器宽度重算适配缩放；离开时收起转场弹层
   if (view === "timeline") requestAnimationFrame(renderTl); else closeTlSeamPop();
-  if (view === "prompt") requestAnimationFrame(syncHBar);   // 隐 藏期间量不到宽，切回补算
+  if (view === "prompt") requestAnimationFrame(() => {
+    if (state.promptLive && !state.promptLive.done) renderPromptLive();   // 提示词直播中：隐藏期间只累积，切回补渲染
+    syncHBar();   // 隐 藏期间量不到宽，切回补算
+  });
+  if (view === "assets") requestAnimationFrame(() => renderAssetLive(true));   // 素材直播卡：隐藏期间没挂，切回补挂
   // 故事版隐藏期间量不到正文高度，切回后按内容重新定高（否则章节正文会缩成固定高度的框）
-  if (view === "story") requestAnimationFrame(storyFitText);
+  if (view === "story") requestAnimationFrame(() => {
+    storyFitText();
+    if (state.storyLive && !state.storyLive.done) renderStoryLive();   // 创作直播中：隐藏期间只累积，切回补渲染
+  });
   // 剧本同理：隐藏期间渲染的输入区高度为 0，切回后按内容重新定高
-  if (view === "script") requestAnimationFrame(scriptFitText);
+  if (view === "script") requestAnimationFrame(() => {
+    scriptFitText();
+    if (state.scriptLive && !state.scriptLive.done) renderScriptLive();   // 创作直播中：隐藏期间只累积，切回补渲染
+  });
 }
 
 /* ---------- 通用左侧目录（剧本/分镜/提示词：点击定位 + 滚动同步高亮） ---------- */
@@ -267,6 +284,7 @@ function finalizeStream(text) {
 async function renderHistory() {
   chatBody().innerHTML = "";
   state.streamEl = null; state.lastTrace = null; state.gateEl = null; state.workerEls = {};
+  state.workerCalls = {}; state.toolRun = null;   // 「执行中」标记只对当前连接有意义，重绘后作废
   const msgs = await api(`/api/sessions/${state.sid}/messages`);
   let lastTurn = null;
   for (const m of msgs) {
@@ -331,7 +349,9 @@ function renderGate(info) {
 }
 async function restoreGate() {
   const p = await api(`/api/sessions/${state.sid}/pending`);
-  state.busy = p.status === "running";
+  // live=false：库中的 running 只是残留（没有回合在跑），按空闲处理，不让界面干等一个不存在的回合
+  state.busy = p.status === "running" && p.live !== false;
+  if (!state.busy) state.stopping = false;
   state.paused = !!p.paused;
   updatePauseUi();
   $("#btn-send").disabled = false; // 运行中也可插话，按钮不再禁用
@@ -344,6 +364,7 @@ async function resolveGate(approved) {
   try {
     await jpost(`/api/sessions/${state.sid}/confirmations`, { approved });
     state.busy = true;
+    markActivity();   // 等待指示从确认这一刻起计时
     addSys(approved ? "已确认，Agent 继续执行…" : "已退回，请在输入框说明修改意见");
     if (!approved) $("#input").focus();
     updateBadges();
@@ -359,6 +380,8 @@ const ARTIFACT_TOOLS = new Set([
   "compose_video", "asset_tag", "generate_video", "generate_image",
   "voice_design", "voice_pick", "voice_bind",   // 对话里定了音色：工作台各视图随之刷新
 ]);
+/* 模型思考流事件（推理档动笔前的 reasoning_content）：等待指示据此显示「在想什么」 */
+const THINKING_EVENTS = new Set(["agent_thinking", "worker_thinking"]);
 /* 对话里生成/选用/更换了音色：执行轨迹默认折叠、里面只有一段 JSON，听声音的入口单独给一条试听按钮。
    工具结果可能被后端截断（事件只带前 500 字符），所以用正则取 asset_id，不整段 JSON.parse */
 const VOICE_TOOLS = new Set(["voice_design", "voice_pick", "voice_bind"]);
@@ -394,6 +417,7 @@ function workerBlock(d) {
   head.textContent = `📋 ${d.task || ""}`;
   el.querySelector(".steps").appendChild(head);
   state.workerEls[d.role] = el;
+  delete state.workerCalls[d.role];   // 同角色重新进场（闸口确认后断点重入）：旧的执行中标记随旧卡片作废
   scrollBottom();
   return el;
 }
@@ -405,7 +429,36 @@ function workerStep(role, html, cls = "") {
   d.innerHTML = html;
   el.querySelector(".steps").appendChild(d);
   scrollBottom();
+  return d;
 }
+/* Worker 思考动态行（推理档动笔前的思考过程末尾）：模型吐字/执行工具/收尾时撤下 */
+function workerThink(role, text) {
+  const el = state.workerEls[role];
+  if (!el) return;
+  let line = el.querySelector(".wthink");
+  if (!line) {
+    line = document.createElement("div");
+    line.className = "wthink";
+    el.querySelector(".steps").appendChild(line);
+  }
+  line.textContent = text;
+}
+function clearWorkerThink(role) {
+  const el = state.workerEls[role];
+  const line = el && el.querySelector(".wthink");
+  if (line) line.remove();
+}
+/* 执行中的工具行提前收口（Worker 让位/闸口挂起：调用没走到结果行）：如实改写，不留永远的「执行中…」 */
+function settleWorkerCall(role, cls, note) {
+  const c = state.workerCalls[role];
+  if (!c) return;
+  delete state.workerCalls[role];
+  if (!c.el.isConnected) return;
+  c.el.className = cls;
+  const sp = c.el.querySelector("span");
+  if (sp) sp.textContent = `第 ${c.step} 步 · ${note}`;
+}
+
 /* Worker 流式正文：当前活段累积纯文本（交接摘要/过程说明），工具步/完成时定段 */
 function workerLive(role) {
   const el = state.workerEls[role];
@@ -420,10 +473,32 @@ function workerSeal(role) {
 
 function connectSSE() {
   if (state.es) state.es.close();
+  state.storyLive = null;   // 换会话：上一会话的创作直播草稿作废
+  state.scriptLive = null;
+  state.promptLive = null; state.assetLive = null;
+  state.workerCalls = {}; state.toolRun = null;
+  state.esOpen = false;
+  markActivity();
   const es = new EventSource(`/api/sessions/${state.sid}/events`);
   state.es = es;
+  /* 事件统一入口：每个事件都打一次活性时间戳，等待指示据此区分「模型在想 / 在等响应 / 连接断了」；
+     长时间没有任何事件时看门狗与后端对账（见 waitTick）——界面不再干等一个已经不存在的回合 */
+  const on = (type, fn) => es.addEventListener(type, (e) => {
+    const now = Date.now();
+    state.aliveAt = now;
+    if (THINKING_EVENTS.has(type)) {
+      const d = JSON.parse(e.data);
+      state.thinkTail = d.tail || "";
+      state.thinkChars = d.chars || 0;
+      state.thinkAt = now;
+    } else {
+      state.waitSince = now;
+      state.thinkTail = "";
+    }
+    fn(e);
+  });
 
-  es.addEventListener("agent_token", (e) => {
+  on("agent_token", (e) => {
     ensureStream();
     state.streamRaw += (JSON.parse(e.data).text || "");
     // 节流重渲染 Markdown：逐 token 全量解析会卡，90ms 一批兼顾流畅与开销
@@ -433,19 +508,21 @@ function connectSSE() {
     }, 90);
     scrollBottom();
   });
-  es.addEventListener("user_message", (e) => {
+  on("user_message", (e) => {
     const d = JSON.parse(e.data);
     if (d.system_event) addSys(d.text);
   });
-  es.addEventListener("tool_call", (e) => {
+  on("tool_call", (e) => {
     const d = JSON.parse(e.data);
     const turn = state.streamEl ? state.streamEl.closest(".msg.ai") : aiTurn(null);
     if (state.streamEl) { state.streamEl.classList.remove("streaming"); state.streamEl = null; }
     const tr = traceOf(turn, "执行轨迹");
-    traceStep(tr, `🔧 <b>${esc(d.name)}</b> ${esc(String(d.arguments || "").slice(0, 90))}`);
+    // 执行中的调用先挂标记：合成/转码/加载长文等长工具运行期间，看得出停在哪一步
+    const row = traceStep(tr, `🔧 <b>${esc(d.name)}</b> ${esc(String(d.arguments || "").slice(0, 90))}<span class="run"> · 执行中…</span>`, "running");
+    state.toolRun = { name: d.name, el: row, who: "Agent " };
     state.lastTrace = tr;
   });
-  es.addEventListener("tool_result", (e) => {
+  on("tool_result", (e) => {
     const d = JSON.parse(e.data);
     const tr = state.lastTrace;
     // 后端 result 是 JSON 字符串：与历史视图同一判错口径，避免失败工具恒显绿✔
@@ -453,25 +530,65 @@ function connectSSE() {
     const preview = typeof d.result === "string" ? d.result : JSON.stringify(d.result);
     if (tr) traceStep(tr, `${isErr ? "✖" : "✔"} ${esc(d.name)} <span>${esc(String(preview).slice(0, 110))}</span>`, isErr ? "err" : "ok");
     if (tr) voiceResultCard(tr, d.name, String(preview));
+    if (state.toolRun) {   // 结果行已出：撤下「执行中」标记
+      const run = state.toolRun.el.querySelector(".run");
+      if (run) run.remove();
+      state.toolRun.el.classList.remove("running");
+      state.toolRun = null;
+    }
     if (ARTIFACT_TOOLS.has(d.name)) scheduleRefresh();
   });
-  es.addEventListener("message_done", (e) => {
+  on("message_done", (e) => {
     finalizeStream(JSON.parse(e.data).text);
     state.busy = false;
+    state.stopping = false;
     $("#btn-send").disabled = false;
     updateSendUi();
     scheduleRefresh();
     refreshCtx();
-    refreshPause();   // 停止收尾/暂停或恢复类发言：回合结束后对齐暂停态
+    // 回合结束后按后端状态对齐：暂停态，以及「停止后紧接着的继续」——那种情况下下一轮已经在跑
+    restoreGate();
   });
-  es.addEventListener("context_compacted", (e) => {
+  on("context_compacted", (e) => {
     const d = JSON.parse(e.data);
     refreshCtx();
     toast(d.noop ? "上下文无需压缩" : `上下文已压缩：${d.compressed ? d.compressed + " 条历史移出窗口 → " : ""}摘要 ${d.summary_chars} 字${d.manual ? "" : "（自动）"}`, "ok");
   });
-  es.addEventListener("worker_start", (e) => workerBlock(JSON.parse(e.data)));
-  es.addEventListener("worker_token", (e) => {
+  on("worker_start", (e) => workerBlock(JSON.parse(e.data)));
+  on("worker_call", (e) => {   // 工具开始执行：先上一行「执行中」，结果出来（worker_step / voice_auto）时就地收口
     const d = JSON.parse(e.data);
+    clearWorkerThink(d.role);
+    // 角色参考语音（系统随定妆照自动生成，不是模型发起的工具调用）：按角色显示，不带步号
+    const voice = d.tool === "voice_auto";
+    const el = workerStep(d.role, voice
+      ? `参考语音 · ${esc(d.character)} <span>生成中…</span>`
+      : `🔧 ${esc(d.tool)} <span>第 ${d.step} 步 · 执行中…</span>`, "running");
+    if (el) state.workerCalls[d.role] = { name: d.tool, step: d.step, el, who: workerName(d.role) + " ",
+                                       label: voice ? "参考语音设计" : "" };
+  });
+  on("voice_auto", (e) => {   // 角色参考语音生成结果：执行中的那一行就地收口，语音面板随之刷新
+    const d = JSON.parse(e.data);
+    const text = `参考语音 · ${esc(d.character)} <span>${d.ok ? "已生成并绑定" : "未生成：" + esc(d.error || "")}</span>`;
+    const pending = state.workerCalls[d.role];
+    if (pending && pending.el.isConnected && pending.name === "voice_auto") {
+      pending.el.className = d.ok ? "ok" : "err";
+      pending.el.innerHTML = text;
+      delete state.workerCalls[d.role];
+    } else {
+      workerStep(d.role, text, d.ok ? "ok" : "err");
+    }
+    toast(d.ok ? `已为「${d.character}」生成参考语音` : `「${d.character}」参考语音未生成`, d.ok ? "ok" : "err");
+    scheduleRefresh();
+  });
+  on("worker_thinking", (e) => {
+    const d = JSON.parse(e.data);
+    state.thinkRole = workerName(d.role);
+    workerThink(d.role, `思考中（${state.thinkChars} 字）…` + (state.thinkTail ? "\n" + state.thinkTail : ""));
+  });
+  on("agent_thinking", () => { state.thinkRole = "Agent"; });
+  on("worker_token", (e) => {
+    const d = JSON.parse(e.data);
+    clearWorkerThink(d.role);   // 模型开始吐字：思考动态撤下
     const el = state.workerEls[d.role];
     if (!el) return;
     let live = workerLive(d.role);
@@ -483,14 +600,42 @@ function connectSSE() {
     live.textContent += (d.text || "");
     scrollBottom();
   });
-  es.addEventListener("worker_step", (e) => {
+  on("worker_tool_arg", (e) => {
+    const d = JSON.parse(e.data);
+    clearWorkerThink(d.role);
+    storyLiveFeed(d);
+    scriptLiveFeed(d);   // 剧本节拍同样写在工具参数里：剧本版边写边看
+    promptLiveFeed(d);   // 分镜提示词写在 shots[].prompt 里：提示词页边写边看
+    assetLiveFeed(d);    // 素材生成提示词写在 generate_image 参数里：素材面板边写边看
+  });
+  on("worker_step", (e) => {
     const d = JSON.parse(e.data);
     workerSeal(d.role);  // 工具步前的流式正文定段，后续 token 另起新段
-    workerStep(d.role, `🔧 ${esc(d.tool)} <span>第 ${d.step} 步</span>`, d.ok ? "ok" : "err");
+    if (STORY_STREAM_TOOLS.has(d.tool)) storyLiveSettle(d.role);   // 故事已落库：直播草稿让位
+    if (SCRIPT_STREAM_TOOLS.has(d.tool)) scriptLiveSettle(d.role);  // 剧本已落库：同上
+    if (PROMPT_STREAM_TOOLS.has(d.tool)) promptLiveSettle(d.role);   // 分镜提示词已落库：提示词页换回可编辑的正式视图
+    if (ASSET_STREAM_TOOLS.has(d.tool)) assetLiveSettle(d.role, d.ok);   // 素材已提交生成：直播卡转出图占位
+    // 失败原因随步骤上屏（后端 worker_step 带 error）：红行不再只有「工具名 第 N 步」，出错一眼可见
+    const why = d.ok || !d.error ? "" : ` · ${esc(String(d.error).slice(0, 160))}`;
+    const line = `🔧 ${esc(d.tool)} <span>第 ${d.step} 步${why}</span>`;
+    const pending = state.workerCalls[d.role];
+    if (pending && pending.el.isConnected) {   // 执行中的那一行就地收口，不另起一行
+      pending.el.className = d.ok ? "ok" : "err";
+      pending.el.innerHTML = line;
+      delete state.workerCalls[d.role];
+    } else {
+      workerStep(d.role, line, d.ok ? "ok" : "err");
+    }
   });
-  es.addEventListener("worker_done", (e) => {
+  on("worker_done", (e) => {
     const d = JSON.parse(e.data);
     const live = workerSeal(d.role);
+    storyLiveSettle(d.role);
+    scriptLiveSettle(d.role);
+    promptLiveSettle(d.role);
+    assetLiveSettle(d.role, false);   // Worker 收尾：没提交成功的素材直播卡撤下
+    clearWorkerThink(d.role);
+    settleWorkerCall(d.role, "err", "已中断");   // 调用没走到结果行就让位（停止/暂停）
     const streamed = !!(live && live.textContent.trim());
     const note = d.stopped ? "⏹ 已停止" : d.paused ? "⏸ 用户暂停，已让位"
       : d.error ? "⚠ 模型调用失败" : d.repeated_failure ? "⚠ 重复失败，已停止重试"
@@ -502,20 +647,23 @@ function connectSSE() {
     if (el) { el.open = false; delete state.workerEls[d.role]; }
     scheduleRefresh();
   });
-  es.addEventListener("task_update", (e) => {
+  on("task_update", (e) => {
     const d = JSON.parse(e.data);
+    if (d.result_asset_id) dropAssetWait();   // 产物入库：素材直播的出图占位让位给真实素材卡片
     toast(`任务 ${shortId(d.task_id)} → ${d.status}${d.error_code ? "（" + d.error_code + "）" : ""}`,
       d.status === "ARCHIVED" ? "ok" : (d.error_code ? "err" : ""));
     scheduleRefresh();
   });
-  es.addEventListener("asset_created", () => scheduleRefresh());
-  es.addEventListener("confirmation_request", (e) => {
+  on("asset_created", () => scheduleRefresh());
+  on("confirmation_request", (e) => {
     renderGate(JSON.parse(e.data));
+    Object.keys(state.workerCalls).forEach((r) => settleWorkerCall(r, "", "等待确认"));   // Worker 内层闸口：调用挂起等确认
     state.busy = false;
+    state.stopping = false;
     $("#btn-send").disabled = false;
     updateSendUi();
   });
-  es.addEventListener("confirmation_resolved", () => {
+  on("confirmation_resolved", () => {
     if (state.gateEl) { state.gateEl.remove(); state.gateEl = null; }
     refreshPause();   // 处理闸口即解除暂停（确认与退回均会继续本轮）
     updateBadges();
@@ -523,11 +671,13 @@ function connectSSE() {
   });
   let opened = false;
   es.onopen = () => {
+    state.esOpen = true;
+    markActivity();
     // 断线重连：无 Last-Event-ID 补发机制，主动全量拉历史+闸门+工作台兜底断线期间缺口
     if (opened) { renderHistory(); scheduleRefresh(); }
     opened = true;
   };
-  es.onerror = () => { /* EventSource 自动重连 */ };
+  es.onerror = () => { state.esOpen = false; /* EventSource 自动重连 */ };
 }
 
 /* ---------- 发送 ---------- */
@@ -541,6 +691,7 @@ async function sendMessage() {
   const interrupt = state.busy; // 运行中发送 = 插话：不占 busy，Agent 步边界优先响应
   if (!interrupt) {
     state.busy = true;
+    markActivity();   // 等待指示从发送这一刻起计时
     updateSendUi();
   }
   const fd = new FormData();
@@ -583,24 +734,21 @@ function updateSendUi() {
   // 运行中或有闸门时亮停止钮；发送钮常驻（运行中发送=插话）
   const stop = $("#btn-stop");
   stop.classList.toggle("hidden", !state.busy && !state.gateEl);
-  if (!state.busy) {
-    // 回合结束（含停止收尾 message_done）：停止钮从「停止中…」恢复可用
-    stop.disabled = false;
-    stop.textContent = "■";
-    stop.title = "停止生成：即时中断，在途任务继续归档；停止后进入暂停态，点「恢复生成」或说「继续」可恢复";
-  }
+  if (!state.busy) state.stopping = false;
+  // 「停止中…」只在等待停止收尾期间保持；回合结束、或停止后随即续跑的新一轮，停止钮都恢复可用
+  stop.disabled = state.stopping;
+  stop.textContent = state.stopping ? "…" : "■";
+  stop.title = state.stopping ? "停止中：正在中断当前生成"
+    : "停止生成：即时中断，在途任务继续归档；停止后进入暂停态，点「恢复生成」或说「继续」可恢复";
   $("#btn-send").title = state.busy ? "插话：Agent 步边界优先响应" : "发送";
 }
 async function stopTurn() {
-  if (!state.sid) return;
+  if (!state.sid || state.stopping) return;
   try {
     const r = await jpost(`/api/sessions/${state.sid}/stop`, {});
     if (r.stopping) {
       // 即时反馈：流内中断毫秒级生效，message_done 到达前按钮先置「停止中」防重复点击
-      const b = $("#btn-stop");
-      b.disabled = true;
-      b.textContent = "…";
-      b.title = "停止中：正在中断当前生成";
+      state.stopping = true;
       toast("停止指令已下达：正在中断当前生成", "ok");
     } else {
       state.busy = false;
@@ -635,6 +783,63 @@ function resumeGeneration() {
   if (!state.sid) return;
   $("#input").value = "继续";
   sendMessage();
+}
+
+/* ---------- 等待指示 + 状态看门狗 ---------- */
+/* 「点了停止/恢复之后界面卡住」的两类成因，都在这里兜住：
+   ① 模型动笔前长时间没有任何输出（推理档先想几十秒到几分钟），界面看起来像死机；
+   ② 收尾异常/断线丢事件让界面停在运行中，等一个后端已经结束（或从未开始）的回合。
+   前者用一条状态行如实说明后台在做什么；后者在长时间无事件时与后端对账，自行恢复。 */
+const WAIT_QUIET_MS = 3000;      // 无输出超过此时长才显示等待指示（正常流式输出不打扰）
+const WAIT_SYNC_MS = 15000;      // 没有任何事件超过此时长：向后端对账一次
+const WAIT_SYNC_GAP_MS = 10000;  // 两次对账的最小间隔
+function markActivity() {
+  const now = Date.now();
+  state.waitSince = state.aliveAt = now;
+  state.lastSync = now;
+  state.thinkTail = "";
+}
+function waitTick() {
+  const now = Date.now(), m = chatBody();
+  const idle = now - state.aliveAt;
+  const sec = Math.max(0, Math.round((now - state.waitSince) / 1000));
+  let text = "";
+  if (state.stopping && state.busy) text = "正在停止：等待当前步骤中断…";
+  else if (state.busy && !state.esOpen) text = "与后台的连接已断开，正在重连…";
+  else if (state.busy && now - state.thinkAt < WAIT_QUIET_MS) {
+    text = `${state.thinkRole || "模型"} 思考中（${state.thinkChars} 字）…` + (state.thinkTail ? "\n" + state.thinkTail : "");
+  } else if (state.busy && idle >= WAIT_QUIET_MS) {
+    const run = state.toolRun || Object.values(state.workerCalls)[0];
+    text = run ? `${run.who}正在执行 ${run.label || run.name}… ${sec}s` : `等待模型响应… ${sec}s`;
+  }
+  let line = $("#wait-line");
+  if (!line) {
+    line = document.createElement("div");
+    line.id = "wait-line";
+    line.className = "wait-line hidden";
+    m.appendChild(line);
+  }
+  if (text !== line.textContent) {
+    const stick = m.scrollHeight - m.scrollTop - m.clientHeight < 160;   // 贴着底部看才跟随滚动
+    line.textContent = text;
+    line.classList.toggle("hidden", !text);
+    if (stick) scrollBottom();
+  }
+  if (text && line !== m.lastElementChild) m.appendChild(line);   // 始终贴在消息末尾
+  // 看门狗：界面显示运行中、却很久没有任何事件——回合其实已结束（或从未开始）就按后端状态重建
+  if (state.busy && state.sid && idle >= WAIT_SYNC_MS && now - state.lastSync >= WAIT_SYNC_GAP_MS) {
+    state.lastSync = now;
+    api(`/api/sessions/${state.sid}/pending`).then((p) => {
+      if (state.busy && (p.status !== "running" || p.live === false)) resyncAfterStale(p);
+    }).catch(() => { /* 对账失败（网络抖动）：下个周期再试 */ });
+  }
+}
+function resyncAfterStale(p) {
+  toast(p.status === "awaiting_confirmation" ? "已与后台同步：有一项内容在等你确认"
+    : "已与后台同步：上一轮已经结束，界面已刷新", "ok");
+  state.stopping = false;
+  state.lastSync = Date.now();
+  renderHistory().then(scheduleRefresh).catch(() => {});
 }
 
 /* ---------- 上下文用量指示 + 手动压缩 ---------- */
@@ -836,6 +1041,7 @@ function storyChapters(c) {
 function renderStory() {
   const tb = $("#story-toolbar");
   const b = state.brief;
+  if (state.storyLive && !state.storyLive.done) { renderStoryLive(); return; }   // 创作直播中：故事版由实时草稿接管，落库后再按事实重绘
   if (!b) {
     state.storyDirty = false; state.storyBid = null; state.storyAdd = null;
     state.storySel = 0; state.storyWork = null; state.storyMeta = null;
@@ -875,12 +1081,463 @@ function renderStory() {
   const cbtn = $("#btn-confirm-story");
   if (cbtn) cbtn.onclick = () => confirmArtifact("brief", b.brief_id);
   $("#btn-save-story").onclick = saveStory;
+  if ($("#story-main .story-live-head")) renderStoryBody();   // 直播草稿刚让位：有未保存编辑也重绘正文，不让只读草稿残留
   if (state.storyDirty || state.storyAdd !== null) return; // 输入/新增中：跳过重渲染，避免 SSE 刷新覆盖输入
   renderStoryBody();
 }
+/* ---------- 故事创作直播：正文边生成边写进故事版 ---------- */
+/* 故事正文写在 brief_create / story_update 的工具参数（JSON）里，整段生成要数分钟，旧实现要等
+   落库后刷新才第一次可见。后端把参数分片实时推来（worker_tool_arg），这里容错解析出已写完与
+   正在写的章节直接上屏；工具执行完（落库）直播草稿即让位，故事版换回数据库事实的可编辑正文。 */
+const STORY_STREAM_TOOLS = new Set(["brief_create", "story_update"]);
+const STORY_LIVE_RAW_CAP = 600000;   // 参数原文累积上限：防异常输出无限增长撑爆内存
+function storyLiveFeed(d) {
+  if (!STORY_STREAM_TOOLS.has(d.tool)) return;
+  let live = state.storyLive;
+  // 新一次模型调用（上一次已在工具步收口）或换了工具：从头累积
+  if (!live || live.done || live.tool !== d.tool || live.role !== d.role) {
+    clearTimeout(live && live.timer);
+    live = state.storyLive = { role: d.role, tool: d.tool, raw: "", baseSig: "", els: [], timer: null, done: false };
+  }
+  live.raw = (live.raw + d.delta).slice(-STORY_LIVE_RAW_CAP);
+  clearTimeout(live.timer);
+  live.timer = setTimeout(renderStoryLive, 160);   // 分片很密：节流解析与渲染
+}
+/* 找 JSON 键名 "key" 的位置：跳过字符串值里转义出来的 \"key\"（正文引用了同名文字）；没有该键返回 -1 */
+function liveKeyIndex(raw, key) {
+  const needle = `"${key}"`;
+  let i = raw.indexOf(needle);
+  while (i > 0 && raw[i - 1] === "\\") i = raw.indexOf(needle, i + 1);
+  return i;
+}
+/* 从 open（起始引号之后）读一个 JSON 字符串：未闭合（正在写）的也要，常见转义就地解码 */
+function readLiveString(raw, open) {
+  const n = raw.length;
+  let j = open, s = "", closed = false;
+  while (j < n) {
+    const c = raw[j];
+    if (c === "\\") {
+      if (j + 1 >= n) { j = n; break; }
+      const e = raw[j + 1];
+      if (e === "u") {
+        if (j + 6 > n) { j = n; break; }
+        s += String.fromCharCode(parseInt(raw.slice(j + 2, j + 6), 16) || 32);
+        j += 6;
+      } else {
+        s += ({ n: "\n", t: "\t", r: "\r", b: "\b", f: "\f" })[e] ?? e;
+        j += 2;
+      }
+      continue;
+    }
+    if (c === '"') { closed = true; j++; break; }
+    s += c; j++;
+  }
+  return { s, closed, end: j };
+}
+/* 容错解析未写完的 JSON 参数：只取 chapters 数组里的 title/text，写到哪显示到哪 */
+function parseLiveChapters(raw) {
+  const out = [];
+  const k = liveKeyIndex(raw, "chapters");
+  let i = k < 0 ? -1 : raw.indexOf("[", k);
+  if (i < 0) return out;
+  i += 1;
+  const n = raw.length;
+  let cur = null, key = "";
+  while (i < n) {
+    const ch = raw[i];
+    if (ch === "{") { cur = { title: "", text: "" }; key = ""; i++; continue; }
+    if (ch === "}") { if (cur) out.push(cur); cur = null; i++; continue; }
+    if (ch === "]") break;
+    if (ch !== '"') { i++; continue; }
+    // 读一个字符串：未闭合（正在写）的也要，常见转义就地解码
+    const str = readLiveString(raw, i + 1);
+    let m = str.end;
+    while (m < n && raw[m] <= " ") m++;   // 闭合字符串后紧跟冒号：这是键名
+    if (str.closed && raw[m] === ":") { key = str.s; i = m + 1; continue; }
+    if (cur && (key === "title" || key === "text")) cur[key] = str.s;
+    key = "";
+    if (!str.closed) break;   // 写到一半的值：后面没有了
+    i = str.end;
+  }
+  return out.concat(cur ? [cur] : []);
+}
+/* 参数里的序章·基础设定（prologue 字符串值，含正在写的）；没有该键返回 null。
+   只改基础设定的改稿不带 chapters，序章单独直播 */
+function parseLivePrologue(raw) {
+  const pk = liveKeyIndex(raw, "prologue");
+  if (pk < 0) return null;
+  const colon = raw.indexOf(":", pk);
+  if (colon < 0) return "";
+  const q = raw.indexOf('"', colon + 1);
+  return q < 0 ? "" : readLiveString(raw, q + 1).s;
+}
+function renderStoryLive() {
+  const live = state.storyLive;
+  if (!live || live.done) return;
+  const label = live.tool === "story_update" ? "改写故事" : "创作故事";
+  const main = $("#story-main");
+  const chapters = parseLiveChapters(live.raw);
+  const prologue = parseLivePrologue(live.raw);   // null = 这次改稿不涉及序章·基础设定
+  const k = liveKeyIndex(live.raw, "chapters");
+  // 库内已有章节仍然有效时垫在直播稿里，编号连续阅读：追加新章（mode=append），或参数里还没写到 chapters
+  // （只改序章·基础设定的改稿根本不带 chapters）；整章重写从 chapters 键出现起由直播稿接管
+  const old = live.tool === "story_update" && state.storyWork ? state.storyWork : [];
+  const base = k < 0 || (k > 0 && /"mode"\s*:\s*"append"/.test(live.raw.slice(0, k))) ? old : [];
+  const total = chapters.reduce((n, c) => n + c.text.length, 0);
+  const cur = chapters[chapters.length - 1];
+  const parts = [];
+  if (prologue !== null) parts.push(`序章 · 基础设定（${prologue.length} 字）`);
+  if (cur) parts.push(`第 ${base.length + chapters.length} 章${cur.title ? `《${cur.title}》` : ""}（${total} 字）`);
+  workerProgress(live.role, `✍ 正在${label}：${parts.join("，") || "起笔中…"}`);
+  // 故事版不在前台：只累积与报进度，切回时补渲染（隐藏视图重排是白费）
+  if (!$("#v-story").classList.contains("on")) return;
+  const stick = main.scrollHeight - main.scrollTop - main.clientHeight < 120;   // 读者贴着底部看才跟随滚动
+  const sig = `${base.length}|${prologue !== null}`;   // 垫底章节变化或序章键出现：整体重建
+  if (live.baseSig !== sig) {
+    live.baseSig = sig;
+    live.els = [];
+    main.innerHTML = `<div class="story-live-head"><span class="live-dot"></span>AI 正在${label}，边写边显示… <span class="live-chars"></span></div>` +
+      (prologue !== null ? `<section class="story-chapter story-live-ch story-live-set" data-page="0">
+        <div class="novel-top"><span class="ch-n">序章</span><span class="live-tag">✍ 生成中</span></div>
+        <div class="novel-title">序章 · 基础设定</div><div class="novel-text novel-live"></div></section>` : "") +
+      base.map((ch, k) => `<section class="story-chapter" data-page="${k + 1}">
+        <div class="novel-top"><span class="ch-n">第${k + 1}章</span></div>
+        <div class="novel-title">${esc(ch.title || `第${k + 1}章`)}</div>
+        <div class="novel-text novel-plain">${esc(ch.text || "")}</div></section>`).join("");
+    $("#story-toc").classList.add("hidden");
+  }
+  chapters.forEach((ch, k) => {
+    let el = live.els[k];
+    if (!el) {
+      const sec = document.createElement("section");
+      sec.className = "story-chapter story-live-ch";
+      sec.dataset.page = String(base.length + k + 1);
+      sec.innerHTML = `<div class="novel-top"><span class="ch-n">第${base.length + k + 1}章</span><span class="live-tag">✍ 生成中</span></div>
+        <div class="novel-title"></div><div class="novel-text novel-live"></div>`;
+      main.appendChild(sec);
+      el = live.els[k] = { title: sec.querySelector(".novel-title"), text: sec.querySelector(".novel-text") };
+    }
+    const title = ch.title || `第${base.length + k + 1}章`;
+    if (el.title.textContent !== title) el.title.textContent = title;
+    if (el.text.textContent !== ch.text) el.text.textContent = ch.text;   // 纯文本写入，不解析 HTML
+  });
+  const lc = main.querySelector(".live-chars");
+  if (lc) lc.textContent = `已写 ${total + (prologue ? prologue.length : 0)} 字`;
+  const pe = main.querySelector(".story-live-set .novel-live");
+  if (pe && pe.textContent !== prologue) pe.textContent = prologue;   // 纯文本写入，不解析 HTML
+  if (stick) main.scrollTop = main.scrollHeight;
+}
+/* 工具已执行（故事落库）/ Worker 收尾：直播草稿让位，工作台按数据库事实重绘 */
+function storyLiveSettle(role) {
+  const live = state.storyLive;
+  if (!live || live.done || live.role !== role) return;
+  live.done = true;
+  clearTimeout(live.timer);
+  state.storyLive = null;
+  scheduleRefresh();
+}
+/* ---------- 剧本创作直播：节拍边生成边写进剧本版 ---------- */
+/* 剧本正文写在 script_create / script_update 的工具参数（beats 数组）里，与故事同病：整段生成要数分钟。
+   同一套办法：后端推参数分片，这里容错解析出已写完与正在写的节拍，按场排成只读剧本边写边看；
+   改稿（append / patch / replace）按与落库一致的口径把库内旧稿垫在直播稿前后，拍号连续；
+   工具执行完（落库）直播稿让位，剧本版换回数据库事实的可编辑全文。 */
+const SCRIPT_STREAM_TOOLS = new Set(["script_create", "script_update"]);
+const SCRIPT_LIVE_RAW_CAP = 600000;   // 参数原文累积上限：防异常输出无限增长撑爆内存
+const SP_LIVE_FIELDS = ["scene", "action", "speaker", "emotion", "dialogue_or_narration", "shot_hints"];
+function scriptLiveFeed(d) {
+  if (!SCRIPT_STREAM_TOOLS.has(d.tool)) return;
+  let live = state.scriptLive;
+  // 新一次模型调用（上一次已在工具步收口）或换了工具：从头累积
+  if (!live || live.done || live.tool !== d.tool || live.role !== d.role) {
+    clearTimeout(live && live.timer);
+    live = state.scriptLive = { role: d.role, tool: d.tool, raw: "", baseSig: "", els: [], secs: [], timer: null, done: false };
+  }
+  live.raw = (live.raw + d.delta).slice(-SCRIPT_LIVE_RAW_CAP);
+  clearTimeout(live.timer);
+  live.timer = setTimeout(renderScriptLive, 160);   // 分片很密：节流解析与渲染
+}
+/* 容错解析未写完的 JSON 参数：只取 listKey 数组里上屏用得到的字段（字符串 fields / 数值 numFields），
+   写到哪显示到哪。条目值里的嵌套结构（shot_hints、refs 可能是数组/对象）整体跳过并保留原文，不当成条目边界 */
+function parseLiveArray(raw, listKey, fields, numFields) {
+  const out = [];
+  const k = liveKeyIndex(raw, listKey);
+  let i = k < 0 ? -1 : raw.indexOf("[", k);
+  if (i < 0) return out;
+  i += 1;
+  const n = raw.length;
+  let cur = null, key = "", depth = 0, nested = 0;
+  while (i < n) {
+    const ch = raw[i];
+    if (depth > 0) {
+      if (ch === "{" || ch === "[") depth++;
+      else if (ch === "}" || ch === "]") {
+        depth--;
+        if (!depth && cur) cur[key] = raw.slice(nested, i + 1);
+        if (!depth) key = "";
+      }
+      i++;
+      continue;
+    }
+    if (ch === "{" || ch === "[") {
+      if (cur === null) { cur = { _closed: false }; key = ""; }
+      else { depth = 1; nested = i; }   // 节拍对象里的嵌套值
+      i++;
+      continue;
+    }
+    if (ch === "}") { if (cur) { cur._closed = true; out.push(cur); } cur = null; i++; continue; }
+    if (ch === "]") break;
+    if (ch === '"') {
+      const str = readLiveString(raw, i + 1);
+      let m = str.end;
+      while (m < n && raw[m] <= " ") m++;
+      if (str.closed && raw[m] === ":") { key = str.s; i = m + 1; continue; }   // 闭合字符串后紧跟冒号：这是键名
+      if (cur && fields.includes(key)) cur[key] = str.s;
+      key = "";
+      if (!str.closed) break;   // 写到一半的值：后面没有了
+      i = str.end;
+      continue;
+    }
+    if (ch === ",") { key = ""; i++; continue; }
+    // 数值 / 字面量：读到分隔符为止（duration_sec / duration 用于拍号旁的起始秒与时长，idx 是镜头序号）
+    let j = i;
+    while (j < n && raw[j] !== "," && raw[j] !== "}" && raw[j] !== "]") j++;
+    const v = raw.slice(i, j).trim();
+    if (cur && v && numFields.includes(key) && !isNaN(Number(v))) cur[key] = Number(v);
+    key = "";
+    i = j > i ? j : i + 1;
+  }
+  return out.concat(cur ? [cur] : []);
+}
+const parseLiveBeats = (raw) => parseLiveArray(raw, "beats", SP_LIVE_FIELDS, ["duration_sec"]);
+/* 直播稿与库内旧稿的拼法（与 script_update 落库口径一致）：create 无垫底；append 旧稿垫前；
+   patch 按 idx/remove 切开，新拍插在中间；replace（默认）由直播稿整体接管；参数还没写到 beats 键时旧稿照显 */
+function scriptLivePlan(raw, tool, old) {
+  const k = liveKeyIndex(raw, "beats");
+  const head = k < 0 ? raw : raw.slice(0, k);
+  const beats = k < 0 ? [] : parseLiveBeats(raw);
+  if (tool === "script_create") return { pre: [], beats, post: [] };
+  const mm = /"mode"\s*:\s*"(append|patch|replace)"/.exec(head);
+  const mode = mm ? mm[1] : (k < 0 ? "keep" : "replace");
+  if (mode === "keep" || mode === "append") return { pre: old, beats, post: [] };
+  if (mode === "patch") {
+    const im = /"idx"\s*:\s*(\d+)/.exec(head), rm = /"remove"\s*:\s*(\d+)/.exec(head);
+    if (!im) return { pre: old, beats: [], post: [] };   // idx 还没写到：旧稿先照显
+    const at = Math.min(Math.max(0, Number(im[1])), old.length);
+    const cnt = rm ? Number(rm[1]) : beats.length;   // remove 缺省等于新拍数（与后端一致）
+    return { pre: old.slice(0, at), beats, post: old.slice(Math.min(at + cnt, old.length)) };
+  }
+  return { pre: [], beats, post: [] };
+}
+function scriptLiveBeatEl() {
+  const root = document.createElement("div");
+  root.className = "script-beat";
+  root.innerHTML = `<span class="sp-n"></span>
+    <div class="sp-ro sp-shot"></div>
+    <div class="sp-ro sp-action"></div>
+    <div class="sp-ro sp-char"></div>
+    <div class="sp-ro sp-paren"></div>
+    <div class="sp-ro sp-dial"></div>`;
+  const [n, shot, action, ch, paren, dial] = root.children;
+  return { root, n, shot, action, ch, paren, dial };
+}
+function scriptLiveFill(el, b, n) {
+  const put = (node, t) => { if (node.textContent !== t) node.textContent = t; };   // 纯文本写入，不解析 HTML
+  put(el.n, String(n));
+  put(el.shot, typeof b.shot_hints === "string" ? b.shot_hints : (b.shot_hints ? JSON.stringify(b.shot_hints) : ""));
+  put(el.action, b.action || "");
+  put(el.ch, b.speaker || "");
+  put(el.paren, b.emotion ? `（${b.emotion}）` : "");
+  put(el.dial, b.dialogue_or_narration || "");
+}
+function renderScriptLive() {
+  const live = state.scriptLive;
+  if (!live || live.done) return;
+  const label = live.tool === "script_update" ? "改写剧本" : "创作剧本";
+  const sp = $("#screenplay"), scroller = $("#script-scroll");
+  const plan = scriptLivePlan(live.raw, live.tool, state.scriptWork || []);
+  const all = plan.pre.concat(plan.beats, plan.post);
+  const chars = plan.beats.reduce((n, b) => n + (b.action || "").length + (b.dialogue_or_narration || "").length, 0);
+  const prog = `已写 ${plan.beats.length} 拍${chars ? ` · ${chars} 字` : ""}`;
+  workerProgress(live.role, `✍ 正在${label}：${prog}…`);
+  // 剧本版不在前台：只累积与报进度，切回时补渲染（隐藏视图重排是白费）
+  if (!$("#v-script").classList.contains("on")) return;
+  const stick = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 120;   // 读者贴着底部看才跟随滚动
+  const sc = scriptScenes(all);
+  // 分场结构变化（新场 / 场景名补全并场 / 垫底稿变化）：整体重建；其余分片只更新对应拍的文字
+  const sig = `${plan.pre.length}|${plan.post.length}|${sc.name.join("\u0001")}`;
+  if (live.baseSig !== sig) {
+    live.baseSig = sig;
+    live.els = [];
+    sp.innerHTML = `<div class="sp-live-head"><span class="live-dot"></span>AI 正在${label}，边写边显示… <span class="live-chars"></span></div>
+      <div class="sp-fadein">淡入：</div>` +
+      sc.name.map((nm, si) => `<section class="script-scene" data-scene="${si}">
+        <div class="scene-meta">场景 ${si + 1} · ${sc.size[si]} 拍</div>
+        <div class="sp-ro sp-scene">${esc(nm)}</div></section>`).join("");
+    $("#script-toc").classList.add("hidden");
+    live.secs = [...sp.querySelectorAll(".script-scene")];
+  }
+  live.secs.forEach((sec, si) => {
+    const meta = sec.querySelector(".scene-meta");
+    const t = `场景 ${si + 1} · ${sc.size[si]} 拍`;
+    if (meta.textContent !== t) meta.textContent = t;
+  });
+  all.forEach((b, i) => {
+    let el = live.els[i];
+    if (!el) el = live.els[i] = scriptLiveBeatEl();
+    const si = sc.sceneOf[i];
+    scriptLiveFill(el, b, i - sc.headIdx[si] + 1);
+    const sec = live.secs[si];
+    if (el.root.parentNode !== sec) sec.appendChild(el.root);   // 归属场变化时挪过去
+  });
+  const lc = sp.querySelector(".live-chars");
+  if (lc) lc.textContent = prog;
+  // 光标挂在正在写的那一拍的最后一个有字段落上
+  sp.querySelectorAll(".live-cur").forEach((node) => node.classList.remove("live-cur"));
+  const lastB = all[all.length - 1], lastEl = live.els[all.length - 1];
+  if (lastB && lastEl && !lastB._closed) {
+    const tail = [lastEl.dial, lastEl.paren, lastEl.ch, lastEl.action, lastEl.shot].find((node) => node.textContent) || lastEl.action;
+    tail.classList.add("live-cur");
+  }
+  if (stick) scroller.scrollTop = scroller.scrollHeight;
+}
+/* 工具已执行（剧本落库）/ Worker 收尾：直播草稿让位，剧本版按数据库事实重绘 */
+function scriptLiveSettle(role) {
+  const live = state.scriptLive;
+  if (!live || live.done || live.role !== role) return;
+  live.done = true;
+  clearTimeout(live.timer);
+  state.scriptLive = null;
+  scheduleRefresh();
+}
+/* ---------- 分镜提示词直播：提示词边生成边写进提示词页 ---------- */
+/* 每镜提示词写在 storyboard_create / storyboard_update 的工具参数（shots 数组）里，整份分镜要写数分钟。
+   同一套办法：容错解析出已写完与正在写的镜头，按场排成只读提示词边写边看；
+   续写（append_to）把库内草稿垫在直播稿前；改稿（storyboard_update）按 idx 就地替换，还没写到的镜头保持旧稿。
+   工具执行完（落库）直播稿让位，提示词页换回数据库事实的可编辑视图。 */
+const PROMPT_STREAM_TOOLS = new Set(["storyboard_create", "storyboard_update"]);
+const PROMPT_LIVE_RAW_CAP = 600000;   // 参数原文累积上限：防异常输出无限增长撑爆内存
+function promptLiveFeed(d) {
+  if (!PROMPT_STREAM_TOOLS.has(d.tool)) return;
+  let live = state.promptLive;
+  // 新一次模型调用（上一次已在工具步收口）或换了工具：从头累积
+  if (!live || live.done || live.tool !== d.tool || live.role !== d.role) {
+    clearTimeout(live && live.timer);
+    live = state.promptLive = { role: d.role, tool: d.tool, raw: "", baseSig: "", rows: [], timer: null, done: false };
+  }
+  live.raw = (live.raw + d.delta).slice(-PROMPT_LIVE_RAW_CAP);
+  clearTimeout(live.timer);
+  live.timer = setTimeout(renderPromptLive, 160);   // 分片很密：节流解析与渲染
+}
+/* 直播稿与库内旧稿的拼法（与落库口径一致）：create 带 append_to 时旧稿垫在直播稿前（续写同一草稿），
+   全新版本从 shots 键出现起由直播稿整体接管（键出现前分不清是哪种，旧稿先照显）；
+   update 按 idx 就地替换，prompt 还没写到的镜头保持旧稿 */
+function promptLivePlan(raw, tool, old) {
+  const k = liveKeyIndex(raw, "shots");
+  const parsed = k < 0 ? [] : parseLiveArray(raw, "shots", ["prompt"], ["duration", "idx", "beat_idx"]);
+  const keep = (s) => ({ prompt: s.prompt || "", dur: s.params && s.params.duration, beat: s.params && s.params.beat_idx, live: false });
+  if (tool === "storyboard_create") {
+    const append = /"append_to"\s*:\s*"/.test(k < 0 ? raw : raw.slice(0, k));
+    return (append || k < 0 ? old.map(keep) : [])
+      .concat(parsed.map((p) => ({ prompt: p.prompt || "", dur: p.duration, beat: p.beat_idx, live: true, closed: p._closed })));
+  }
+  const list = old.map(keep);
+  parsed.forEach((p) => {
+    if (!Number.isInteger(p.idx) || !list[p.idx]) return;   // idx 还没写到或越界：不动旧稿
+    list[p.idx] = { prompt: p.prompt || list[p.idx].prompt, dur: p.duration ?? list[p.idx].dur,
+                    beat: list[p.idx].beat, live: true, closed: p._closed };
+  });
+  return list;
+}
+/* 直播行骨架（与正式行同为三束：片段·时间 | 提示词 | 状态），只读；文字随分片就地更新 */
+const promptLiveRow = () => `<div class="sb-row pw-row pw-live-row">
+  <span class="bd pw-left"><span class="bd-h">片段 · 时间</span>
+    <span class="idx"><span class="num"></span><span class="dur"></span>
+      <span class="tm"><span></span><span class="sep">▼</span><span></span></span></span></span>
+  <div class="desc"><span class="bd-h">提示词（可直接生成）</span><div class="desc-edit live-ro" data-ph="起笔中…"></div>
+    <span class="meta"><span class="m-scene"></span><span class="m-live"></span></span></div>
+  <span class="pw-right"><span class="bd"><span class="bd-h">状态</span><span class="st"></span></span></span></div>`;
+function renderPromptLive() {
+  const live = state.promptLive;
+  if (!live || live.done) return;
+  const label = live.tool === "storyboard_update" ? "改写分镜提示词" : "创作分镜提示词";
+  const all = promptLivePlan(live.raw, live.tool, (state.sb && state.sb.shots) || []);
+  const writing = all.filter((x) => x.live);
+  const chars = writing.reduce((n, x) => n + x.prompt.length, 0);
+  const prog = `已写 ${writing.length} 镜${chars ? ` · ${chars} 字` : ""}`;
+  workerProgress(live.role, `✍ 正在${label}：${prog}…`);
+  // 提示词页不在前台：只累积与报进度，切回时补渲染；用户正在改某镜提示词时不重绘（失焦保存后再由直播接管）
+  if (!$("#v-prompt").classList.contains("on") || state.promptEdit !== null) return;
+  const box = $("#prompt-list");
+  const stick = box.scrollHeight - box.scrollTop - box.clientHeight < 120;   // 读者贴着底部看才跟随滚动
+  // 借分场与时间码函数的入参形状（与正式视图同一套：按 params.beat_idx 归场、按 duration 累计时间码）
+  const shots = all.map((x) => ({ params: { beat_idx: x.beat, duration: x.dur } }));
+  const groups = promptScenes(shots);
+  const sceneOf = [];
+  groups.forEach((g) => g.idx.forEach((i) => { sceneOf[i] = g; }));
+  const sig = `${all.length}|${groups.map((g) => g.si).join(",")}`;
+  if (live.baseSig !== sig) {   // 镜头数或分场结构变化（新场 / 续写垫底 / 改稿首镜落位）：整体重建，其余分片只改文字
+    live.baseSig = sig;
+    // 场标题与行包在与正式视图相同的 <section class="pw-scene"> 里（首场标题的上边距样式依赖它）；
+    // beat_idx 还没写到的镜头暂不归场，不出场标题，先按顺序排在后面
+    box.innerHTML = `<div class="sb-bar pw-live-bar"><b>分镜提示词 · 生成中</b><span class="live-dot"></span>` +
+      `<span>AI 正在${label}，边写边显示…</span><span class="live-chars"></span></div>` +
+      groups.map((g) => (g.si === null ? g.idx.map(() => promptLiveRow()).join("") :
+        `<section class="pw-scene"><div class="pw-scene-h"><b>场景 ${g.si + 1}</b><span class="pw-scene-name">${esc(g.name || `场景 ${g.si + 1}`)}</span>` +
+        `<span class="pw-scene-meta">${g.idx.length} 镜</span></div>${g.idx.map(() => promptLiveRow()).join("")}</section>`)).join("");
+    live.rows = [...box.querySelectorAll(".pw-row")];
+    $("#prompt-toc").classList.add("hidden");
+    requestAnimationFrame(syncHBar);
+  }
+  const put = (node, text) => { if (node.textContent !== text) node.textContent = text; };   // 纯文本写入，不解析 HTML
+  all.forEach((x, i) => {
+    const row = live.rows[i];
+    if (!row) return;
+    const t = shotTimes(shots, i);
+    put(row.querySelector(".num"), String(i + 1).padStart(2, "0"));
+    put(row.querySelector(".dur"), `${t.dur || "?"} 秒`);
+    const tm = row.querySelector(".tm").children;
+    put(tm[0], t.start);
+    put(tm[2], t.end);
+    const body = row.querySelector(".desc-edit");
+    put(body, x.prompt);
+    body.classList.toggle("live-cur", x.live && !x.closed);   // 光标挂在正在写的镜头上
+    const g = sceneOf[i];
+    put(row.querySelector(".m-scene"), g && g.si !== null ? (g.name || `场景 ${g.si + 1}`) : "");
+    put(row.querySelector(".m-live"), x.live ? (live.tool === "storyboard_update" ? "正在改写" : "生成中") : "");
+    const st = row.querySelector(".st");
+    const [cls, text] = x.live ? ["gen", "生成中"] : ["wait", "已有"];
+    if (st.className !== `st ${cls}`) st.className = `st ${cls}`;
+    put(st, text);
+  });
+  const lc = box.querySelector(".live-chars");
+  if (lc) lc.textContent = prog;
+  if (stick) box.scrollTop = box.scrollHeight;
+}
+/* 工具已执行（分镜落库）/ Worker 收尾：直播稿让位，提示词页按数据库事实重绘（可编辑的正式视图） */
+function promptLiveSettle(role) {
+  const live = state.promptLive;
+  if (!live || live.done || live.role !== role) return;
+  live.done = true;
+  clearTimeout(live.timer);
+  state.promptLive = null;
+  scheduleRefresh();
+}
+/* Worker 卡片里的实时进度行（创作直播用）：同一行就地更新，不随分片堆行 */
+function workerProgress(role, text) {
+  const el = state.workerEls[role];
+  if (!el) return;
+  let line = el.querySelector(".wprog");
+  if (!line) {
+    line = document.createElement("div");
+    line.className = "wprog";
+    el.querySelector(".steps").appendChild(line);
+  }
+  line.textContent = text;
+}
 /* 正文输入区按内容定高：章节正文该多长就多长，不出内部滚动框 */
 function storyFitText() {
-  document.querySelectorAll("#story-main .novel-text").forEach((ta) => {
+  // 只定输入框的高度：创作直播的正文是还在增长的只读 div，写死高度会被 overflow 裁掉
+  document.querySelectorAll("#story-main textarea.novel-text").forEach((ta) => {
     ta.style.height = "auto"; ta.style.height = ta.scrollHeight + "px";
   });
 }
@@ -1009,7 +1666,8 @@ function storySettingsHtml() {
     <textarea class="novel-text" placeholder="一句话故事：…&#10;风格：…&#10;声音：…&#10;总时长：… 秒&#10;画幅：…">${esc(m.prologue || "")}</textarea>
   </section>`;
 }
-/* 序章纯文字 ↔ 结构化字段：标签行起新字段，后续行并入当前字段（多行风格/声音不丢） */
+/* 序章纯文字 ↔ 结构化字段：标签行起新字段，后续行并入当前字段（多行风格/声音不丢）。
+   后端 canon.parse_prologue / brief_prologue 为同口径镜像（Agent 改稿同步序章用），改一处须同步另一处 */
 const PROLOGUE_LABELS = [["一句话故事", "logline"], ["风格", "style"], ["声音", "audio_plan"], ["总时长", "total_duration"], ["画幅", "aspect"]];
 function prologueSerialize(m) {
   const parts = [];
@@ -1192,6 +1850,7 @@ function scriptFitText() {
 function renderScript() {
   const tb = $("#script-toolbar"), sp = $("#screenplay");
   const s = state.script;
+  if (state.scriptLive && !state.scriptLive.done) { renderScriptLive(); return; }   // 创作直播中：剧本版由实时草稿接管，落库后再按事实重绘
   if (!s) {
     state.scriptDirty = false; state.scriptSid = null; state.scriptWork = null; state.scriptTalk = {};
     tb.innerHTML = `<span class="spacer"></span><span>S2 剧本 · 据故事改编或直接生成 · 确认后进入分镜</span>`;
@@ -1229,7 +1888,8 @@ function renderScript() {
   };
   const btn = $("#btn-confirm-script");
   if (btn) btn.onclick = () => confirmArtifact("script", s.script_id);
-  if (state.scriptDirty) return;   // 输入中：跳过重渲染，避免 SSE 刷新覆盖输入
+  // 直播草稿刚让位：有未保存编辑也按工作副本重绘正文，不让只读草稿残留；其余输入中跳过重渲染，避免 SSE 刷新覆盖输入
+  if (state.scriptDirty && !sp.querySelector(".sp-live-head")) return;
   renderScriptBody();
 }
 function markScriptDirty() {
@@ -1321,9 +1981,9 @@ function renderScriptBody() {
   for (const [k, v] of Object.entries(mf)) {                 // 兜底：未知键名也不静默隐藏
     if (!(k in mfKnown) && Array.isArray(v) && v.length) mfHtml += mfLine(esc(k), v);
   }
-  // 资产清单置顶（剧本的“序章”：S3 定妆/场景/道具准备依据），场景连续长卷随后
+  // 资产清单置顶（剧本的“序章”：S3 角色设定图/场景/道具准备依据），场景连续长卷随后
   sp.innerHTML = (mfHtml
-    ? `<section class="manifest" id="script-manifest"><div class="mf-title">资产清单 · S3 定妆 / 场景 / 道具准备依据</div>${mfHtml}</section>` : "")
+    ? `<section class="manifest" id="script-manifest"><div class="mf-title">资产清单 · S3 角色设定 / 场景 / 道具准备依据</div>${mfHtml}</section>` : "")
     + `<div class="sp-fadein">淡入：</div>`   // 开场转场 FADE IN: 靠左，与场末靠右标记呼应
     + scenesHtml.join("");
   // 逐场绑定：文字直接改（落工作副本+脏标记），场内内联对话提案制改稿
@@ -1502,6 +2162,7 @@ function promptScenes(shots) {
 function renderPrompts() {
   const box = $("#prompt-list");
   const sb = state.sb;
+  if (state.promptLive && !state.promptLive.done) { renderPromptLive(); return; }   // 提示词直播中：由实时草稿接管，落库后再按事实重绘
   if (!sb || !sb.shots.length) {
     state.promptEdit = null;
     $("#prompt-toc").classList.add("hidden");
@@ -1632,6 +2293,83 @@ async function savePromptDesc(i, el) {
   renderPrompts();
 }
 
+/* ---------- 素材提示词直播：定妆照/场景图的生成提示词边写边显示 ---------- */
+/* 资产 Worker 用 generate_image 提交全片色调卡/角色设定图/场景锚点图，提示词写在该调用的参数里；旧实现要等图片生成完
+   入库，素材面板才第一次可见。后端推参数分片，这里解析出正在写的提示词与素材名，在面板顶部挂一张直播卡；
+   工具执行完（任务已提交）直播卡转为出图占位，图片入库（task_update 带产物）后让位给真实卡片。
+   Worker 单步单调用（见后端 run_worker），故只认参数里第一个调用的 prompt / description。 */
+const ASSET_STREAM_TOOLS = new Set(["generate_image"]);
+const ASSET_LIVE_RAW_CAP = 60000;   // 单张素材的提示词很短：上限只防异常输出
+function assetLiveFeed(d) {
+  if (!ASSET_STREAM_TOOLS.has(d.tool)) return;
+  let live = state.assetLive;
+  if (!live || live.done || live.tool !== d.tool || live.role !== d.role) {   // 新一次调用（上一张已收口）：从头累积
+    clearTimeout(live && live.timer);
+    live = state.assetLive = { role: d.role, tool: d.tool, raw: "", timer: null, done: false, waiting: false };
+  }
+  live.raw = (live.raw + d.delta).slice(-ASSET_LIVE_RAW_CAP);
+  clearTimeout(live.timer);
+  live.timer = setTimeout(renderAssetLive, 160);   // 分片很密：节流解析与渲染
+}
+/* 参数里第一个 key 的字符串值（含正在写的）；没有该键返回 null（与空串区分：还没写到） */
+function liveStr(raw, key) {
+  const k = liveKeyIndex(raw, key);
+  if (k < 0) return null;
+  let m = k + key.length + 2;   // 跳过 "key"
+  while (m < raw.length && raw[m] <= " ") m++;
+  if (raw[m] !== ":") return null;
+  m++;
+  while (m < raw.length && raw[m] <= " ") m++;
+  return raw[m] === '"' ? readLiveString(raw, m + 1).s : null;
+}
+function renderAssetLive(force) {
+  const live = state.assetLive;
+  if (!live || (live.done && !live.waiting)) return;
+  const waiting = live.done;   // 任务已提交：直播卡转出图占位
+  const prompt = waiting ? "" : (liveStr(live.raw, "prompt") || "");
+  const name = liveStr(live.raw, "description");
+  if (!waiting) workerProgress(live.role, `正在写素材提示词${name ? ` · ${name}` : ""}：已写 ${prompt.length} 字…`);
+  // 素材面板不在前台：只累积与报进度，切回时补挂（force）
+  if (!force && !$("#v-assets").classList.contains("on")) return;
+  const box = $("#asset-sections");
+  let sec = $("#asset-live");
+  if (!sec) {
+    sec = document.createElement("div");
+    sec.id = "asset-live";
+    sec.className = "msec asset-live";
+    box.prepend(sec);
+  }
+  sec.innerHTML = `<div class="msec-h"><span class="live-dot"></span>${waiting ? "素材生成中" : "正在生成素材"}
+    <span class="cnt">${waiting ? "已提交，图片完成后自动入库" : "提示词边写边显示"}</span></div>
+    <div class="m_cards"><div class="mcard live-card${waiting ? " waiting" : ""}">
+      <div class="ph"><span class="live-dot"></span><span>${waiting ? "出图中…" : "提示词生成中…"}</span></div>
+      <div class="inf"><div class="nm">${esc(name || (waiting ? "新素材" : "起笔中…"))}</div>
+        <div class="ds">${esc(prompt)}</div></div></div></div>`;
+}
+/* 工具已执行（任务已提交）/ Worker 收尾：提交成功转出图占位，失败或中断则撤下直播卡 */
+function assetLiveSettle(role, ok) {
+  const live = state.assetLive;
+  if (!live || live.done || live.role !== role) return;
+  live.done = true;
+  clearTimeout(live.timer);
+  live.waiting = !!ok;
+  if (!ok) {
+    state.assetLive = null;
+    const el = $("#asset-live");
+    if (el) el.remove();
+  }
+  renderAssetLive(true);
+  scheduleRefresh();
+}
+/* 出图占位让位：图片已入库，素材面板按事实重绘 */
+function dropAssetWait() {
+  const live = state.assetLive;
+  if (!live || !live.waiting) return;
+  state.assetLive = null;
+  const el = $("#asset-live");
+  if (el) el.remove();
+  scheduleRefresh();
+}
 /* ---------- 素材视图（S3 设定资产） ---------- */
 const tagHit = (a, re) => (a.tags || []).some((t) => re.test(t));
 /* 剧本资产清单里的名字（字符串或 {name} 对象） */
@@ -1648,8 +2386,11 @@ const inCharacterGroup = (a) => hitName(a, manifestNames("characters")) || tagHi
 function renderAssets() {
   const box = $("#asset-sections");
   const q = state.assetQuery.toLowerCase();
-  const images = state.assets.filter((a) => a.kind === "image")
+  const all = state.assets.filter((a) => a.kind === "image")
     .filter((a) => !q || `${a.description} ${(a.tags || []).join(" ")}`.toLowerCase().includes(q));
+  // 全片色调卡（色彩基准）单列置顶，不参与角色/场景/道具分组：之后的场景图与每镜提示词都以它为准
+  const tones = all.filter((a) => a.tone_card);
+  const images = all.filter((a) => !a.tone_card);
   // 分组事实源：剧本 manifest 名字匹配优先，anchors 标记设定锚点，自由 tags 兜底
   const spec = (state.sb && state.sb.spec) || {};
   const anchorIds = new Set(spec.anchors || []);
@@ -1677,6 +2418,13 @@ function renderAssets() {
       <div class="stylechip"><span class="sw"></span><span><span class="nm">全局风格 · 逐字注入每镜</span><br>
       <span class="ds">${esc(spec.style)}</span></span></div></div>`;
   }
+  // 素材按入库时间倒序：tones[0] 即当前生效的色调卡（重新生成后新卡自动接替，旧卡留作对比）
+  if (tones.length) {
+    const tone = tones[0].tone_note || tones[0].description || "";
+    html += sec("🌈", "全片色调", tones.length,
+      tones.map((a, i) => card(a, i === 0 ? "当前色彩基准 · 场景图以此为准" : "历史色调卡")).join(""),
+      tone ? `<div class="charblock"><b>色调说明 · 逐字注入场景图与每镜提示词</b>\n${esc(tone)}</div>` : "");
+  }
   html += sec("👤", "角色", chars.length, chars.map((a) => card(a, "身份锁 · 逐字注入")).join(""),
     spec.characters ? `<div class="charblock"><b>身份锁逐字块</b>\n${esc(spec.characters)}</div>` : "");
   html += sec("📍", "地点 / 场景", scenes.length, scenes.map((a) => card(a)).join(""));
@@ -1686,6 +2434,7 @@ function renderAssets() {
   box.innerHTML = html;
   box.querySelectorAll(".mcard").forEach((el) => { el.onclick = () => openAssetEditor(el.dataset.aid); });
   box.querySelectorAll("[data-upload]").forEach((el) => { el.onclick = () => $("#upload-input").click(); });
+  if (state.assetLive) renderAssetLive(true);   // 素材直播卡 / 出图占位：面板重绘后重挂（排在事件绑定之后，直播卡不可点）
 }
 
 /* ---------- 镜头状态（提示词视图目录 / 时间线共用） ---------- */
@@ -3901,6 +4650,7 @@ async function switchSession(sid) {
   state.sid = sid;
   $("#session-select").value = sid;
   state.busy = false;
+  state.stopping = false;
   resetTlState();   // 切会话清空剪辑工作态：编辑/撤销栈不跨项目串台
   await renderHistory();
   connectSSE();
@@ -3961,6 +4711,7 @@ async function init() {
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); sendMessage(); }
   });
   updateSendUi();
+  setInterval(waitTick, 1000);   // 等待指示 + 状态看门狗（见 waitTick）
   $("#btn-new-project").onclick = newProject;
   $("#budget-pill").onclick = openLedger;
   $("#budget-pill").title = "已花费：按单价表记账（不含预估余量），实际扣费以百炼账单为准；点击查看花费账本";

@@ -75,14 +75,17 @@ async def compose_video(ctx, args):
     audio_path = None
     if args.get("audio_asset_id"):
         au = ctx.db.get(Asset, args["audio_asset_id"])
-        if au is None or au.kind != "audio":
-            return {"error": "配乐素材不存在或不是音频"}
+        if au is None or au.kind != "audio" or au.project_id != ctx.project.id:
+            return {"error": "配乐素材不存在、不是音频或不属于本项目"}
         audio_path = au.path
 
-    # 预览：固定路径覆盖写入（不入库不计版本），480P+ultrafast 快速低清
-    out = (config.ASSETS_DIR / ctx.project.id / f"preview_{plan.id}.mp4" if preview
-           else config.ASSETS_DIR / ctx.project.id / f"composed_{uuid.uuid4().hex}.mp4")
+    # 预览：固定路径覆盖写入（不入库不计版本），480P+ultrafast 快速低清。
+    # 先写随机名临时文件、合成完再原子改名：同一计划的并发预览互不写坏对方正在播放的文件
+    final = (config.ASSETS_DIR / ctx.project.id / f"preview_{plan.id}.mp4" if preview
+             else config.ASSETS_DIR / ctx.project.id / f"composed_{uuid.uuid4().hex}.mp4")
+    out = final.with_name(f"{final.stem}.{uuid.uuid4().hex[:8]}.tmp{final.suffix}")
     plan_note = ""
+    trims: dict = {}
     if plan is not None:
         # 剪辑计划执行：order 重排 / 逐缝转场 / 逐片段 trim / 统一调色 / J-cut + BGM / 字幕烧录
         # trim 按片段键对齐：镜头片段带 shot_idx，素材片段带 asset_id（键为 a:<asset_id>）
@@ -97,15 +100,16 @@ async def compose_video(ctx, args):
         bgm_tracks = []
         for tr in audio.get("bgm_tracks") or []:
             au = ctx.db.get(Asset, tr.get("asset_id")) if tr.get("asset_id") else None
-            if au is None:
-                continue
+            if au is None or au.kind != "audio" or au.project_id != ctx.project.id:
+                continue                            # 已删除 / 非音频 / 他项目素材：跳过
             bgm_tracks.append({"path": au.path, "start": tr.get("start_sec", 0), "end": tr.get("end_sec"),
                                "in": tr.get("in_sec", 0), "out": tr.get("out_sec"),
                                "loop": tr.get("loop", False), "volume": tr.get("volume", 1),
                                "fade_in": tr.get("fade_in_sec", 0), "fade_out": tr.get("fade_out_sec", 0)})
         if not bgm_tracks and audio.get("bgm_asset_id"):
             au = ctx.db.get(Asset, audio["bgm_asset_id"])
-            bgm = au.path if au is not None else None
+            bgm = au.path if (au is not None and au.kind == "audio"
+                              and au.project_id == ctx.project.id) else None
             # BGM 片段化参数透传（成片时间线起止/素材入出点/循环/音量/淡化），缺省保持旧行为
             bgm_opts = {"start": audio.get("bgm_start_sec", 0), "end": audio.get("bgm_end_sec"),
                         "in": audio.get("bgm_in_sec", 0), "out": audio.get("bgm_out_sec"),
@@ -113,18 +117,28 @@ async def compose_video(ctx, args):
                         "volume": audio.get("bgm_volume", 1),
                         "fade_in": audio.get("bgm_fade_in_sec", 0), "fade_out": audio.get("bgm_fade_out_sec", 0)}
         preset = (pc.get("color") or {}).get("preset", "neutral")
-        await ffmpeg.concat_plan(
-            plan_clips, pc.get("seams", []), out,
-            resolution="480P" if preview else args.get("resolution", "720P"),
-            color_eq=COLOR_PRESETS.get(preset, ""),
-            bgm_path=bgm, jcut_sec=float(audio.get("jcut_sec", 0)), bgm_opts=bgm_opts,
-            fast=preview, bgm_tracks=bgm_tracks or None)
+        try:
+            await ffmpeg.concat_plan(
+                plan_clips, pc.get("seams", []), out,
+                resolution="480P" if preview else args.get("resolution", "720P"),
+                color_eq=COLOR_PRESETS.get(preset, ""),
+                bgm_path=bgm, jcut_sec=float(audio.get("jcut_sec", 0)), bgm_opts=bgm_opts,
+                fast=preview, bgm_tracks=bgm_tracks or None)
+        except ValueError as e:              # 坏计划（接缝位置越界等）：转可读错误，不抛 500
+            out.unlink(missing_ok=True)
+            return {"error": str(e)}
         subs = pc.get("subtitles") or []
         if subs:
             # 字幕在成片时间线上烧录（跨缝区间也成立），二次 pass 替换产物
             tmp = out.with_name(out.stem + "_subs.mp4")
-            await ffmpeg.burn_subtitles(out, subs, tmp, fast=preview)
-            tmp.replace(out)
+            try:
+                await ffmpeg.burn_subtitles(out, subs, tmp, fast=preview)
+                tmp.replace(out)
+            except Exception:
+                out.unlink(missing_ok=True)        # 二次 pass 失败：不带字幕的成片作废，不入库不留半成品
+                raise
+            finally:
+                tmp.unlink(missing_ok=True)         # 烧录失败不留半成品
         n_bgm = len(bgm_tracks) or (1 if bgm else 0)
         looped = bgm_tracks and any(t["loop"] for t in bgm_tracks) or (bgm and audio.get("bgm_loop"))
         plan_note = (f"已执行剪辑计划："
@@ -141,13 +155,25 @@ async def compose_video(ctx, args):
                             resolution=args.get("resolution", "720P"), fade=fade)
         plan_note = "接缝已叠化处理，配乐已响度归一。" if fade > 0 else ""
     if preview:
+        out.replace(final)                          # 原子替换：任一时刻读到的都是完整文件
         # 预览不入库、不改分镜状态、不发产物事件；前端直接播 preview_url
         return {"preview": True, "preview_url": f"/api/edit-plans/{plan.id}/preview",
                 "shots": len(clips), "note": "预览已生成（快速低清，不入库）。" + plan_note}
-    try:
-        info = await ffmpeg.probe_info(out)
-    except Exception:
-        info = {}
+    info = await ffmpeg.probe_info_retry(out)
+    if not info.get("duration_sec"):
+        # 探测兜底：成片刚写完偶发读不到时，按入片片段的有效时长估算（扣叠化），素材面板时长不至于为空
+        est, fades_sum = 0.0, 0.0
+        for key, _, a in picked:
+            try:
+                dur = await ffmpeg.probe_duration(a.path)
+            except Exception:
+                dur = 0.0
+            tr = trims.get(key) or {}
+            est += max(0.0, min(tr.get("out_sec") or dur, dur) - (tr.get("in_sec") or 0)) if dur else 0.0
+        for s in (pc.get("seams") or []):
+            fades_sum += float(s.get("fade_sec") or 0) if s.get("transition") == "xfade" else 0.0
+        if est > fades_sum:
+            info = {**info, "duration_sec": round(est - fades_sum, 2), "duration_estimated": True}
     asset = archive.register_local(
         ctx.db, ctx.project.id, out, "video", source="composed",
         description=args.get("description", f"成片：{sb.spec_json[:60]}"),

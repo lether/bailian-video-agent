@@ -33,6 +33,9 @@ _cap_notified: set[str] = set()
 _live: set[str] = set()
 # 停止收尾时保住的恢复指令：收尾落库后立即起回合续跑（消息已落库，不重复保存）
 _follow_up: dict[str, str] = {}
+# 进程内每会话登记项（上面的字典/集合 + guardrails 的暂停态）的会话数上限：
+# 超过即清掉非运行会话的登记项，否则随会话数只增不减，长期运行缓慢泄漏
+_MAX_TRACKED_SESSIONS = 512
 
 
 def queue_interrupt(session_id: str, text: str):
@@ -80,6 +83,44 @@ def _settle(db, session_id: str, text: str, payload: dict):
             log.warning("会话 %s 收尾落库失败，重试一次", session_id, exc_info=True)
 
 
+def _with_partial(partial, note: str) -> str:
+    """中断收尾消息：已上屏但尚未落库的半截正文在前，说明在后。
+
+    前端收到 message_done 会整条覆盖流式气泡：收尾文本里不带这段正文，用户已经看到的内容就被报错冲掉丢失。
+    """
+    head = "".join(partial).strip()
+    return f"{head}\n\n{note}" if head else note
+
+
+def forget_session(session_id: str):
+    """清掉某会话在进程内的全部登记项（会话被删除、长期不活跃时调用）。
+
+    暂停态等以会话行为准，下次接触时重新采纳；运行中的会话不得调用（回合收尾还要读这些状态）。
+    """
+    for holder in (_auto_wakes, _interrupts, _missed_wakes, _follow_up):
+        holder.pop(session_id, None)
+    _cap_notified.discard(session_id)
+    guardrails.forget_session(session_id)
+
+
+def _sweep_idle_sessions(db, keep: str):
+    """每会话登记项只增不减（长期运行缓慢泄漏）：会话数超过上限时清掉非运行会话的登记。
+
+    可清的依据：这些状态要么可丢弃（唤醒计数、上限已提示标记；插话文本已落消息库，重建上下文可见），
+    要么以库为准（暂停态：清之前先同步落库，下次接触由 adopt_paused 重新采纳，用户要求的暂停不丢）。
+    运行中的会话、停止收尾后待续跑的恢复指令、暂存的唤醒不动。
+    """
+    if len(guardrails.tracked_sessions()) <= _MAX_TRACKED_SESSIONS:
+        return
+    for sid in list(guardrails.tracked_sessions()):
+        if sid == keep or sid in _live or sid in _follow_up or sid in _missed_wakes:
+            continue
+        other = db.get(Session, sid)
+        if other is not None:
+            other.paused = 1 if guardrails.is_paused(sid) else 0
+        forget_session(sid)
+
+
 def _finalize_stop(db, session, project, partial=()):
     """用户停止的统一收尾：清旗标、置暂停、会话回空闲；已生成的内容保留不丢。
 
@@ -96,18 +137,17 @@ def _finalize_stop(db, session, project, partial=()):
     else:
         guardrails.set_paused(session.id)  # 停止即暂停：防任务终态自动唤醒违背用户意图续跑
     session.paused = 1 if guardrails.is_paused(session.id) else 0  # 暂停态落库：服务重启后仍生效，说「继续」解除
-    text = "".join(partial)
     note = ("[已停止] 本轮已按你的要求停止。在途生成任务不受影响（平台侧继续完成并归档），"
             "收到你随后发来的继续指令，随即恢复推进。" if resume_text is not None else
             "[已停止] 本轮已按你的要求停止。在途生成任务不受影响（平台侧继续完成并归档），说「继续」可恢复推进。")
-    text = (text + "\n\n" + note) if text else note
+    text = _with_partial(partial, note)
     _settle(db, session.id, text, {"text": text, "stopped": True})
     if resume_text is not None:
         _follow_up[session.id] = resume_text  # 收尾已落库：交给本回合出口的 _drain_follow_up 续跑
     progress.update(db, project, session)
 
 
-def _finalize_crash(db, session_id: str, exc: BaseException, prior_status: str | None = None):
+def _finalize_crash(db, session_id: str, exc: BaseException, prior_status: str | None = None, partial=()):
     """回合意外异常的统一收尾：回滚未完成事务，会话回空闲，报错与恢复方式落进消息。
 
     旧实现只兜住了模型调用失败：上下文构建 / 工具结果落库 / 压缩等环节抛错会让会话
@@ -115,6 +155,7 @@ def _finalize_crash(db, session_id: str, exc: BaseException, prior_status: str |
     prior_status：进入本回合前的状态。设置阶段异常时 running 尚未提交，rollback 会把它
     回滚成原状态（idle），仅看 status!="running" 会误判为「已收尾」提前 return，
     报错消息不落库、前端 busy 不解除。故同时认 prior_status：进入前非 running（本回合置的）必须收尾。
+    partial：已上屏但尚未落库的流式正文，随报错一并保留（前端收到 message_done 会整条覆盖流式气泡）。
     """
     log.error("会话 %s 回合意外中断", session_id, exc_info=exc)
     db.rollback()
@@ -126,8 +167,9 @@ def _finalize_crash(db, session_id: str, exc: BaseException, prior_status: str |
     guardrails.clear_stop(session_id)
     _interrupts.pop(session.id, None)  # 未消费的插话已落消息库（重建上下文可见），不遗留到下一轮
     guardrails.sync_session_paused(session)
-    text = (f"[系统异常] 本轮执行中断（{errors.error_text(exc)}），已完成的进展已保存。"
+    note = (f"[系统异常] 本轮执行中断（{errors.error_text(exc)}），已完成的进展已保存。"
             "说「继续」可从中断处恢复推进。")
+    text = _with_partial(partial, note)
     _settle(db, session_id, text, {"text": text, "error": True})
     project = db.get(Project, session.project_id)
     if project is not None:
@@ -160,6 +202,8 @@ async def run_turn(db, session_id: str, user_text: str, system_event: bool = Fal
             raise RuntimeError("会话有待确认事项，请先调用确认接口")
     project = db.get(Project, session.project_id)
     prior_status = session.status  # 进入本回合前的状态：崩溃兜底据此区分「本回合置 running」与「外部已收尾」
+    partial: list[str] = []  # 已上屏但尚未落库的流式正文：停止/报错收尾时随说明一并保留，不被冲掉
+    _sweep_idle_sessions(db, session_id)  # 进程内登记项超上限：顺手清掉非运行会话的
     _live.add(session_id)
     try:
         session.status = "running"
@@ -179,12 +223,13 @@ async def run_turn(db, session_id: str, user_text: str, system_event: bool = Fal
         db.commit()  # 进入长 LLM await（压缩/推理）前释放写事务：pre_saved 路径无 emit，需显式提交
         await context.maybe_compress(db, session)
         messages = context.build(db, session, project)
-        await _continue(db, session, project, messages)
+        await _continue(db, session, project, messages, partial)
     except TurnStopped:
-        _finalize_stop(db, session, project)  # 开场压缩被停止中断：同样收尾，会话不卡在 running
+        _finalize_stop(db, session, project, partial)  # 开场压缩被停止中断：同样收尾，会话不卡在 running
     except Exception as e:
-        # 回合任意环节的意外异常（设置/上下文构建/落库/压缩）：统一收尾，会话不卡在 running
-        _finalize_crash(db, session_id, e, prior_status=prior_status)
+        # 回合任意环节的意外异常（设置/上下文构建/落库/压缩）：统一收尾，会话不卡在 running；
+        # 已流式上屏的正文一并保留（正文落库前抛错时，这段内容只存在于流式气泡里）
+        _finalize_crash(db, session_id, e, prior_status=prior_status, partial=partial)
     finally:
         _live.discard(session_id)
     await _drain_follow_up(db, session_id)
@@ -293,20 +338,24 @@ async def resume(db, session_id: str, approved: bool):
     guardrails.clear_paused(session_id)  # 确认即同意推进：解除暂停态
     session.paused = 0
     events.emit(db, session_id, "confirmation_resolved", {"approved": approved, "call": call["name"]})
+    partial: list[str] = []  # 续跑期间已上屏但尚未落库的流式正文（收尾时保留，同 run_turn）
     _live.add(session_id)
     try:
-        await _resume_pending(db, session, project, pending, approved)
+        await _resume_pending(db, session, project, pending, approved, partial)
     except TurnStopped:
-        _finalize_stop(db, session, project)  # 确认后的执行被停止中断
+        _finalize_stop(db, session, project, partial)  # 确认后的执行被停止中断
     except Exception as e:
-        _finalize_crash(db, session_id, e)  # 挂起调用的执行/续跑意外异常：会话不卡在 running
+        _finalize_crash(db, session_id, e, partial=partial)  # 挂起调用的执行/续跑意外异常：会话不卡在 running
     finally:
         _live.discard(session_id)
     await _drain_follow_up(db, session_id)
 
 
-async def _resume_pending(db, session, project, pending: dict, approved: bool):
-    """执行挂起的那次调用并把结果交回 Loop；停止与意外异常由 resume 统一收尾。"""
+async def _resume_pending(db, session, project, pending: dict, approved: bool, partial: list[str]):
+    """执行挂起的那次调用并把结果交回 Loop；停止与意外异常由 resume 统一收尾。
+
+    partial：续跑期间已上屏但尚未落库的流式正文（由 resume 持有，收尾时随说明保留）。
+    """
     from ..tools import registry
 
     session_id = session.id
@@ -354,13 +403,17 @@ async def _resume_pending(db, session, project, pending: dict, approved: bool):
     result_str = _truncate(result_full, call["name"])
     events.emit(db, session_id, "tool_result", {"name": call["name"], "result": result_str[:500]})
     messages = context.build(db, session, project)
-    await _continue(db, session, project, messages)
+    await _continue(db, session, project, messages, partial)
 
 
-async def _continue(db, session, project, messages: list[dict]):
+async def _continue(db, session, project, messages: list[dict], partial: list[str]):
+    """推进回合直到收尾。
+
+    partial：已上屏但尚未落库的流式正文（调用方持有）。每步正文落库成功即清空；
+    停止/模型失败/异常收尾时把尚未落库的部分随说明一并保留——前端收到 message_done 会整条覆盖流式气泡。
+    """
     from ..tools import registry
 
-    partial: list[str] = []  # 流式部分文本：停止时保留已生成内容不丢
     fail_key = None           # 重复失败熔断：上一失败调用的（工具名, 参数）
     fail_count = 0
     thinking = events.ThinkingFeed(session.id, "agent_thinking")
@@ -411,11 +464,13 @@ async def _continue(db, session, project, messages: list[dict]):
             return
         except Exception as e:
             log.exception("LLM 调用失败")
-            err = f"[模型调用失败] {errors.error_text(e)}"
+            # 已上屏的半截正文随报错保留（它只存在于流式气泡里，收尾文本不带上就被报错冲掉）
+            text = _with_partial(partial, f"[模型调用失败] {errors.error_text(e)}")
             session.status = "idle"
-            _save_message(db, session.id, "assistant", {"text": err})
-            events.emit(db, session.id, "message_done", {"text": err, "error": True})
+            _save_message(db, session.id, "assistant", {"text": text})
+            events.emit(db, session.id, "message_done", {"text": text, "error": True})
             progress.update(db, project, session)
+            _reschedule_missed(session.id)  # 回合同样在此结束：忙时错过的终态唤醒要补发，产线不静默停摆
             return
 
         if resp.get("truncated") and not resp["tool_calls"]:
@@ -433,6 +488,7 @@ async def _continue(db, session, project, messages: list[dict]):
             _save_message(db, session.id, "assistant", {
                 "text": resp["text"], "tool_calls": resp["tool_calls"],
             })
+            partial.clear()  # 本步正文已落库：之后的收尾只保留尚未落库的部分
             messages.append({
                 "role": "assistant", "content": resp["text"] or "",
                 "tool_calls": [
@@ -448,12 +504,14 @@ async def _continue(db, session, project, messages: list[dict]):
                 events.emit(db, session.id, "tool_call", {
                     "id": call["id"], "name": call["name"], "arguments": call["arguments"][:1000],
                 })
+                deferred = False
                 if resp.get("truncated"):
                     # 输出被长度上限截断：工具参数多半不完整，不派发；提示模型减小单次输出规模
                     result = {"error": "本次输出达到单次长度上限被截断，工具参数不完整，未执行。"
                                        "请减小单次输出规模（一次只提交一个镜头或一小段内容），分多次完成。"}
                 elif i > 0:
                     # 单步单调用约束（6.5）：多余调用结构化顺延，不并行执行副作用
+                    deferred = True  # 调用并未执行：下面的「顺延」结果不算失败，不进重复失败熔断计数
                     result = {"error": "单步单调用约束：本调用被顺延，请在下一步重新发起（每步只执行一个工具）。"}
                 else:
                     try:
@@ -488,32 +546,42 @@ async def _continue(db, session, project, messages: list[dict]):
                 events.emit(db, session.id, "tool_result", {
                     "name": call["name"], "result": result_str[:500],
                 })
-                # 重复失败熔断：同一调用（工具+参数）连续失败达阈值即结束回合并向用户说明。
-                # 否则模型会原样重试直到步数耗尽（运行记录里旧架构曾连续 24 次）。
-                if guardrails.call_failed(result):
-                    fail_count = fail_count + 1 if (call["name"], call["arguments"]) == fail_key else 1
-                    fail_key = (call["name"], call["arguments"])
-                    if fail_count >= config.MAX_SAME_FAILURES:
-                        session.status = "idle"
-                        text = (f"同一操作（{call['name']}）已连续 {fail_count} 次失败，我先停下，不再重复尝试。"
-                                f"最近一次的错误：{guardrails.failure_text(result)[:200]}。"
-                                "请告诉我怎么调整，或换个方向。")
-                        _save_message(db, session.id, "assistant", {"text": text})
-                        events.emit(db, session.id, "message_done", {"text": text, "repeated_failure": True})
-                        progress.update(db, project, session)
-                        return
-                else:
-                    fail_key, fail_count = None, 0
+                if not deferred:
+                    # 重复失败熔断：同一调用（工具+参数）连续失败达阈值即结束回合并向用户说明。
+                    # 否则模型会原样重试直到步数耗尽（运行记录里旧架构曾连续 24 次）。
+                    # 被顺延的调用并未执行：不计入也不重置连续失败计数——否则模型每步多发一个调用，
+                    # 就会被误报「同一操作已连续 N 次失败」提前熔断（实际并未失败）。
+                    if guardrails.call_failed(result):
+                        fail_count = fail_count + 1 if (call["name"], call["arguments"]) == fail_key else 1
+                        fail_key = (call["name"], call["arguments"])
+                        if fail_count >= config.MAX_SAME_FAILURES:
+                            session.status = "idle"
+                            text = (f"同一操作（{call['name']}）已连续 {fail_count} 次失败，我先停下，不再重复尝试。"
+                                    f"最近一次的错误：{guardrails.failure_text(result)[:200]}。"
+                                    "请告诉我怎么调整，或换个方向。")
+                            _save_message(db, session.id, "assistant", {"text": text})
+                            events.emit(db, session.id, "message_done", {"text": text, "repeated_failure": True})
+                            progress.update(db, project, session)
+                            _reschedule_missed(session.id)  # 回合在此结束：忙时错过的终态唤醒补发
+                            return
+                    else:
+                        fail_key, fail_count = None, 0
                 if isinstance(result, dict) and result.get("stopped"):
                     finalize_stop()  # Worker 内层响应停止：外层同步收尾
                     return
         else:
             if _interrupts.pop(session.id, None):
-                # 插话在本轮收尾时到达：不置 idle，重建上下文优先响应
+                # 插话在本轮收尾时到达：不置 idle，重建上下文优先响应。
+                # 刚说完的这条回复已完整上屏：先落库并让前端把这段封口——否则它只存在于流式气泡里，
+                # 被下一步的输出追加、再被收尾的 message_done 整条覆盖而丢失
+                _save_message(db, session.id, "assistant", {"text": resp["text"]})
+                partial.clear()
+                events.emit(db, session.id, "turn_continued", {"text": resp["text"]})
                 messages = context.build(db, session, project)
                 continue
             session.status = "idle"
             _save_message(db, session.id, "assistant", {"text": resp["text"]})
+            partial.clear()
             events.emit(db, session.id, "message_done", {"text": resp["text"]})
             progress.update(db, project, session)
             _reschedule_missed(session.id)  # 回合期间到达的终态通知：现在空闲了，补发

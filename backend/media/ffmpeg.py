@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import re
 import shutil
 import subprocess
@@ -71,6 +72,12 @@ def _parse_probe(text: str) -> dict:
     m = re.search(r"Video:.*?(\d{2,5})x(\d{2,5})", text)
     if m:
         info["width"], info["height"] = int(m.group(1)), int(m.group(2))
+        # 显示宽高比：SAR≠1 的变形像素素材以 DAR 为准，固定画布按它选型
+        dar = re.search(r"DAR\s+(\d+):(\d+)", text)
+        if dar and int(dar.group(2)) > 0:
+            info["aspect"] = int(dar.group(1)) / int(dar.group(2))
+        elif info["height"]:
+            info["aspect"] = info["width"] / info["height"]
     info["has_audio"] = bool(re.search(r"Audio:", text))
     return info
 
@@ -84,6 +91,20 @@ def probe_info_sync(path: str | Path, timeout: float = PROBE_TIMEOUT_SEC) -> dic
 
 async def probe_duration(path: str | Path) -> float:
     return (await probe_info(path))["duration_sec"]
+
+
+async def probe_info_retry(path: str | Path, tries: int = 3) -> dict:
+    """成片探测重试：刚写完的文件偶发读不到（落盘延迟/占用），间隔重试；仍失败返回空字典由调用方兜底。"""
+    for k in range(max(1, tries)):
+        try:
+            info = await probe_info(path)
+            if info.get("duration_sec"):
+                return info
+        except (RuntimeError, OSError):
+            pass
+        if k < tries - 1:
+            await asyncio.sleep(0.6)
+    return {}
 
 
 async def is_decodable(path: str | Path) -> bool:
@@ -142,84 +163,98 @@ async def thumbnail(src: str | Path, out: str | Path, is_video: bool):
         await run("-i", str(src), "-vf", "scale=320:-2", str(out))
 
 
-async def normalize(src: str | Path, out: str | Path, resolution: str = "720P"):
-    """统一分辨率/帧率/像素格式/采样率，保证 concat 兼容。"""
-    h = {"480P": 480, "720P": 720, "1080P": 1080}.get(resolution, 720)
-    await run(
-        "-i", str(src),
-        "-vf", f"scale=-2:{h},fps=30,format=yuv420p",
-        "-c:v", "libx264", "-preset", "fast", "-crf", "20",
-        "-c:a", "aac", "-ar", "44100", "-ac", "2",
-        str(out),
-    )
-
-
 async def concat(clip_paths: list[str], out: str | Path, audio_path: str | None = None,
                  resolution: str = "720P", work_dir: str | Path | None = None,
                  fade: float = 0.0):
-    """按顺序拼接（先归一再 concat），可选配乐与叠化转场。
+    """按顺序拼接（直接模式），可选配乐与全局叠化。
 
-    fade>0 时用 xfade 叠化（藏接缝跳变）；配乐统一响度归一（loudnorm）。
-    中间文件放每次合成独立的工作子目录，结束（含失败）即清理。
+    与剪辑计划走同一条执行链（concat_plan）：保留各镜原声（无音轨补静音）、固定画布
+    （SAR 归 1，混画幅等比缩进画布居中补黑边）、叠化处声音同步交叠；配乐与原声混音后响度归一。
     """
-    work = _new_work_dir(Path(work_dir or Path(out).parent))
+    clips = [{"path": p, "in_sec": 0, "out_sec": None} for p in clip_paths]
+    seams = ([{"after_idx": i, "transition": "xfade", "fade_sec": fade} for i in range(len(clips) - 1)]
+             if fade > 0 and len(clips) > 1 else [])
+    return await concat_plan(clips, seams, out, resolution=resolution, bgm_path=audio_path,
+                             work_dir=work_dir)
+
+
+def _num(v, default: float = 0.0) -> float:
+    """数值容错：坏计划里的 None/字符串/NaN 一律回落默认值。"""
     try:
-        normed = []
-        for i, c in enumerate(clip_paths):
-            n = work / f"norm_{i}.mp4"
-            await normalize(c, n, resolution)
-            normed.append(n)
-        if fade > 0 and len(normed) > 1:
-            await _concat_xfade(normed, out, fade, audio_path)
-        else:
-            listfile = work / "concat.txt"
-            listfile.write_text("".join(f"file '{p}'\n" for p in normed), encoding="utf-8")
-            args = ["-f", "concat", "-safe", "0", "-i", str(listfile)]
-            if audio_path:
-                args += ["-i", str(audio_path), "-map", "0:v", "-map", "1:a",
-                         "-af", "loudnorm=I=-16:TP=-1.5:LRA=11", "-shortest"]
-            args += ["-c:v", "copy"] + (["-c:a", "aac"] if audio_path else ["-an"]) + [str(out)]
-            await run(*args)
-    finally:
-        shutil.rmtree(work, ignore_errors=True)
-    return str(out)
+        f = float(v)
+    except (TypeError, ValueError):
+        return default
+    return f if f == f else default            # NaN != NaN
 
 
-async def _concat_xfade(normed: list[Path], out: str | Path, fade: float, audio_path: str | None):
-    """xfade 链式叠化：offset 逐段累计（总时长 = 各段和 - fade×缝数）。"""
-    durs = [await probe_duration(p) for p in normed]
-    inputs: list[str] = []
-    for p in normed:
-        inputs += ["-i", str(p)]
-    fc, prev, offset = [], "[0:v]", 0.0
-    for i in range(1, len(normed)):
-        offset += durs[i - 1] - fade
-        label = f"[v{i}]" if i < len(normed) - 1 else "[vout]"
-        fc.append(f"{prev}[{i}:v]xfade=transition=fade:duration={fade}:offset={offset:.3f}{label}")
-        prev = label
-    args = [*inputs, "-filter_complex", ";".join(fc), "-map", "[vout]"]
-    if audio_path:
-        args += ["-i", str(audio_path), "-map", f"{len(normed)}:a",
-                 "-af", "loudnorm=I=-16:TP=-1.5:LRA=11", "-shortest", "-c:a", "aac"]
-    else:
-        args += ["-an"]
-    args += ["-c:v", "libx264", "-preset", "fast", "-crf", "20", "-pix_fmt", "yuv420p", str(out)]
-    await run(*args)
-
-
-async def _norm_clip(clip: dict, out: Path, resolution: str, color_eq: str, fast: bool = False):
-    """剪辑归一：trim → 分辨率/帧率/像素格式 → 统一调色；无音轨补静音保证 concat 兼容。
-    fast=预览档：ultrafast+crf28 快速低清，仅供合成前预览。"""
-    info = await probe_info(clip["path"])
+def _canvas_size(aspects: list[float], resolution: str) -> tuple[int, int]:
+    """固定画布：高度取清晰度档位，宽高比取入片片段里最常见的（相差 3% 以内归为一组，
+    并列取先出现者），宽度取偶数。少数派画幅等比缩进画布、居中补黑边。"""
     h = {"480P": 480, "720P": 720, "1080P": 1080}.get(resolution, 720)
-    vf = f"scale=-2:{h},fps=30,format=yuv420p" + (f",{color_eq}" if color_eq else "")
-    args = ["-ss", f"{clip.get('in_sec', 0):.3f}", "-i", str(clip["path"])]
-    if clip.get("out_sec") is not None:
-        args += ["-t", f"{clip['out_sec'] - clip.get('in_sec', 0):.3f}"]
-    silent = not info["has_audio"]
+    groups: list[list[float]] = []
+    for a in aspects:
+        if a <= 0:
+            continue
+        for g in groups:
+            if abs(a - g[0]) / g[0] < 0.03:
+                g.append(a)
+                break
+        else:
+            groups.append([a])
+    aspect = max(groups, key=len)[0] if groups else 16 / 9
+    return max(2, int(round(h * aspect / 2)) * 2), h
+
+
+def _aspect_of(info: dict) -> float:
+    """素材显示宽高比：优先探测到的 DAR（变形像素已折算），否则按存储宽高；未知返回 0。"""
+    a = _num(info.get("aspect"))
+    if a <= 0 and info.get("width") and info.get("height"):
+        a = info["width"] / info["height"]
+    return a
+
+
+def _norm_filter(cw: int, ch: int, color_eq: str, aspect: float = 0.0) -> str:
+    """统一画布：按显示宽高比等比缩到画布内（宽高为偶数，变形像素按 DAR 折算）、SAR 归 1、
+    居中补黑边、统一帧率与像素格式，再统一调色。与画布宽高比相差 1% 以内直接铺满（免取整出细黑边）。"""
+    ar = aspect if aspect > 0 else cw / ch
+    if abs(ar - cw / ch) / (cw / ch) <= 0.01:
+        tw, th = cw, ch
+    elif ar > cw / ch:
+        tw, th = cw, cw / ar
+    else:
+        tw, th = ch * ar, ch
+    tw = max(2, min(cw, int(round(tw / 2)) * 2))
+    th = max(2, min(ch, int(round(th / 2)) * 2))
+    vf = (f"fps=30,scale={tw}:{th},setsar=1,"
+          f"pad={cw}:{ch}:(ow-iw)/2:(oh-ih)/2:color=black,format=yuv420p")
+    return vf + (f",{color_eq}" if color_eq else "")
+
+
+async def _norm_clip(clip: dict, out: Path, canvas: tuple[int, int], color_eq: str,
+                     info: dict | None = None, fast: bool = False):
+    """剪辑归一：trim → 固定画布 → 统一调色；无音轨补静音保证 concat 兼容。
+
+    裁剪在执行层钳制（旧计划/绕过校验的计划不得产出非法 -ss/-t）：入点非负且不贴到片尾，
+    出点不超过素材时长，出点不晚于入点时整段播放。info 为素材探测结果（缺省现探）。
+    fast=预览档：ultrafast+crf28 快速低清，仅供合成前预览。"""
+    info = info if info is not None else await probe_info(clip["path"])
+    dur = _num(info.get("duration_sec"))
+    start = max(0.0, _num(clip.get("in_sec")))
+    end = _num(clip.get("out_sec"), -1.0)
+    if dur > 0:
+        start = min(start, max(0.0, dur - 0.1))
+        if end >= 0:
+            end = min(end, dur)
+    if 0 <= end <= start + 0.05:               # 出点不晚于入点：整段播放
+        end = -1.0
+    args = ["-ss", f"{start:.3f}", "-i", str(clip["path"])]
+    if end >= 0:
+        args += ["-t", f"{end - start:.3f}"]
+    silent = not info.get("has_audio")
     if silent:
         args += ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100"]
-    args += ["-map", "0:v", "-map", "1:a" if silent else "0:a", "-vf", vf,
+    args += ["-map", "0:v", "-map", "1:a" if silent else "0:a", "-vf",
+             _norm_filter(*canvas, color_eq, _aspect_of(info)),
              "-c:v", "libx264", "-preset", "ultrafast" if fast else "fast", "-crf", "28" if fast else "20",
              "-c:a", "aac", "-ar", "44100", "-ac", "2"]
     if silent:
@@ -260,75 +295,125 @@ async def _concat_plan_body(clips: list[dict], seams: list[dict], out: str | Pat
                             resolution: str, color_eq: str, bgm_path: str | None, jcut_sec: float,
                             bgm_opts: dict | None, work: Path, fast: bool,
                             bgm_tracks: list[dict] | None) -> str:
-    """执行剪辑计划：每镜 trim+统一调色；逐缝转场（cut 硬切、xfade 叠化类转场，样式见 effect）；
-    声音保留各镜音轨，转场缝音频 acrossfade 提前 jcut_sec（J-cut 声音先铺），BGM 混音响度归一。
+    """执行剪辑计划：每镜 trim+固定画布+统一调色；逐缝转场（cut 硬切、xfade 叠化类转场，样式见 effect）；
+    声音保留各镜音轨：每道缝的声音比画面早交叠 jcut_sec（J-cut 声音先铺，硬切同样生效、不跨缝累计），
+    叠化缝另加画面叠化时长的声音交叠；BGM 混音响度归一。
 
-    clips: [{path, in_sec, out_sec}] 按镜头序；seams: [{after_idx, transition, fade_sec, effect}]。
+    clips: [{path, in_sec, out_sec}] 按成片序；seams: [{after_idx, transition, fade_sec, effect}]。
     bgm_opts: {start, end, in, out, loop, volume, fade_in, fade_out} —— 单条 BGM 片段化：
     成片时间线上的起止（end 缺省铺到片尾）/素材内入出点/循环铺满/独立音量/淡入淡出。
     bgm_tracks: [{path, ...同 bgm_opts}] 多条配乐叠加混音（优先于 bgm_path）。
-    连续硬切缝先 concat 成组，组间 xfade（offset 逐组累计）。
+    连续硬切缝先 concat 成组，组间 xfade（offset 逐组累计）；after_idx 越界抛 ValueError。
     """
+    if not clips:
+        raise ValueError("合成片段列表为空")
+    n = len(clips)
+    parsed = []                                # [(缝位置, 缝内容)]：位置先校验，坏计划不等归一完才报错
+    for s in seams or []:
+        try:
+            i = int(s.get("after_idx"))
+        except (AttributeError, TypeError, ValueError):
+            i = -1
+        if not 0 <= i <= n - 2:
+            bad = s.get("after_idx") if isinstance(s, dict) else s
+            raise ValueError(f"剪辑计划的接缝位置非法：after_idx={bad!r}，成片共 {n} 个片段，"
+                             f"合法取值 0..{n - 2}。请回剪辑台重新保存剪辑计划")
+        parsed.append((i, s))
+    # 源规格一次探测：裁剪钳制与画布选型共用（探测失败按未知处理，不阻断合成）
+    infos = []
+    for c in clips:
+        try:
+            infos.append(await probe_info(c["path"]))
+        except (RuntimeError, OSError):
+            infos.append({})
+    canvas = _canvas_size([_aspect_of(i) for i in infos], resolution)
     normed = []
     for i, c in enumerate(clips):
-        n = work / f"plan_{i}.mp4"
-        await _norm_clip(c, n, resolution, color_eq, fast=fast)
-        normed.append(n)
+        tgt = work / f"plan_{i}.mp4"
+        await _norm_clip(c, tgt, canvas, color_eq, infos[i], fast=fast)
+        normed.append(tgt)
     durs = [await probe_duration(p) for p in normed]
-    fades = [0.0] * (len(normed) - 1)
-    fxs = ["fade"] * (len(normed) - 1)       # 每缝转场样式（xfade transition 名），缺省叠化
-    for s in seams:
+    fades = [0.0] * (n - 1)
+    fxs = ["fade"] * (n - 1)                 # 每缝转场样式（xfade transition 名），缺省叠化
+    for i, s in parsed:
         if s.get("transition") == "xfade":
-            fades[int(s["after_idx"])] = float(s.get("fade_sec", 0))
-            fxs[int(s["after_idx"])] = XFADE_EFFECTS.get(s.get("effect"), "fade")   # 未知样式回退叠化
+            fades[i] = max(0.0, _num(s.get("fade_sec")))
+            fxs[i] = XFADE_EFFECTS.get(s.get("effect"), "fade")   # 未知样式回退叠化
     # 执行层兜底：叠化不得超过相邻两片段较短者（否则 xfade offset 为负直接失败），
     # 留 0.05s 余量防等长边界；片段过短无法叠化时退化为硬切
     for i, f in enumerate(fades):
         if f > 0:
             fades[i] = max(0.0, min(f, min(durs[i], durs[i + 1]) - 0.05))
-    runs: list[list[int]] = [[0]]
-    for i, f in enumerate(fades):
-        if f > 0:
-            runs.append([i + 1])
-        else:
-            runs[-1].append(i + 1)
+    jcut = max(0.0, _num(jcut_sec))
+    # 每道缝的声音交叠 = 画面叠化 + J-cut 提前量，同样钳到相邻片段较短者内（acrossfade 不得超过输入时长）
+    overlaps = [min(fades[i] + jcut, max(0.0, min(durs[i], durs[i + 1]) - 0.05)) for i in range(n - 1)]
+
+    def _split(flags: list[float]) -> list[list[int]]:
+        """按「该缝有交叠」把片段切成连续组：组内 concat，组间做转场/声音交叠。"""
+        runs: list[list[int]] = [[0]]
+        for i, f in enumerate(flags):
+            if f > 0:
+                runs.append([i + 1])
+            else:
+                runs[-1].append(i + 1)
+        return runs
+
+    # 画面只看叠化分组；声音看交叠分组（J-cut>0 时硬切缝也各自成组，才能逐缝提前铺声）
+    vruns, aruns = _split(fades), _split(overlaps)
 
     inputs: list[str] = []
     for p in normed:
         inputs += ["-i", str(p)]
     fc: list[str] = []
-    vlabels, alabels = [], []
-    for r, grp in enumerate(runs):
-        if len(grp) == 1:
-            vlabels.append(f"[{grp[0]}:v]")
-            alabels.append(f"[{grp[0]}:a]")
-        else:
-            ins = "".join(f"[{i}:v][{i}:a]" for i in grp)
-            fc.append(f"{ins}concat=n={len(grp)}:v=1:a=1[rv{r}][ra{r}]")
-            vlabels.append(f"[rv{r}]")
-            alabels.append(f"[ra{r}]")
+
+    def _groups(runs: list[list[int]], kind: str, tag: str) -> list[str]:
+        """组内 concat 成单一流：kind='v' 只接视频流、'a' 只接音频流（另一路不进这段滤镜图）。"""
+        labels = []
+        for r, grp in enumerate(runs):
+            if len(grp) == 1:
+                labels.append(f"[{grp[0]}:{kind}]")
+            else:
+                fc.append("".join(f"[{i}:{kind}]" for i in grp)
+                          + f"concat=n={len(grp)}:v={int(kind == 'v')}:a={int(kind == 'a')}[{tag}{r}]")
+                labels.append(f"[{tag}{r}]")
+        return labels
+
+    vlabels = _groups(vruns, "v", "gv")
     # concat 滤镜输出与原始流 timebase 不同，xfade 前统一 settb
     for r, lab in enumerate(vlabels):
         fc.append(f"{lab}settb=AVTB[vt{r}]")
-    vlabels = [f"[vt{r}]" for r in range(len(runs))]
-    if len(runs) == 1:
+    vlabels = [f"[vt{r}]" for r in range(len(vruns))]
+    if len(vruns) == 1:
         fc.append(f"{vlabels[0]}null[vout]")
-        fc.append(f"{alabels[0]}anull[amix0]")
     else:
         prev, offset = vlabels[0], 0.0
-        for r in range(1, len(runs)):
-            fade = fades[runs[r][0] - 1]
-            fx = fxs[runs[r][0] - 1]
-            offset += sum(durs[i] for i in runs[r - 1]) - fade
-            lab = f"[vx{r}]" if r < len(runs) - 1 else "[vout]"
-            fc.append(f"{prev}{vlabels[r]}xfade=transition={fx}:duration={fade:.3f}:offset={offset:.3f}{lab}")
+        for r in range(1, len(vruns)):
+            i = vruns[r][0] - 1                   # 组间缝
+            offset += sum(durs[k] for k in vruns[r - 1]) - fades[i]
+            lab = f"[vx{r}]" if r < len(vruns) - 1 else "[vout]"
+            fc.append(f"{prev}{vlabels[r]}xfade=transition={fxs[i]}:duration={fades[i]:.3f}:"
+                      f"offset={offset:.3f}{lab}")
             prev = lab
-        aprev = alabels[0]
-        for r in range(1, len(runs)):
-            d = fades[runs[r][0] - 1] + jcut_sec
-            lab = f"[ax{r}]" if r < len(runs) - 1 else "[amix0]"
-            fc.append(f"{aprev}{alabels[r]}acrossfade=d={d:.3f}:c1=tri:c2=tri{lab}")
-            aprev = lab
+    alabels = _groups(aruns, "a", "ga")
+    if len(aruns) == 1:
+        fc.append(f"{alabels[0]}anull[amix0]")
+    else:
+        # 声音链：组间 acrossfade，下一组的声音提前 overlaps 进入。
+        # J-cut 的提前量不跨缝累计：上一组声音因提前进入而短掉的尾巴（lead），进下一道缝前用 apad 补回，
+        # 使每组声音都只比自己画面早 jcut（否则第 k 个片段会早 ΣJ）
+        prev, lead = alabels[0], 0.0
+        tlen = sum(durs[k] for k in aruns[0])
+        for r in range(1, len(aruns)):
+            s = aruns[r - 1][-1]                 # 组间缝
+            if lead > 0.001:
+                fc.append(f"{prev}apad=whole_dur={tlen + lead:.3f}[ac{r}]")
+                prev, tlen = f"[ac{r}]", tlen + lead
+            d = overlaps[s]
+            lab = f"[ax{r}]" if r < len(aruns) - 1 else "[amix0]"
+            fc.append(f"{prev}{alabels[r]}acrossfade=d={d:.3f}:c1=tri:c2=tri{lab}")
+            prev = lab
+            lead = max(0.0, d - fades[s])        # 下一组声音的实际提前量
+            tlen = tlen + sum(durs[k] for k in aruns[r]) - d
     video_dur = sum(durs) - sum(fades)
     # 全部镜头无音轨且无配乐时是纯数字静音：单遍 loudnorm 测得 -inf 响度会输出 NaN 直接失败。
     # 混入约 -100dB 的白噪声作底（远低于可闻阈），只为让响度可测
@@ -411,13 +496,29 @@ _FONT_CANDIDATES = [
     "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
     "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
 ]
+# Windows 部署机：系统目录不固定，按 %WINDIR%/%SystemRoot% 展开（微软雅黑/黑体/宋体/等线）
+_WIN_FONTS = ["msyh.ttc", "msyhbd.ttc", "simhei.ttf", "simsun.ttc", "Deng.ttf"]
 
 
 def find_cjk_font() -> str | None:
-    for p in _FONT_CANDIDATES:
-        if Path(p).exists():
+    """找可用中文字体：优先环境变量 CJK_FONT，其次 Windows 系统字体，最后 macOS/Linux 固定路径。"""
+    win = (os.environ.get("WINDIR") or os.environ.get("SystemRoot") or r"C:\Windows").rstrip("\\/")
+    cands = [os.environ.get("CJK_FONT"), *(f"{win}/Fonts/{f}" for f in _WIN_FONTS), *_FONT_CANDIDATES]
+    for p in cands:
+        if p and Path(p).is_file():
             return p
     return None
+
+
+def _ff_path(p: str | Path) -> str:
+    """滤镜图里的文件路径（drawtext 的 fontfile/textfile）：统一正斜杠后做两级转义。
+
+    滤镜串先被滤镜图解析（分隔 , ; [ ]，引号 ' 与反斜杠可转义），选项值再被解析一次（分隔 :），
+    所以 : 与 ' 要转义两遍：只转义一遍时 Windows 盘符冒号会在第二级被当成选项分隔符。
+    """
+    s = str(p).replace("\\", "/").replace("'", "\\'").replace(":", "\\:")     # 选项值级
+    s = s.replace("\\", "\\\\").replace("'", "\\'")                           # 滤镜图级
+    return re.sub(r"([,;\[\]])", r"\\\1", s)
 
 
 async def burn_subtitles(src: str | Path, subs: list[dict], out: str | Path,
@@ -428,7 +529,8 @@ async def burn_subtitles(src: str | Path, subs: list[dict], out: str | Path,
     """
     font = fontfile or find_cjk_font()
     if not font:
-        raise RuntimeError("字幕烧录需要中文字体（PingFang/Noto Sans CJK/文泉驿），当前环境未找到")
+        raise RuntimeError("字幕烧录需要中文字体，当前环境未找到：请确认系统装有微软雅黑/黑体（Windows）"
+                           "或 Noto Sans CJK / 文泉驿（Linux），或用环境变量 CJK_FONT 指定字体文件路径")
     if not subs:
         raise RuntimeError("字幕列表为空")
     info = await probe_info(src)
@@ -444,7 +546,7 @@ async def burn_subtitles(src: str | Path, subs: list[dict], out: str | Path,
             tf.write_text(str(s["text"]), encoding="utf-8")
             texts.append(tf)
             filters.append(
-                f"drawtext=fontfile='{font}':textfile='{tf}':fontsize={size}:fontcolor=white:"
+                f"drawtext=fontfile={_ff_path(font)}:textfile={_ff_path(tf)}:fontsize={size}:fontcolor=white:"
                 f"borderw=2:bordercolor=black@0.6:x=(w-text_w)/2:y=h-th-{size}:"
                 f"enable='between(t,{float(s['start_sec']):.3f},{float(s['end_sec']):.3f})'")
         await run("-i", str(src), "-vf", ",".join(filters),

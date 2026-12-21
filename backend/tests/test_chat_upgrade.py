@@ -598,3 +598,151 @@ async def test_shot_prompt_direct_edit(db, project):
     assert db.get(Shot, sh.id).prompt == "新提示词：川川抬头"       # 拦截不落库
     assert client.post(f"/api/shots/{gen.id}/prompt", json={"prompt": "x"}).status_code == 409
     assert client.post("/api/shots/nope/prompt", json={"prompt": "x"}).status_code == 404
+
+
+# ---- 回合收尾：流式正文保留 / 错过的唤醒补发 / 顺延不计熔断 / 每会话登记项清理 ----
+
+async def test_llm_failure_keeps_partial_and_reschedules_missed_wake(db, project, session, monkeypatch):
+    """模型调用失败收尾：已上屏的半截正文随报错保留（前端收到 message_done 会整条覆盖流式气泡）；
+    回合同样在此结束，忙时错过的任务终态唤醒必须补发——否则产线静默停摆，直到用户手动催。"""
+    from backend.models import Event
+    from backend.providers.errors import NETWORK, ProviderError
+    woken = []
+    monkeypatch.setattr(loop, "schedule_auto_wake", lambda sid, text: woken.append((sid, text)))
+
+    async def failing_chat(messages, on_token=None, **kw):
+        # 终态唤醒在本回合进行中到达：运行中不打断，暂存等回合结束补发（真实用户发言会作废它，故不能放在回合前）
+        loop._missed_wakes[session.id] = "[系统事件] 生成任务已终态：t1→ARCHIVED"
+        await on_token("先说结论：")
+        raise ProviderError(NETWORK, "连接中断", retryable=True)
+
+    monkeypatch.setattr(llm, "chat", failing_chat)
+    try:
+        await loop.run_turn(db, session.id, "看看生成结果")
+        assert session.status == "idle"
+        text = jload(_msgs(db, session.id, "assistant")[-1].content_json)["text"]
+        assert text.startswith("先说结论：") and "[模型调用失败]" in text and "连接中断" in text
+        ev = db.scalars(select(Event).where(Event.session_id == session.id,
+                                            Event.type == "message_done")).all()[-1]
+        assert jload(ev.payload_json)["text"] == text           # 前端拿到的收尾文本同样带着这段正文
+        assert woken == [(session.id, "[系统事件] 生成任务已终态：t1→ARCHIVED")]
+        assert not loop._missed_wakes.get(session.id)
+    finally:
+        loop._missed_wakes.pop(session.id, None)
+
+
+async def test_crash_finalize_keeps_partial_text(db, project, session, monkeypatch):
+    """正文已上屏、落库前抛错：异常收尾同样保留这段正文（旧实现的收尾文本只有报错，上屏内容被冲掉）。"""
+    real_save = loop._save_message
+    boom = {"once": True}
+
+    def flaky_save(db_, sid, role, content):
+        if role == "assistant" and boom["once"]:              # 只失败一次：收尾消息要能正常落库
+            boom["once"] = False
+            raise RuntimeError("落库失败")
+        return real_save(db_, sid, role, content)
+
+    async def ok_chat(messages, on_token=None, **kw):
+        await on_token("这是一段已经说完的回答")
+        return {"text": "这是一段已经说完的回答", "tool_calls": [], "usage": {}}
+
+    monkeypatch.setattr(loop, "_save_message", flaky_save)
+    monkeypatch.setattr(llm, "chat", ok_chat)
+    await loop.run_turn(db, session.id, "你好")
+    db.expire_all()
+    assert db.get(Session, session.id).status == "idle"       # 不卡在 running
+    text = jload(_msgs(db, session.id, "assistant")[-1].content_json)["text"]
+    assert text.startswith("这是一段已经说完的回答") and "[系统异常]" in text and "落库失败" in text
+
+
+async def test_deferred_calls_do_not_trip_breaker(db, project, session, monkeypatch):
+    """单步单调用：模型同一步多发的调用被「顺延」，顺延结果不是失败，不得计入重复失败熔断。
+    旧实现把它当失败计数：同一步里两个顺延结果 + 一次真实失败就被报成「已连续 3 次失败」提前停下。"""
+    seen = []
+
+    async def three_calls_per_step(messages, **kw):
+        seen.append(1)
+        call = {"name": "asset_get", "arguments": json.dumps({"asset_id": "nope"})}
+        return {"text": "", "usage": {},
+                "tool_calls": [{"id": f"c{len(seen)}-{i}", **call} for i in range(3)]}
+
+    monkeypatch.setattr(llm, "chat", three_calls_per_step)
+    await loop.run_turn(db, session.id, "看看这个素材")
+    assert len(seen) == config.MAX_SAME_FAILURES               # 按真实失败次数熔断：不是第一步就停
+    last = jload(_msgs(db, session.id, "assistant")[-1].content_json)["text"]
+    assert "已连续 3 次失败" in last
+    deferred = sum("被顺延" in jload(m.content_json)["result"] for m in _msgs(db, session.id, "tool"))
+    # 顺延结果照常回给模型，只是不进熔断计数；熔断那一步在首个真实失败处即收尾，其后的调用不再落结果
+    assert deferred == (config.MAX_SAME_FAILURES - 1) * 2
+
+
+async def test_session_registry_cleanup(db, project, session, monkeypatch):
+    """进程内每会话登记项只增不减（长期运行泄漏）：超过会话数上限时清掉非运行会话的登记。
+    运行中的会话不动；被清会话的暂停态先同步落库，下次接触重新采纳，用户要求的暂停不丢。"""
+    other = Session(project_id=project.id, title="另一个会话")
+    db.add(other)
+    db.flush()
+    guardrails.set_paused(other.id)                            # 内存里已暂停、库里尚未同步
+    loop._auto_wakes[other.id] = 3
+    loop._interrupts[other.id] = ["先别生图"]
+    live_id = "s-live"
+    guardrails.set_paused(live_id)
+    loop._live.add(live_id)                                    # 运行中：不得清理
+    try:
+        monkeypatch.setattr(loop, "_MAX_TRACKED_SESSIONS", 1)
+
+        async def ok_chat(messages, **kw):
+            return {"text": "ok", "tool_calls": [], "usage": {}}
+
+        monkeypatch.setattr(llm, "chat", ok_chat)
+        await loop.run_turn(db, session.id, "你好")
+        assert other.id not in guardrails.tracked_sessions()
+        assert other.id not in loop._auto_wakes and other.id not in loop._interrupts
+        assert not guardrails.is_paused(other.id)
+        assert live_id in guardrails.tracked_sessions() and guardrails.is_paused(live_id)
+        assert session.id in guardrails.tracked_sessions()
+        db.expire_all()
+        assert db.get(Session, other.id).paused == 1          # 暂停态已随清理同步落库
+        guardrails.adopt_paused(other.id, True)                # 下次接触：以库为准重新采纳
+        assert guardrails.is_paused(other.id)
+    finally:
+        loop._live.discard(live_id)
+        loop.forget_session(live_id)
+        guardrails.clear_paused(other.id)
+
+
+async def test_resume_requires_whole_clause(db, session):
+    """恢复词只认整句/显式指令：「画面可以了」「这段可以了吧」是对产物的评价，不得解除暂停；
+    整句的「可以了/开始吧」与被否定的暂停（「不要暂停」「先别停」）才算恢复。"""
+    guardrails.set_paused(session.id)
+    for text in ("画面可以了", "这段可以了吧", "视频开始吧", "可以了吗", "字幕不要停", "不要停在半路"):
+        guardrails.apply_user_intent(session.id, text)
+        assert guardrails.is_paused(session.id), text         # 评价句/问句：暂停态保持
+    for text in ("可以了", "开始吧", "好的，开始吧", "可以开始了", "我们开始吧", "不要暂停", "先别停"):
+        guardrails.apply_user_intent(session.id, text)
+        assert not guardrails.is_paused(session.id), text     # 整句恢复指令：解除暂停
+        guardrails.set_paused(session.id)
+    guardrails.clear_paused(session.id)
+
+
+async def test_interrupt_at_final_answer_keeps_reply(db, project, session, monkeypatch):
+    """插话赶在模型刚说完、本轮收尾之前到达：回合接着响应插话，刚说完的回复要落库并封口。
+    旧实现不落库也不封口：下一步输出追加进同一个气泡，再被收尾文本整条覆盖，这条回复凭空消失。"""
+    from backend.models import Event
+    seen = []
+
+    async def fake_chat(messages, **kw):
+        seen.append(1)
+        if len(seen) == 1:
+            loop.queue_interrupt(session.id, "先别生图")     # 回复刚说完，用户插话已排队
+            return {"text": "第一段的回答", "tool_calls": [], "usage": {}}
+        return {"text": "好的，已暂停生成", "tool_calls": [], "usage": {}}
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    await loop.run_turn(db, session.id, "开始做")
+    assert len(seen) == 2 and session.status == "idle"
+    replies = [jload(m.content_json)["text"] for m in _msgs(db, session.id, "assistant")]
+    assert replies == ["第一段的回答", "好的，已暂停生成"]
+    assert db.scalars(select(Event).where(Event.session_id == session.id,
+                                          Event.type == "turn_continued")).all()   # 前端据此封口上一段
+    guardrails.clear_paused(session.id)

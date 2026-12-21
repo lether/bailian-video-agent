@@ -1021,8 +1021,10 @@ async def test_ui_preview_compose(db, session, project, monkeypatch, fake_provid
     # 不入库不计版本；预览文件可拉流
     assert len(client.get(f"/api/projects/{pid}/assets").json()) == n_assets
     assert client.get(d["preview_url"]).status_code == 200
-    preview_path = Path(captured["out"])
-    assert preview_path.exists()
+    # 预览先写随机名临时文件再原子改名到固定路径：固定路径始终是完整文件，不留 .tmp 残片
+    preview_path = config.ASSETS_DIR / pid / f"preview_{plan_id}.mp4"
+    assert captured["out"] != str(preview_path) and preview_path.exists()
+    assert not list(preview_path.parent.glob("preview_*.tmp.mp4"))
     # 定稿仍受合成闸门；force 放行后预览文件被清理
     assert client.post(f"/api/edit-plans/{plan_id}/compose", json={}).status_code == 409
     r = client.post(f"/api/edit-plans/{plan_id}/compose", json={"force": True})
@@ -1660,3 +1662,169 @@ async def test_story_update_prologue_syncs_settings(db, session, project):
     assert c["prologue"] == "全片改冷色调" and b.status == "confirmed" and len(c["chapters"]) == 1
     assert "error" in await registry.dispatch(db, session, _call("story_update", {"brief_id": bid}))
     assert "error" in await registry.dispatch(db, session, _call("story_update", {"brief_id": "nope", "prologue": "风格：x"}))
+
+
+# ---- 合成链路修复回归：Agent 计划片段序列 / 配乐归属 / 坏计划 / 字幕残片 / 探测兜底 ----
+
+async def test_edit_plan_create_subset_and_asset_clips(db, session, project):
+    """Agent 的 edit_plan_create 与剪辑台同口径：order 可为镜头子集/任意顺序，可混排 "a:<asset_id>" 素材片段。"""
+    from backend.models import EditPlan
+    bid = await _brief(db, session)
+    await _script(db, session, bid)
+    sb = await _sb(db, session)
+    await _reviewed_shots(db, sb)
+    alt = Asset(project_id=project.id, kind="video", source="uploaded", path="/tmp/alt.mp4",
+                meta_json=jdump({"duration_sec": 3.0}))
+    img = Asset(project_id=project.id, kind="image", source="uploaded", path="/tmp/alt.png")
+    db.add_all([alt, img])
+    db.flush()
+    # 子集 + 重排：只入 2 个镜头，缝数按入片片段数
+    r = await registry.dispatch(db, session, _call("edit_plan_create", {
+        "storyboard_id": sb["storyboard_id"], "order": [2, 0],
+        "seams": [{"after_idx": 0, "transition": "cut"}]}))
+    assert "edit_plan_id" in r, r
+    assert jload(db.get(EditPlan, r["edit_plan_id"]).content_json)["order"] == [2, 0]
+    # 镜头与素材片段混排 + 素材片段裁剪（键为 asset_id）
+    r = await registry.dispatch(db, session, _call("edit_plan_create", {
+        "storyboard_id": sb["storyboard_id"], "order": [0, f"a:{alt.id}", 1],
+        "seams": [{"after_idx": 0, "transition": "cut"}, {"after_idx": 1, "transition": "cut"}],
+        "trims": [{"asset_id": alt.id, "in_sec": 0.5, "out_sec": 1.5}]}))
+    assert "edit_plan_id" in r, r
+    content = jload(db.get(EditPlan, r["edit_plan_id"]).content_json)
+    assert content["order"][1] == f"a:{alt.id}" and content["trims"][0]["asset_id"] == alt.id
+    # 缝乱序传入也按 after_idx 对齐成片位置
+    r = await registry.dispatch(db, session, _call("edit_plan_create", {
+        "storyboard_id": sb["storyboard_id"],
+        "seams": [{"after_idx": 1, "transition": "cut"}, {"after_idx": 0, "transition": "xfade", "fade_sec": 1}]}))
+    assert "edit_plan_id" in r, r
+    # 非法序列：重复、非视频素材、不存在的键、非整数/字符串类型
+    for order, needle in (([0, 0], "不得重复"), ([0, f"a:{img.id}"], "不是本项目视频"),
+                          ([0, 7], "片段键非法"), ([0.5, 1], "类型错误")):
+        r = await registry.dispatch(db, session, _call("edit_plan_create", {
+            "storyboard_id": sb["storyboard_id"], "order": order,
+            "seams": [{"after_idx": 0, "transition": "cut"}]}))
+        assert needle in r["error"], (order, r)
+
+
+async def test_compose_rejects_foreign_audio(db, session, project, monkeypatch):
+    """配乐归属校验：直传 audio_asset_id 引用他项目素材直接拒绝；计划里的配乐引用他项目素材时跳过。"""
+    from pathlib import Path
+    from backend.models import EditPlan, Project
+    sb = await _sb(db, session, n=2)                           # 直接模式（无简报）：可不经剪辑计划合成
+    await _reviewed_shots(db, sb)
+    other = Project(name="他项目")
+    db.add(other)
+    db.flush()
+    foreign = Asset(project_id=other.id, kind="audio", source="uploaded", path="/tmp/x.mp3")
+    db.add(foreign)
+    db.flush()
+
+    async def no_concat(*a, **kw):
+        raise AssertionError("归属校验未拦截：不应走到合成")
+
+    monkeypatch.setattr(ffmpeg, "concat", no_concat)
+    r = await registry.dispatch(db, session, _call("compose_video", {
+        "storyboard_id": sb["storyboard_id"], "audio_asset_id": foreign.id}))
+    assert "不属于本项目" in r["error"], r
+    plan = EditPlan(project_id=project.id, storyboard_id=sb["storyboard_id"], content_json=jdump({
+        "order": [0, 1], "seams": [], "trims": [], "subtitles": [],
+        "audio": {"bgm_tracks": [{"asset_id": foreign.id, "start_sec": 0}], "bgm_asset_id": foreign.id}}))
+    db.add(plan)
+    db.flush()
+    captured = {}
+
+    async def fake_concat_plan(clips, seams, out, **kw):
+        captured.update(kw=kw)
+        Path(out).parent.mkdir(parents=True, exist_ok=True)
+        Path(out).write_bytes(b"composed")
+
+    async def fake_probe(path):
+        return {"duration_sec": 10.0, "width": 640, "height": 480, "has_audio": True}
+
+    monkeypatch.setattr(ffmpeg, "concat_plan", fake_concat_plan)
+    monkeypatch.setattr(ffmpeg, "probe_info", fake_probe)
+    r = await registry.dispatch(db, session, _call("compose_video", {
+        "storyboard_id": sb["storyboard_id"], "edit_plan_id": plan.id}))
+    assert "asset_id" in r, r
+    assert not captured["kw"]["bgm_tracks"] and captured["kw"]["bgm_path"] is None, captured["kw"]
+
+
+async def test_compose_bad_seam_returns_readable_error(db, session, project):
+    """坏计划（接缝越界）直传 compose：返回可读错误而不是 500（修复前 IndexError）。"""
+    from backend.models import EditPlan
+    bid = await _brief(db, session)
+    await _script(db, session, bid)
+    sb = await _sb(db, session)
+    await _reviewed_shots(db, sb)
+    plan = EditPlan(project_id=project.id, storyboard_id=sb["storyboard_id"], content_json=jdump({
+        "order": [0, 1, 2], "seams": [{"after_idx": 9, "transition": "cut"}], "trims": []}))
+    db.add(plan)
+    db.flush()
+    r = await registry.dispatch(db, session, _call("compose_video", {
+        "storyboard_id": sb["storyboard_id"], "edit_plan_id": plan.id}))
+    assert "接缝位置非法" in r["error"], r
+    pdir = config.ASSETS_DIR / project.id
+    assert not list(pdir.glob("composed_*"))                  # 坏计划不留成片残片
+
+
+async def test_compose_subtitle_failure_leaves_no_leftover(db, session, project, monkeypatch):
+    """字幕烧录失败：错误可读，不带字幕的成片与 _subs.mp4 半成品都不残留。"""
+    from pathlib import Path
+    from backend.models import EditPlan
+    bid = await _brief(db, session)
+    await _script(db, session, bid)
+    sb = await _sb(db, session)
+    await _reviewed_shots(db, sb)
+    plan = EditPlan(project_id=project.id, storyboard_id=sb["storyboard_id"], content_json=jdump({
+        "order": [0, 1, 2], "seams": [], "trims": [],
+        "subtitles": [{"start_sec": 0, "end_sec": 1, "text": "字幕"}]}))
+    db.add(plan)
+    db.flush()
+
+    async def fake_concat_plan(clips, seams, out, **kw):
+        Path(out).parent.mkdir(parents=True, exist_ok=True)
+        Path(out).write_bytes(b"composed")
+
+    async def fake_burn(src, subs, out, fast=False):
+        Path(out).parent.mkdir(parents=True, exist_ok=True)
+        Path(out).write_bytes(b"half")
+        raise RuntimeError("字幕烧录失败")
+
+    monkeypatch.setattr(ffmpeg, "concat_plan", fake_concat_plan)
+    monkeypatch.setattr(ffmpeg, "burn_subtitles", fake_burn)
+    r = await registry.dispatch(db, session, _call("compose_video", {
+        "storyboard_id": sb["storyboard_id"], "edit_plan_id": plan.id}))
+    assert "字幕烧录失败" in r["error"], r
+    pdir = config.ASSETS_DIR / project.id
+    assert not list(pdir.glob("*_subs.mp4")) and not list(pdir.glob("composed_*"))
+
+
+async def test_compose_duration_fallback_when_probe_fails(db, session, project, monkeypatch):
+    """成片探测失败：按入片片段时长估算兜底，入库元数据带时长并标记估算。"""
+    from pathlib import Path
+    from backend.models import EditPlan
+    bid = await _brief(db, session)
+    await _script(db, session, bid)
+    sb = await _sb(db, session)
+    await _reviewed_shots(db, sb)
+    plan = EditPlan(project_id=project.id, storyboard_id=sb["storyboard_id"],
+                    content_json=jdump({"order": [0, 1, 2], "seams": [], "trims": []}))
+    db.add(plan)
+    db.flush()
+
+    async def fake_concat_plan(clips, seams, out, **kw):
+        Path(out).parent.mkdir(parents=True, exist_ok=True)
+        Path(out).write_bytes(b"composed")
+
+    async def fake_probe(path):
+        if Path(path).name.startswith("composed_"):
+            raise RuntimeError("probe boom")
+        return {"duration_sec": 2.0, "width": 640, "height": 480, "has_audio": True}
+
+    monkeypatch.setattr(ffmpeg, "concat_plan", fake_concat_plan)
+    monkeypatch.setattr(ffmpeg, "probe_info", fake_probe)
+    r = await registry.dispatch(db, session, _call("compose_video", {
+        "storyboard_id": sb["storyboard_id"], "edit_plan_id": plan.id}))
+    assert "asset_id" in r, r
+    meta = jload(db.get(Asset, r["asset_id"]).meta_json)
+    assert meta["duration_sec"] == pytest.approx(6.0) and meta["duration_estimated"] is True, meta

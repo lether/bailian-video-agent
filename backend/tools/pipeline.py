@@ -390,19 +390,35 @@ async def edit_plan_create(ctx, args):
     n = len(shots)
     if n < 2:
         return {"error": "镜头数不足 2，无需剪辑计划"}
-    idxs = [s.idx for s in shots]
+    by_idx = {s.idx: s for s in shots}
+    idxs = list(by_idx)
     order = args.get("order") or idxs
-    if sorted(order) != sorted(idxs):
-        return {"error": f"order 必须是全部镜头 idx 的排列 {idxs}: {order}"}
+    if not isinstance(order, list) or not order or len(set(order)) != len(order):
+        return {"error": f"order 不能为空且片段不得重复: {order}"}
+    # 入片片段：镜头 idx（可为子集/任意顺序——剪辑台移出的镜头不参与合成）或 "a:<asset_id>" 素材片段
+    # （本项目上传/生成的任意视频），与剪辑台保存、compose_video 同口径
+    asset_of: dict = {}
+    for k in order:
+        if isinstance(k, str) and k.startswith("a:"):
+            a = ctx.db.get(Asset, k[2:])
+            if a is None or a.project_id != ctx.project.id or a.kind != "video":
+                return {"error": f"素材片段不存在或不是本项目视频: {k[2:]}"}
+            asset_of[k] = a
+        elif type(k) is not int or k not in by_idx:
+            return {"error": f"order 片段键非法（应为镜头 idx {idxs} 或 \"a:<asset_id>\" 素材片段）: {k!r}"}
+    m = len(order)
+    if m < 2:
+        return {"error": "入片片段不足 2，无需剪辑计划"}
     seams = args.get("seams") or []
-    expect = set(range(n - 1))
-    got = [s.get("after_idx") for s in seams]
-    if sorted(got) != sorted(expect):
-        return {"error": f"seams 必须覆盖全部 {n - 1} 条缝（after_idx 0..{n - 2}），当前: {got}"}
+    expect = list(range(m - 1))
+    got = [s.get("after_idx") if isinstance(s, dict) else None for s in seams]
+    if not all(type(g) is int for g in got) or sorted(got) != expect:
+        return {"error": f"seams 必须覆盖全部 {m - 1} 条缝（after_idx 为成片位置 0..{m - 2}），当前: {got}"}
     for s in seams:
         if s.get("transition") not in ("cut", "xfade"):
             return {"error": f"缝 {s.get('after_idx')} transition 非法: {s.get('transition')}（仅支持 cut/xfade）"}
-        if s["transition"] == "xfade" and not 0 < s.get("fade_sec", 0) <= 1:
+        fs = s.get("fade_sec", 0)
+        if s.get("transition") == "xfade" and (type(fs) not in (int, float) or not 0 < fs <= 1):
             return {"error": f"缝 {s.get('after_idx')} xfade 需 fade_sec ∈ (0, 1]"}
         if s["transition"] == "xfade" and s.get("effect") is not None and s["effect"] not in ffmpeg.XFADE_EFFECTS:
             return {"error": f"缝 {s.get('after_idx')} 转场样式非法: {s['effect']}"
@@ -434,28 +450,44 @@ async def edit_plan_create(ctx, args):
                 return {"error": f"audio.bgm_tracks[{i}].{k} 非法: {v}"}
         if tr.get("end_sec") is not None and tr["end_sec"] <= (tr.get("start_sec") or 0):
             return {"error": f"audio.bgm_tracks[{i}] 终点必须晚于起点"}
-    # 逐镜 probe 实测时长 + trim 后有效时长（与 UI 保存/执行层同一口径）
+    # 逐片段 probe 实测时长 + trim 后有效时长（与 UI 保存/执行层同一口径）。
+    # trim 键与入片片段对齐：镜头片段 shot_idx、素材片段 asset_id（"a:<asset_id>"）
     trims = args.get("trims", [])
-    by_idx = {s.idx: s for s in shots}
-    tb = {t.get("shot_idx"): t for t in trims}
-    if any(i not in by_idx for i in tb):
-        return {"error": f"trim 镜头不存在: {[i for i in tb if i not in by_idx]}"}
+    tb: dict = {}
+    keyset = set(order)
+    for t in trims:
+        if not isinstance(t, dict):
+            return {"error": f"trim 条目需为对象: {t!r}"}
+        key = (t["shot_idx"] if t.get("shot_idx") is not None
+               else "a:" + str(t["asset_id"]) if t.get("asset_id") else None)
+        if not isinstance(key, (int, str)) or isinstance(key, bool) or key not in keyset:
+            return {"error": f"trim 片段不在入片序列中（shot_idx 须是入片镜头 idx，asset_id 须是入片的 "
+                             f"\"a:<asset_id>\" 素材片段）: {t}"}
+        tb[key] = t
     eff = {}
-    for s in shots:
-        t = tb.get(s.idx) or {}
-        a = ctx.db.get(Asset, s.chosen_asset_id) if s.chosen_asset_id else None
-        if a is not None and a.kind == "video":
-            # probe 失败/缺失时回退 params.duration，避免 0 时长误拦合法计划
-            dur = await ffmpeg.probe_duration(a.path) or jload(s.params_json, {}).get("duration", 0)
+    for key in order:
+        t = tb.get(key) or {}
+        if isinstance(key, str):
+            a, fallback = asset_of[key], 0.0
+        else:
+            shot = by_idx[key]
+            a = ctx.db.get(Asset, shot.chosen_asset_id) if shot.chosen_asset_id else None
+            a = a if (a is not None and a.kind == "video") else None
+            fallback = jload(shot.params_json, {}).get("duration", 0)
+        if a is not None:
+            # probe 失败/缺失时回退计划时长或素材元数据，避免 0 时长误拦合法计划
+            dur = await ffmpeg.probe_duration(a.path) or fallback or jload(a.meta_json, {}).get("duration_sec", 0)
         else:
             if t:
-                return {"error": f"trim 镜头 {s.idx} 尚无可用视频产物"}
-            dur = jload(s.params_json, {}).get("duration", 0)
+                return {"error": f"trim 片段 {key} 尚无可用视频产物"}
+            dur = fallback
         if t and not 0 <= t.get("in_sec", 0) < t.get("out_sec", dur) <= dur + 0.05:
-            return {"error": f"镜{s.idx} trim 区间非法（素材时长 {dur:.2f}s）: {t}"}
+            return {"error": f"片段 {key} trim 区间非法（素材时长 {dur:.2f}s）: {t}"}
         out = t["out_sec"] if t.get("out_sec") is not None else dur
-        eff[s.idx] = out - (t.get("in_sec") or 0)
-    for pos, s in enumerate(seams):
+        eff[key] = out - (t.get("in_sec") or 0)
+    seam_at = {s["after_idx"]: s for s in seams}
+    for pos in range(m - 1):
+        s = seam_at[pos]
         if s.get("transition") != "xfade":
             continue
         left, right = eff[order[pos]], eff[order[pos + 1]]
@@ -590,7 +622,8 @@ registry.register(
     script_confirm,
 )
 registry.register(
-    "edit_plan_create", "S8 剪辑计划：成片顺序 order（镜头 idx 排列，缺省按分镜序）、"
+    "edit_plan_create", "S8 剪辑计划：成片顺序 order（镜头 idx，可为子集/任意顺序，缺省全部镜头按分镜序；"
+    "可混排 \"a:<asset_id>\" 素材片段——本项目上传/生成的任意视频，与剪辑台同口径）、"
     "逐缝转场 seams（after_idx 按成片位置/transition=cut|xfade/fade_sec/effect/reason，"
     "effect 为叠化类转场的样式：fade 叠化（缺省）/fadeblack 黑场/fadewhite 白场/wipeleft 左擦除/"
     "wiperight 右擦除/wipeup 上擦除/wipedown 下擦除/slideleft 左滑/slideright 右滑/slideup 上滑/"
@@ -603,8 +636,9 @@ registry.register(
     "compose_video 的执行依据。",
     {"type": "object", "properties": {
         "storyboard_id": {"type": "string"},
-        "order": {"type": "array", "items": {"type": "integer"},
-                  "description": "成片镜头顺序（全部镜头 idx 的排列），缺省按分镜序"},
+        "order": {"type": "array", "items": {"type": ["integer", "string"]},
+                  "description": "成片片段序列：镜头 idx（可为子集/任意顺序/不重复）或 \"a:<asset_id>\" 素材片段；"
+                                 "seams（按成片位置）与 trims 均对此序列对齐。缺省全部镜头按分镜序"},
         "seams": {"type": "array", "items": {"type": "object"}},
         "trims": {"type": "array", "items": {"type": "object"}},
         "subtitles": {"type": "array", "items": {"type": "object"},

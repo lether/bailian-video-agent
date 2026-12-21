@@ -69,9 +69,16 @@ _TYPE_MAP = {"string": str, "integer": int, "number": (int, float),
 def _validate_value(spec: dict, v, path: str):
     """按 schema 校验单个值，递归进嵌套 object / array。返回错误描述或 None。"""
     t = spec.get("type")
-    py = _TYPE_MAP.get(t)
-    if py and (not isinstance(v, py) or (t in ("integer", "number") and isinstance(v, bool))):
-        return f"参数 {path} 类型错误：期望 {t}，实际 {type(v).__name__}"
+    if isinstance(t, list):
+        # 多类型（如 ["integer", "string"]）：命中任一即可，布尔不算整数
+        hit = any(ti in _TYPE_MAP and isinstance(v, _TYPE_MAP[ti])
+                  and not (ti in ("integer", "number") and isinstance(v, bool)) for ti in t)
+        if not hit:
+            return f"参数 {path} 类型错误：期望 {'/'.join(t)} 之一，实际 {type(v).__name__}"
+    else:
+        py = _TYPE_MAP.get(t)
+        if py and (not isinstance(v, py) or (t in ("integer", "number") and isinstance(v, bool))):
+            return f"参数 {path} 类型错误：期望 {t}，实际 {type(v).__name__}"
     if "enum" in spec and v not in spec["enum"]:
         return f"参数 {path} 取值非法：必须是 {spec['enum']} 之一"
     if isinstance(v, (int, float)) and not isinstance(v, bool):

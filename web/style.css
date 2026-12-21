@@ -451,6 +451,10 @@ textarea.sp-in { display: block; resize: none; overflow: hidden; min-height: 1.8
 .tl-bgmvol { display: flex; align-items: center; gap: 6px; flex: 0 1 auto; min-width: 0; padding: 3px 10px 3px 8px; border: 1px solid #b9dbc4; border-radius: 999px; background: #f2faf4; color: #2c6e49; font-size: 11.5px; font-weight: 600 }
 .tl-bgmvol input[type=range] { width: 60px; min-width: 32px; flex: 0 1 auto; accent-color: #2c6e49; margin: 0 }
 .tl-bgmvol span { min-width: 34px; font-variant-numeric: tabular-nums; font-weight: 500 }
+/* 播放条：所选配乐的淡入/淡出秒数（选中配乐块后出现） */
+.tl-bgmfade { display: flex; align-items: center; gap: 4px; flex: 0 1 auto; min-width: 0; padding: 3px 10px 3px 9px; border: 1px solid #b9dbc4; border-radius: 999px; background: #f2faf4; color: #2c6e49; font-size: 11.5px; font-weight: 600; white-space: nowrap }
+.tl-bgmfade input[type=number] { width: 44px; min-width: 0; padding: 0 2px; border: 1px solid #b9dbc4; border-radius: 5px; background: #fff; color: #2c6e49; font-size: 11.5px; font-weight: 600; text-align: center; font-variant-numeric: tabular-nums; -moz-appearance: textfield }
+.tl-bgmfade input::-webkit-outer-spin-button, .tl-bgmfade input::-webkit-inner-spin-button { margin: 0; -webkit-appearance: none }
 
 .tl-editbar { display: flex; align-items: center; gap: 8px; padding: 6px 0 12px; flex: none }
 .tl-editbar > * { flex: none }
@@ -731,7 +735,7 @@ textarea.sp-in { display: block; resize: none; overflow: hidden; min-height: 1.8
 .modal-head { display: flex; align-items: center; gap: 10px; padding: 12px 16px; border-bottom: 1px solid var(--line2); font-size: 13.5px }
 .modal-body { flex: 1; min-height: 0; background: #000; display: flex; align-items: center; justify-content: center; overflow: hidden }
 .modal-body video, .modal-body img { max-width: 100%; max-height: 76vh; object-fit: contain }
-/* 素材工作台：改描述直接出新一版（不经对话）。左栏描述/标签/角色卡语音/删除 + 右栏图片/设为/版本切换/重新生成 + 底部输入框 */
+/* 素材工作台：改描述直接出新一版（不经对话）。左栏描述/标签/角色卡语音/删除 + 右栏提示词/图片/设为/版本切换/重新生成 + 底部输入框 */
 .modal-card.ad-mode { width: min(1180px, 96vw); height: 88vh }
 .modal-body.ad-body { background: #fff; display: block; overflow: hidden; padding: 0 }
 .ad-wrap { display: flex; height: 100% }
@@ -756,6 +760,9 @@ textarea.sp-in { display: block; resize: none; overflow: hidden; min-height: 1.8
 .ad-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 18px 22px }
 .ad-meta { display: flex; align-items: center; gap: 10px; font-size: 12.5px; color: var(--dim); margin-bottom: 10px }
 .chip.kind { background: #e0e7ff; color: #3730a3; font-weight: 700; letter-spacing: .04em }
+/* 图片上方：这张图的生成提示词；全片有统一风格时前置「@全局风格」标记，悬停看风格全文 */
+.ad-prompt { font-size: 13.5px; line-height: 1.9; color: #3f3f46; margin-bottom: 14px; word-break: break-all }
+.ad-style { background: #fef3c7; color: #92400e; font-weight: 700; border-radius: 4px; padding: 1px 6px; margin-right: 6px }
 .ad-media { position: relative; display: inline-block; max-width: 100%; background: #18181b; border-radius: 12px; padding: 10px }
 .ad-media img, .ad-media video { display: block; max-width: 100%; max-height: 46vh; border-radius: 8px; object-fit: contain }
 .ad-media-ops { position: absolute; top: 16px; right: 16px; display: flex; gap: 6px }

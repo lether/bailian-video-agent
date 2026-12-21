@@ -524,7 +524,7 @@ function connectSSE() {
     const tr = traceOf(turn, "执行轨迹");
     // 执行中的调用先挂标记：合成/转码/加载长文等长工具运行期间，看得出停在哪一步
     const row = traceStep(tr, `🔧 <b>${esc(d.name)}</b> ${esc(String(d.arguments || "").slice(0, 90))}<span class="run"> · 执行中…</span>`, "running");
-    state.toolRun = { name: d.name, el: row, who: "Agent " };
+    state.toolRun = { name: d.name, el: row, who: "Agent ", at: Date.now() };   // at：点停止时如实显示在等哪个工具
     state.lastTrace = tr;
   });
   on("tool_result", (e) => {
@@ -542,6 +542,11 @@ function connectSSE() {
       state.toolRun = null;
     }
     if (ARTIFACT_TOOLS.has(d.name)) scheduleRefresh();
+  });
+  on("turn_continued", (e) => {
+    // 插话赶在本轮收尾时到达：这条回复已完整说完并落库，回合接着响应插话。
+    // 只把当前流式气泡封口（不结束回合）：否则下一步的输出追加进来，再被收尾的 message_done 整条覆盖
+    finalizeStream(JSON.parse(e.data).text);
   });
   on("message_done", (e) => {
     finalizeStream(JSON.parse(e.data).text);
@@ -569,7 +574,7 @@ function connectSSE() {
       ? `参考语音 · ${esc(d.character)} <span>生成中…</span>`
       : `🔧 ${esc(d.tool)} <span>第 ${d.step} 步 · 执行中…</span>`, "running");
     if (el) state.workerCalls[d.role] = { name: d.tool, step: d.step, el, who: workerName(d.role) + " ",
-                                       label: voice ? "参考语音设计" : "" };
+                                       label: voice ? "参考语音设计" : "", at: Date.now() };
   });
   on("voice_auto", (e) => {   // 角色参考语音生成结果：执行中的那一行就地收口，语音面板随之刷新
     const d = JSON.parse(e.data);
@@ -777,7 +782,12 @@ async function stopTurn() {
     if (r.stopping) {
       // 即时反馈：流内中断毫秒级生效，message_done 到达前按钮先置「…」防重复点击
       state.stopping = true;
-      toast("暂停指令已下达：正在中断当前生成", "ok");
+      state.stopAt = Date.now();
+      // 工具执行中途不硬取消（避免半成品副作用）：有工具在跑就如实说要等它执行完，不让用户以为停止无效
+      const run = state.toolRun || Object.values(state.workerCalls)[0];
+      toast(run
+        ? `暂停指令已下达：正在等「${run.label || run.name}」执行完（工具执行中途不会被打断），完成后即停`
+        : "暂停指令已下达：正在中断当前生成", "ok");
     } else {
       state.busy = false;
       if (state.gateEl) { state.gateEl.remove(); state.gateEl = null; }
@@ -841,8 +851,13 @@ function waitTick() {
   const idle = now - state.aliveAt;
   const sec = Math.max(0, Math.round((now - state.waitSince) / 1000));
   let text = "";
-  if (state.stopping && state.busy) text = "正在停止：等待当前步骤中断…";
-  else if (state.busy && !state.esOpen) text = "与后台的连接已断开，正在重连…";
+  if (state.stopping && state.busy) {
+    const run = state.toolRun || Object.values(state.workerCalls)[0];
+    const waited = state.stopAt ? `（已等 ${Math.max(0, Math.round((now - state.stopAt) / 1000))}s）` : "";
+    text = run
+      ? `正在停止：${run.who}正在执行的「${run.label || run.name}」不会被中断，执行完即停${waited}`
+      : "正在停止：等待当前步骤中断…";
+  } else if (state.busy && !state.esOpen) text = "与后台的连接已断开，正在重连…";
   else if (state.busy && now - state.thinkAt < WAIT_QUIET_MS) {
     text = `${state.thinkRole || "模型"} 思考中（${state.thinkChars} 字）…` + (state.thinkTail ? "\n" + state.thinkTail : "");
   } else if (state.busy && idle >= WAIT_QUIET_MS) {
@@ -2835,7 +2850,7 @@ function tlSyncBar() {
     ex.textContent = a ? `字幕 ${fmtT(a.start)} – ${fmtT(a.end)}` : "";
   } else if (t.sel && t.sel.type === "bgm" && tlSelBgm()) {
     const b = tlSelBgm(), r = tlBgmRange(b);
-    ex.textContent = `配乐 ${fmtT(r.start)} – ${fmtT(r.end)} · ${fmtT(r.end - r.start)}${tlBgmLoop(b) ? " · 循环" : ""}`;
+    ex.textContent = `配乐 ${fmtT(r.start)} – ${fmtT(r.end)} · ${fmtT(r.end - r.start)}${tlBgmLoop(b) ? " · 循环" : ""}${b.fi > 0 ? " · 淡入 " + b.fi + "s" : ""}${b.fo > 0 ? " · 淡出 " + b.fo + "s" : ""}`;
   } else ex.textContent = "";
 }
 /* 提交一次编辑：片段被剪短后把叠化时长收敛到相邻片段较短者（太短则退回硬切），再刷新工具栏、素材库与时间线 */
@@ -2937,7 +2952,8 @@ function ensureTl() {
       const st = g.bgm_start_sec ?? g.start_sec ?? 0, bIn = g.bgm_in_sec ?? g.in_sec ?? 0;
       const srcOut = g.bgm_out_sec ?? g.out_sec, end = g.bgm_end_sec ?? g.end_sec;
       const srcEnd = st + (srcOut != null ? Math.max(0, srcOut - bIn) : (aa.duration_sec || Infinity) - bIn);
-      return { uid: ++t.bgmSeq, id: aid, start: st, in: bIn, vol: g.bgm_volume ?? g.volume ?? 1, fo: g.bgm_fade_out_sec ?? g.fade_out_sec ?? 0,
+      return { uid: ++t.bgmSeq, id: aid, start: st, in: bIn, vol: g.bgm_volume ?? g.volume ?? 1,
+        fi: g.bgm_fade_in_sec ?? g.fade_in_sec ?? 0, fo: g.bgm_fade_out_sec ?? g.fade_out_sec ?? 0,
         end: end != null ? end : ((g.bgm_loop ?? g.loop) ? total : Math.min(total, srcEnd)) };
     };
     for (const g of pa.bgm_tracks || []) { const k = toBlock(g); if (k) bgms.push(k); }
@@ -3260,7 +3276,7 @@ function renderTl() {
   $(".tl-gutter.g-a1").classList.toggle("tl-2rows", rows > 1);
   au.innerHTML = blocks.map(({ b, r, row }) => {
     const a = assetById(b.id), on = t.sel && t.sel.type === "bgm" && t.sel.uid === b.uid, loop = tlBgmLoop(b);
-    return `<div class="tl-bgm ${on ? "on" : ""}" data-uid="${b.uid}" style="left:${r.start * zoom}px;width:${Math.max(30, (r.end - r.start) * zoom)}px;top:${rows > 1 && row ? 44 : 6}px" title="${esc(a.description || "配乐")} · ${fmtT(r.end - r.start)}${loop ? " · 循环" : ""} · 拖动改位置，拉边缘改播放时段">
+    return `<div class="tl-bgm ${on ? "on" : ""}" data-uid="${b.uid}" style="left:${r.start * zoom}px;width:${Math.max(30, (r.end - r.start) * zoom)}px;top:${rows > 1 && row ? 44 : 6}px" title="${esc(a.description || "配乐")} · ${fmtT(r.end - r.start)}${loop ? " · 循环" : ""}${b.fi > 0 ? " · 淡入" + b.fi + "s" : ""}${b.fo > 0 ? " · 淡出" + b.fo + "s" : ""} · 拖动改位置，拉边缘改播放时段">
       <i class="tl-th l" data-bside="start"></i>
       <span class="nm">🎵 ${esc(a.description || "配乐")}</span>
       <span class="dur">${loop ? "⟳ " : ""}${fmtT(r.end - r.start)}</span>
@@ -3304,14 +3320,20 @@ function renderTl() {
   tlSyncBgmVol();
   renderTlPlayhead();
 }
-/* 播放条上的配乐音量：作用于选中的配乐块（没选配乐时隐藏） */
+/* 播放条上的配乐音量与淡入淡出：作用于选中的配乐块（没选配乐时隐藏） */
 function tlSyncBgmVol() {
-  const el = $("#tl-bgmvol"), b = tlSelBgm();
+  const el = $("#tl-bgmvol"), fd = $("#tl-bgmfade"), b = tlSelBgm();
   el.classList.toggle("hidden", !b);
+  if (fd) fd.classList.toggle("hidden", !b);
   if (!b) return;
   const v = Math.round(b.vol * 100), r = el.querySelector("input");
   if (+r.value !== v) r.value = v;
   el.querySelector("span").textContent = v + "%";
+  // 正在输入的框不回写，免得打断键入
+  [["#tl-bgmfi", b.fi], ["#tl-bgmfo", b.fo]].forEach(([sel, val]) => {
+    const x = $(sel);
+    if (x && document.activeElement !== x) x.value = +(+val || 0).toFixed(1);
+  });
 }
 function renderTlPlayhead() {
   $("#tl-playhead").style.left = Math.max(0, Math.min(tlTotal(), state.tl.seek || 0)) * tlZoomPx() + "px";
@@ -3459,7 +3481,7 @@ function tlAddBgm(id, at) {
     }
     if (start > total - 0.5) start = 0;
   }
-  const blk = { uid: ++t.bgmSeq, id, start: +start.toFixed(2), end: +(start + len).toFixed(2), in: 0, vol: 1, fo: 1.5 };
+  const blk = { uid: ++t.bgmSeq, id, start: +start.toFixed(2), end: +(start + len).toFixed(2), in: 0, vol: 1, fi: 0, fo: 1.5 };
   t.bgms.push(blk);
   t.sel = { type: "bgm", uid: blk.uid };
   tlCommit();
@@ -3768,6 +3790,7 @@ function tlPayload() {
       if (b.in > 0) tr.in_sec = b.in;
       if (tlBgmLoop(b)) tr.loop = true;
       if (b.vol !== 1) tr.volume = r2(b.vol);
+      if (b.fi > 0) tr.fade_in_sec = r2(b.fi);
       if (b.fo > 0) tr.fade_out_sec = b.fo;
       return tr;
     }),
@@ -4163,6 +4186,19 @@ function initTl() {
     tlSyncBgmVol();
     tlSyncBar();
   };
+  // 所选配乐的淡入/淡出（播放条）：先入撤销栈再改值，一次修改只入一个撤销步
+  [["#tl-bgmfi", "fi"], ["#tl-bgmfo", "fo"]].forEach(([sel, k]) => {
+    const el = $(sel);
+    let was = null;
+    el.onfocus = () => { was = +el.value; };
+    el.oninput = () => {
+      const b = tlSelBgm();
+      if (!b) return;
+      if (was != null && +el.value !== was) { tlPushUndo(); was = null; }
+      b[k] = Math.max(0, Math.min(5, +el.value || 0));
+      tlSyncBar();
+    };
+  });
   // 转场弹层：外部按下 / 时间线滚动即关闭
   document.addEventListener("pointerdown", (e) => {
     if (state.tl.seamPop != null && !e.target.closest("#tl-seampop")) closeTlSeamPop();
@@ -4769,6 +4805,7 @@ function renderAssetDetail() {
             <button class="ad-ver" id="ad-prev" title="上一版"${vi <= 0 ? " disabled" : ""}>‹</button>
             第 ${vi + 1}/${vers.length} 版
             <button class="ad-ver" id="ad-next" title="下一版"${vi >= vers.length - 1 ? " disabled" : ""}>›</button></span>` : ""}</div>
+        <div class="ad-prompt" title="这张图的生成提示词">${spec.style ? `<span class="ad-style" title="${esc(spec.style)}">@全局风格</span>` : ""}${esc(a.prompt || a.description || "（无提示词）")}</div>
         <div class="ad-media"><img src="${url}" />
           ${st.gen ? `<div class="ad-genmask"><span id="ad-gen-stage">${esc(st.gen.stage)}</span></div>` : ""}
           <div class="ad-media-ops">

@@ -43,7 +43,8 @@ async def lifespan(app: FastAPI):
     init_db()
     recover_stale_sessions()
     if ffmpeg.find_cjk_font() is None:
-        log.warning("未找到 CJK 字体：字幕烧录将在合成末段失败，请安装 Noto Sans CJK / 文泉驿")
+        log.warning("未找到中文字体：带字幕的合成会在字幕烧录一步失败。Windows 请确认系统字体目录下有微软雅黑/黑体，"
+                    "macOS/Linux 请安装 PingFang / Noto Sans CJK / 文泉驿，或用环境变量 CJK_FONT 指定字体文件路径")
     await engine.start()
     yield
     await engine.stop()

@@ -27,15 +27,16 @@ log = logging.getLogger("bv.workers")
 
 # 通用纪律：所有 Worker 共享（角色 prompt 之后拼接）
 WORKER_DISCIPLINE = """# 纪律（防故事/角色偏移）
-- 故事圣经（canon 逐字块）是故事与角色的唯一事实源：创作必须承接已确认的章节/节拍/设定，禁止另起炉灶。
+- 故事圣经（canon 逐字块）是故事与角色的唯一事实源：创作必须承接已确认的章节/剧本镜头/设定，禁止另起炉灶。
 - 角色外观/风格一律逐字引用 canon 与身份锁，禁止转述、改写或"优化"设定；提示词中的身份锁块原样保留。
 - 工件快照是 DB 实时事实：ID 引用一律用快照中的完整值，不要凭空编造或凭记忆补全。
-- 逐字保留未涉及章节/节拍：唯一复制源是快照全文或 pipeline_get 原文；canon 逐字块是压缩投影，禁止从它复制正文当逐字源。
+- 逐字保留未涉及章节/剧本镜头：唯一复制源是快照全文或 pipeline_get 原文；canon 逐字块是压缩投影，禁止从它复制正文当逐字源。
 - 需要改动故事/角色设定，或产物草稿需用户确认时：结束任务并在 summary 中说明，由 Supervisor 与用户交互，不要自行确认。
 - 每步只执行一个工具调用；领域知识按需 load_skill，不要凭记忆猜模型参数。
 - 完成任务后用中文输出交接摘要（≤200字）：做了什么/产物 ID/待 Supervisor 处理的事项。不要输出过程流水账。"""
 
-# 角色定义：tools 为物理工具子集；model 为 models.yaml defaults 档位；skills 全文注入（一次性上下文无缓存负担）
+# 角色定义：tools 为物理工具子集；model 为 models.yaml defaults 档位；skills 全文注入（一次性上下文无缓存负担）；
+# skill_refs 为必读参考文件（L3）预注入
 WORKERS: dict[str, dict] = {
     "story-writer": {
         "title": "故事创作（S1 主题规划）",
@@ -57,24 +58,29 @@ WORKERS: dict[str, dict] = {
         "max_steps": 8,
     },
     "screenwriter": {
-        "title": "编剧（S2 剧本）",
-        "system": "你是专业编剧 Worker。剧本是用文字表达画面：只写看得见的动作和听得见的台词，"
-                  "不写抒情句、比喻和心理描写——写剧本不是写小说。三种任务："
-                  f"①故事转剧本：据已确认故事改编节拍（每拍 3-5 秒一个动作，一场多拍，不是一场一句话；"
-                  f"一场总时长≤{config.max_video_duration()} 秒（默认视频模型单次生成的最长时长），超长拆场；"
+        "title": "编剧（S2 剧本 · 镜头脚本）",
+        "system": "你是编剧 Worker，负责创作剧本：把已确认的故事改编成剧本，或在用户没有故事时据创作要点直接写剧本。"
+                  "片语的剧本是给普通用户看的镜头脚本，不是文学剧本或专业拍摄剧本：不写「内/外 日/夜」场头、淡入淡出、"
+                  "INSERT/CLOSE ON 等剧本排版与镜头术语，不标注景别运镜——镜头怎么拍由提示词师负责。"
+                  "剧本按场景分组（scene 写「地点 · 时间」的大白话，如「老屋客厅 · 黄昏」），每一镜写三样："
+                  "①时长 duration_sec（每镜 3-5 秒，最长 6 秒，一镜只做一件事——一个动作或一句话）；"
+                  "②画面 action（观众这一镜看得见的内容：谁在哪做什么、表情与动作的变化、关键环境细节，大白话写清楚）；"
+                  "③声音（有台词填 speaker/emotion/dialogue_or_narration：谁、什么语气、说了什么；"
+                  "有环境音/音效/配乐填 sound；没有就留空）。"
+                  f"一场多镜（至少 3 镜，不是一场只有一句话；一场总时长≤{config.max_video_duration()} 秒，超长拆场）；"
+                  "写剧本不是写小说：只写看得见的画面和听得见的声音，不写抒情句、比喻和心理描写；"
                   "每场先过场景四问：谁驱动、矛盾是什么、价值有什么变化、多长，没有冲突与变化的场合并或删除；"
-                  "冲突不等于吵架：人物想要什么、被什么挡住，行动→反应→新行动；"
                   "台词要有潜台词，不用对白交代剧情；砍支线保主线，动作优先于台词；长剧本分批落库；"
-                  "小说素材简报 novel=true 同铁则，保小说主线与名场面）；"
-                  "②剧本扩写/改稿：script_update 丰富节拍与台词（append 只传新拍；patch 只换指定位置的拍；"
-                  "未涉及节拍与 manifest 逐字保留）；"
-                  "③剧本直达：据 story-writer 已产的概要简报（synopsis=true）script_create 直接产完整剧本，"
-                  "概要与剧本由 Supervisor 一并确认。"
+                  "小说素材简报 novel=true 同铁则，保小说主线与名场面。"
+                  "三种任务：①故事转剧本：据已确认故事改编；"
+                  "②剧本直达：据 story-writer 已产的创作要点（概要简报 synopsis=true）script_create 直接产完整剧本，"
+                  "要点与剧本由 Supervisor 一并确认；"
+                  "③剧本扩写/改稿：script_update（append 只传新镜；patch 只换指定位置的镜；未涉及镜头与 manifest 逐字保留）。"
                   "产出草稿即结束任务（用户确认由 Supervisor 负责）。",
         "tools": ["script_create", "script_update", "pipeline_get", "asset_list", "load_skill"],
         "skills": ["screenwriting-craft"],
         "model": "reasoning_strong",
-        "max_steps": 16,     # 长剧本分批落库（每批 ≤30 拍：20 分钟约 10 批）后再走一轮自检修订，8 步不够
+        "max_steps": 16,     # 长剧本分批落库（每批 ≤30 镜：20 分钟约 10 批）后再走一轮自检修订，8 步不够
     },
     "asset-manager": {
         "title": "资产管理员（S3 全片色调卡/角色设定图/场景锚点 + 角色卡）",
@@ -102,8 +108,12 @@ WORKERS: dict[str, dict] = {
     },
     "storyboarder": {
         "title": "提示词师（S4 分镜提示词）",
-        "system": "你是提示词师 Worker，一次写成可直接生成的分镜提示词。两种入口：①剧本转分镜（主路径）：据剧本 beats 切镜；"
-                  "②小说转分镜（直达接力）：小说已经故事/剧本 Worker 改编为 beats，切镜时对照 canon 小说章节核对主线覆盖，漏名场面即交接补拍。"
+        "system": "你是提示词师 Worker，负责据剧本设计镜头：每一镜的景别、运镜、接缝与最终时长由你定，"
+                  "再按 HappyWan 标准一次写成可直接生成的分镜提示词。两种入口：①剧本转分镜（主路径）：据剧本镜头脚本切镜；"
+                  "②小说转分镜（直达接力）：小说已经故事/剧本 Worker 改编为剧本，切镜时对照 canon 小说章节核对主线覆盖，漏名场面即交接补拍。"
+                  "剧本是切镜的依据：剧本的每一镜（beat）已是默认切法与默认时长——一镜一件事；画面里含多个动作节拍时可再拆成两镜，"
+                  "节奏拖沓时可合并或调时长。剧本每镜的画面（action）与声音（台词 speaker/emotion、环境音音效 sound）"
+                  "是提示词内容的直接来源：画面写进主体/动作/环境，台词原话与语气、环境音与音效写进声音段，不另编剧情。"
                   "切镜（shot_size/camera/seam_to_next/beat_idx）：按段落类型定景别运镜（环境→大全景/全景，"
                   "进场→中远，对白→中近/特写，表情细节→大特写，动作→跟拍），一镜一个动作/信息点；"
                   "时长按场景类型（动作 0.5-2s/对白 3-6s/情绪 2-4s/环境 3-8s）。"
@@ -112,24 +122,34 @@ WORKERS: dict[str, dict] = {
                   "【主体】【动作事件】【镜头控制】【声音】四要素分段；i2v/chain 镜只写运动+运镜；"
                   "一镜一条运镜路径不镜内切镜；台词按约4.5字/秒核算，核算过程只写交接摘要严禁入提示词"
                   "（指令式写法与算式入提示词会被工具拦截）；排除项写排除什么+范围+保留什么；规格只放 duration/resolution；"
+                  "每镜定稿前套用已注入上下文的 happywan-prompt-recipes（官方写法模式库）："
+                  "有参考素材的镜头先写素材绑定句（编号+对象+采用属性+排除项）；运镜、光影、情绪表演按官方写法落到可见细节；"
+                  "声音按官方特殊字符书写——台词用「」且说话人与语气写在前、音效用{ }、语气与非语言发声用< >，不要字幕写「无字幕」；"
                   "style/characters 逐字复用 canon 身份锁、不在每镜重复外观；anchors 绑定设定图"
                   "（全片色调卡除外：它的色调说明由系统逐镜注入提示词，不进 anchors）；"
                   "角色固定音色（快照 voices）由系统在生成时自动附带：提示词照常写说话人名字与台词原话，不要为它写 @音频N，"
                   "只有逐镜 audio_refs（台词复刻/音效/BGM）才按数组顺序在提示词里写 @音频N。"
                   "镜头多时分批落库（每批不超过 20 镜）：首批 storyboard_create，后续传 append_to 续写到同一草稿；"
-                  "全部节拍覆盖后向用户展示并交接（确认由 Supervisor 负责）。",
+                  "剧本镜头全部覆盖后向用户展示并交接（确认由 Supervisor 负责）。",
         "tools": ["storyboard_create", "storyboard_update", "storyboard_get",
                   "pipeline_get", "asset_list", "asset_get", "load_skill"],
-        "skills": ["wan-video-prompting"],
+        "skills": ["wan-video-prompting", "happywan-prompt-recipes"],
+        # 必读参考（L3）由代码预注入，不靠 Worker 自己 load_skill：Worker 是一次性上下文、每步只出一个工具调用，
+        # 「按需加载」要占一步步数预算，实际上几乎不会发生——优化 Skill 曾因只进目录不进上下文，从未生效过
+        "skill_refs": ["wan-video-prompting/references/shot-grammar.md",
+                      "happywan-prompt-recipes/references/advanced-craft.md",
+                      "happywan-prompt-recipes/references/sound-craft.md",
+                      "happywan-prompt-recipes/references/editing-and-fixes.md"],
         "model": "reasoning",
         "max_steps": 14,
     },
     "gen-supervisor": {
         "title": "生成督导（S6 逐镜生成）",
         "system": "你是生成督导 Worker：逐镜 generate_video（动作连续接缝传 chain_from_shot_id，关键镜 candidates=2-3），"
-                  "归档即交接，由 Supervisor 派 reviewer 核查选片（生成/审查分离，你不裁决自己的产物）。"
-                  "核查不合格时先 load_skill wan-video-prompting，按 reviewer 的 suggestion 改写重生成"
-                  "（动作因果链/运镜起落幅/台词时长预算），禁止原参数重试。"
+                  "归档即交接，产物由用户预览定夺（生成/审查分离：审查发生在生成之前，你不自行核查产物）。"
+                  "只有在用户明确要求重做某镜时，先 load_skill wan-video-prompting，按用户要求"
+                  "（或用户要求做的检查结论）改写后重生成（动作因果链/运镜起落幅/台词时长预算），"
+                  "禁止原参数重试，更不要自行判定产物不行就重生成。"
                   "异步任务在途时结束交接（task_id 写入 summary），系统唤醒后 Supervisor 会再派你续跑。",
         "tools": ["generate_video", "task_status", "task_cancel", "fetch_video_frames",
                   "storyboard_get", "asset_list", "estimate_cost", "spawn_subagent", "load_skill"],
@@ -139,10 +159,11 @@ WORKERS: dict[str, dict] = {
     },
     "editor": {
         "title": "剪辑师（S8 剪辑合成）",
-        "system": "你是剪辑师 Worker：读 reviewer 的接缝裁决（storyboard_get 的 continuity_review，逐字引用不盲改接缝）"
-                  "与剧本场末转场意图（storyboard_get 的 scene_transitions，落到对应场界缝，裁决另有要求时从裁决）"
+        "system": "你是剪辑师 Worker：读分镜的接缝预设（storyboard_get 逐镜的 seam_to_next，接缝转场照预设落计划，不盲改；"
+                  "分镜带有用户要求产生的接缝检查结论（storyboard_get 的 continuity_review）时则从其结论）"
+                  "与剧本场末转场意图（storyboard_get 的 scene_transitions，落到对应场界缝）"
                   "→ edit_plan_create（逐缝转场/裁剪/字幕/调色/声音）→ compose_video 传 edit_plan_id 合成；"
-                  "合成后交接，由 Supervisor 派 reviewer 终检（S9 裁决归 reviewer）。",
+                  "合成后交接，成片由用户预览定夺（不自行核查成片，不重生成镜头）。",
         "tools": ["edit_plan_create", "compose_video", "fetch_video_frames",
                   "storyboard_get", "asset_list", "asset_get",
                   "task_status", "estimate_cost", "load_skill"],
@@ -151,15 +172,19 @@ WORKERS: dict[str, dict] = {
         "max_steps": 10,
     },
     "reviewer": {
-        "title": "审查官（闸口文稿审查 + S7 核查选片 + S9 终检）",
+        "title": "审查官（闸口文稿审查 + 生成前审查）",
         "system": "你是独立审查 Worker（生成/审查分离）：不共享创作上下文，只以 canon 逐字块 + 工件快照 + review-craft 量规为基准。"
-                  "三种任务：①闸口审查：brief/script/storyboard 草稿对照量规逐条审 → review_report"
+                  "两类任务：①闸口审查：brief/script/storyboard 草稿对照量规逐条审 → review_report"
                   "（硬伤 verdict=revise + hard_issues；润色建议进 soft_notes 不升级为硬伤）；"
-                  "②S7 核查选片：review_video 首中尾帧+定妆身份比对，多候选 select_shot_asset 选片（换产物后必须重核），"
-                  "review_continuity 逐缝裁决 cut/chain/bridge；③S9 终检：成片 review_video 看节奏/接缝/色调/声音 → review_report(final)。"
+                  "②生成前审查（生成视频之前把关）：review_asset 逐份看素材是否符合标准"
+                  "（角色设定图多视图且与身份锁一致、场景锚点图与剧本及色调卡一致、色调卡、音频样本规格），"
+                  "对照量规逐镜审提示词质量（可直接生成/身份锁/台词时长/canon 一致），"
+                  "裁决是否可以生成（go/no-go）→ review_report。"
+                  "审查不触发生成：结论只用于呈报用户或打回原 Worker 改稿/补素材，"
+                  "严禁因审查结论重生成视频或素材，重生成只能由用户明确要求。"
                   "你没有创作工具也不改工件：硬伤由 Supervisor 打回原 Worker 修订一轮。据实裁决，不吹毛求疵。",
-        "tools": ["review_report", "review_video", "review_continuity", "select_shot_asset",
-                  "fetch_video_frames", "pipeline_get", "storyboard_get", "asset_list", "asset_get", "load_skill"],
+        "tools": ["review_report", "review_asset",
+                  "pipeline_get", "storyboard_get", "asset_list", "asset_get", "load_skill"],
         "skills": ["review-craft", "long-video-consistency"],
         "model": "reasoning_strong",
         "max_steps": 14,
@@ -171,12 +196,12 @@ SUPERVISOR_TOOLS = [
     "dispatch_worker", "spawn_subagent",
     "task_status", "task_cancel", "asset_list", "asset_get", "voice_bind", "voice_design", "voice_pick",
     "estimate_cost", "load_skill", "pipeline_get", "storyboard_get",
-    "brief_confirm", "script_confirm", "storyboard_confirm",
+    "brief_confirm", "script_confirm", "storyboard_confirm", "select_shot_asset",
 ]
 
 # 工具参数实时上屏：正文写在工具参数里的长创作，参数分片边生成边推到前端，对应视图边写边看，
 # 不再等整段 JSON 生成完才第一次可见（长故事/长剧本/整份分镜要干等数分钟）：
-# - 故事分章 → 故事版；剧本节拍 → 剧本版；分镜提示词（shots[].prompt）→ 提示词页；
+# - 故事分章 → 故事版；剧本镜头 → 剧本版；分镜提示词（shots[].prompt）→ 提示词页；
 # - 素材生成提示词（generate_image 的 prompt）→ 素材面板。
 # 只列用户要盯着看的创作工具：逐镜生成（generate_video）参数短且成批，不上屏。
 # 注意：参数分片一经上屏，本次模型调用中断后不再自动重试（见 llm.chat）——与故事/剧本同一取舍。
@@ -209,24 +234,31 @@ STORY_CRITIQUE_PROMPT = (
     "全部达标：直接输出交接摘要。只允许这一轮修订，不要循环自检。"
 )
 SCRIPT_CRITIQUE_PROMPT = (
-    "[自检修订轮] 剧本草稿已落库。现在对照 screenwriting-craft 的自检清单逐条检查刚产出的草稿："
-    f"剧本密度（平均每拍≤6秒、一场至少3拍、一场总时长≤{config.max_video_duration()}秒、一拍最多一句台词一个说话人，没有一场一句话的空场）/"
+    "[自检修订轮] 剧本草稿已落库。现在对照 screenwriting-craft 的自检清单逐条检查刚产出的镜头脚本："
+    f"剧本密度（平均每镜≤6秒、一场至少3镜、一场总时长≤{config.max_video_duration()}秒、一镜最多一句台词一个说话人，没有一场只有一镜一句话的空场）/"
+    "格式是否面向普通用户（每镜写清画面与声音；scene 是「地点 · 时间」的大白话，没有「内/外 日/夜」场头、淡入淡出、"
+    "INSERT/CLOSE ON、景别运镜等剧本行话与镜头术语——镜头怎么拍归提示词阶段）/"
     "是否写成了小说（抒情句、比喻、心理描写代替画面动作的，改成看得见的动作与细节；用对白交代剧情的改成动作或删掉）/"
     "每场是否有冲突与价值变化（场景四问：谁驱动、矛盾是什么、价值怎么变、多长；没有冲突与变化的场合并或删除）/"
-    "每拍 scene 格式/action 与台词分离/单句台词≤15字/动作优先于台词/冲突密度与情绪曲线起伏/"
-    "manifest 与 canon 逐字一致/扩写时未涉及节拍是否逐字保留/无 AI 味表达（不由得/顿时/心中暗道）/无来源章节等出处标注（剧本只写戏）。"
+    "画面与台词是否分离/声音是否写全（有台词的镜填了 speaker/emotion/dialogue_or_narration，有环境音音效的镜填了 sound）/"
+    "单句台词≤15字/动作优先于台词/冲突密度与情绪曲线起伏/"
+    "manifest 与 canon 逐字一致/扩写时未涉及镜头是否逐字保留/无 AI 味表达（不由得/顿时/心中暗道）/无来源章节等出处标注（剧本只写戏）。"
     "长剧本若还有未写的批次，先续写完再修订。"
-    "有硬伤：用 script_update 修订一次——只涉及部分位置用 mode=patch（idx/remove/beats，只重写涉及的拍），"
-    "整体重写才用 mode=replace（传全部节拍，未改动的逐字保留）；"
+    "有硬伤：用 script_update 修订一次——只涉及部分位置用 mode=patch（idx/remove/beats，只重写涉及的镜），"
+    "整体重写才用 mode=replace（传全部镜头，未改动的逐字保留）；"
     "全部达标：直接输出交接摘要。只允许这一轮修订，不要循环自检。"
 )
 STORYBOARD_CRITIQUE_PROMPT = (
-    "[自检修订轮] 分镜提示词已落库。现在对照 wan-video-prompting 的落库自检清单逐条检查刚产出的提示词："
+    "[自检修订轮] 分镜提示词已落库。现在对照 wan-video-prompting 的落库自检清单，以及 happywan-prompt-recipes 的"
+    "通用写法规则与常见问题 12 条（表情动作幅度、台词密度与语速、风格混杂、跨镜服装道具不一致、空间方位、动作衔接、群像难区分），"
+    "逐条检查刚产出的提示词："
     "每镜是否可直接提交视频模型（简单镜公式完整/复杂镜四要素分段/一镜一条运镜且有起落幅）/动作因果链与高难度动作是否降级/"
     "台词按约4.5字/秒是否装得进时长（核算只在交接摘要）/身份锁逐字不复述外观、参考素材绑定三态（沿用/调整/排除）简洁、"
-    "排除项写清排除什么与保留什么/"
-    "景别运镜与节拍类型匹配、相邻镜接缝状态连续（位置/视线/持物）/规格与核算算式没有混进提示词。"
-    "工具结果带 warning（分批未写完）时先用 storyboard_create(append_to=…) 续写完全部节拍再自检。"
+    "有参考素材的镜头是否写了素材绑定句/排除项写清排除什么与保留什么/"
+    "美学与风格是否落到可见特征（光源光线、色彩、构图氛围），不堆空泛画质词/"
+    "声音写法是否规范：台词用「」且说话人与语气在前、音效用{ }，无字幕等排除项明确/"
+    "景别运镜与镜头内容类型匹配、相邻镜接缝状态连续（位置/视线/持物/道具）/规格与核算算式没有混进提示词。"
+    "工具结果带 warning（分批未写完）时先用 storyboard_create(append_to=…) 续写覆盖全部剧本镜头再自检。"
     "有硬伤：用 storyboard_update 修订一次（只改有问题的镜头，未涉及的逐字保留）；"
     "全部达标：直接输出交接摘要（附总镜数与总预估）。只允许这一轮修订，不要循环自检。"
 )
@@ -307,8 +339,15 @@ def build_messages(db, project, role: str, task: str) -> list[dict]:
     for name in spec["skills"]:
         try:
             system += f"\n\n# Skill: {name}\n{skills.load(name)}"
-        except KeyError:
-            pass  # Skill 尚未创建时降级为目录（load_skill 按需）
+        except KeyError as e:
+            # Skill 被停用/缺失时降级为目录（不阻断派发），但必须留痕：静默缺失会让产物质量无声下降
+            log.warning("Worker %s 绑定的 Skill %s 未注入上下文：%s", role, name, e)
+    for ref in spec.get("skill_refs", ()):  # 必读参考全文预注入（按需 load_skill 在 Worker 里实际不会发生）
+        name, _, rel = ref.partition("/")
+        try:
+            system += f"\n\n# Skill 参考: {name}/{rel}\n{skills.load(name, ref=rel)}"
+        except KeyError as e:
+            log.warning("Worker %s 必读的 Skill 参考 %s 未注入上下文：%s", role, ref, e)
     system += "\n\n# 其他可用 Skills（load_skill 加载）\n" + skills.summary()
     parts = []
     canon_block = canon.build_block(db, project)

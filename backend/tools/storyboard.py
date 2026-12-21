@@ -200,7 +200,7 @@ async def storyboard_update(ctx, args):
 
 
 async def select_shot_asset(ctx, args):
-    """批量候选选片：切换镜头产物。旧核查随之失效，必须重新 review（防级联失败）。"""
+    """批量候选选片：切换镜头产物。旧的检查结论随之作废（不自动重新检查）。"""
     shot = ctx.db.get(Shot, args["shot_id"])
     if shot is None:
         return {"error": f"镜头不存在: {args['shot_id']}"}
@@ -212,10 +212,10 @@ async def select_shot_asset(ctx, args):
         return {"error": "候选素材不存在或不是本项目视频"}
     shot.chosen_asset_id = a.id
     shot.status = "done"
-    shot.last_review_json = "{}"  # 换产物后旧核查作废，compose 闸门会要求重新核查
+    shot.last_review_json = "{}"  # 换产物后旧的检查结论作废（合成闸门只拦 pass=false，不要求重新检查）
     ctx.db.flush()
     return {"ok": True, "shot_id": shot.id, "chosen_asset_id": a.id,
-            "note": "已切换产物，旧核查失效：需重新 review_video 通过后才能合成。"}
+            "note": "已切换产物，旧的检查结论作废（不自动重新检查）；是否重做该镜由用户决定。"}
 
 
 def confirm_storyboard(db, project, storyboard_id: str, source: str = "user") -> dict:
@@ -289,8 +289,8 @@ def _scene_transitions(ctx, shots) -> list:
 
 
 def _coverage_note(ctx, shots) -> str:
-    """分批落库的完成度（确定性检查，防首批写完就交接）：带 beat_idx 的分镜，最后一个已覆盖节拍之后
-    还有剧本节拍没有镜头 = 还有批次没写。不带 beat_idx 的分镜（直接模式/旧数据）不判。"""
+    """分批落库的完成度（确定性检查，防首批写完就交接）：带 beat_idx 的分镜，最后一个已覆盖的剧本镜头之后
+    还有剧本镜头没有分镜 = 还有批次没写。不带 beat_idx 的分镜（直接模式/旧数据）不判。"""
     covered = []
     for sh in shots:
         bi = jload(sh.params_json).get("beat_idx")
@@ -306,8 +306,8 @@ def _coverage_note(ctx, shots) -> str:
     missing = [i for i in range(max(covered) + 1, n)]
     if not missing:
         return ""
-    return (f"尚未写完：剧本共 {n} 拍，镜头只覆盖到第 {max(covered)} 拍（其后还有 {len(missing)} 拍没有镜头）；"
-            f"请继续用 storyboard_create(append_to=\"{shots[0].storyboard_id}\") 续写后续镜头，覆盖全部节拍后再交接。")
+    return (f"尚未写完：剧本共 {n} 镜，镜头只覆盖到剧本第 {max(covered)} 镜（其后还有 {len(missing)} 镜没有分镜）；"
+            f"请继续用 storyboard_create(append_to=\"{shots[0].storyboard_id}\") 续写后续镜头，覆盖全部剧本镜头后再交接。")
 
 
 registry.register(
@@ -337,7 +337,7 @@ registry.register(
             "refs": {"type": "array", "items": {"type": "string"}, "description": "参考素材 asset_id"},
             "audio_refs": {"type": "array", "items": {"type": "string"},
                            "description": "音频参考 asset_id（配音/BGM/音效，须本项目音频素材）"},
-            "beat_idx": {"type": "integer", "description": "关联剧本节拍 idx"},
+            "beat_idx": {"type": "integer", "description": "对应的剧本镜头序号（script beats 的下标，从 0 起；剧本一镜拆成多个分镜时填同一个）"},
             "shot_size": {"type": "string", "description": "景别：远/全/中/近/特"},
             "camera": {"type": "string", "description": "运镜：固定/推/拉/摇/移/跟"},
             "seam_to_next": {"type": "string", "enum": ["cut", "chain", "bridge", "match"],
@@ -362,7 +362,7 @@ registry.register(
     storyboard_update,
 )
 registry.register(
-    "select_shot_asset", "批量候选选片：为镜头切换已选产物（旧核查失效，需重新 review_video）。",
+    "select_shot_asset", "批量候选选片：为镜头切换已选产物（旧的检查结论作废，不自动重新检查）。",
     {"type": "object", "properties": {
         "shot_id": {"type": "string"}, "asset_id": {"type": "string"},
     }, "required": ["shot_id", "asset_id"]},

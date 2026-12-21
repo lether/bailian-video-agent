@@ -52,6 +52,7 @@ MAX_SAME_FAILURES = 3                                      # 同一工具+同一
 MAX_CANDIDATES = 3                                        # 单次生成批量候选上限（选片用）
 SUBMIT_RETRY = 5                                          # 提交退避重试上限
 DOWNLOAD_RETRY = 3
+ENGINE_SUBMIT_CONCURRENCY = int(os.getenv("BV_ENGINE_CONCURRENCY", "4"))  # 任务引擎并发提交上限：一批素材同时出图时不打爆平台限流
 TASK_TIMEOUT_SEC = 30 * 60                                # 生成任务超时
 # 单次模型调用硬超时（看门狗）：流挂死（字节 trickle 不触发读超时）也能强制中断，防对话框无限卡顿
 LLM_CALL_DEADLINE_SEC = int(os.getenv("BV_LLM_CALL_DEADLINE_SEC", "600"))

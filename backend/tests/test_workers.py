@@ -17,14 +17,15 @@ from backend.tools import registry
 
 
 def _setup_compose_gate(db, project, asset_id: str) -> Storyboard:
-    """confirmed 分镜 + 已选片但未核查的镜头：compose force 触发 review_override 闸口。"""
+    """confirmed 分镜 + 已选片且检查结论为不合格的镜头：compose force 触发 review_override 闸口。"""
     sb = Storyboard(project_id=project.id, version=1, status="confirmed")
     db.add(sb)
     db.flush()
     db.add(Asset(id=asset_id, project_id=project.id, kind="video",
                  source="generated", path="/nonexistent.mp4"))
     db.add(Shot(storyboard_id=sb.id, idx=0, prompt="测试镜头",
-                chosen_asset_id=asset_id, status="done"))
+                chosen_asset_id=asset_id, status="done",
+                last_review_json=jdump({"pass": False, "issues": ["身份漂移"]})))
     db.flush()
     return sb
 
@@ -113,7 +114,7 @@ async def test_worker_gate_resume_approved(db, project, session, monkeypatch):
     last = r["artifacts"][-1]
     assert last["tool"] == "compose_video" and "rejected" not in last
     # 闸口已放行（dummy 素材 ffmpeg 失败是结构化错误，而非再次挂起）
-    assert "核查闸门" not in str(last.get("error", ""))
+    assert "合成闸门" not in str(last.get("error", ""))
 
 
 async def test_loop_worker_suspend_resume_reentry(db, project, session, monkeypatch):
@@ -301,31 +302,28 @@ async def test_worker_interrupts_hung_llm(db, project, session, monkeypatch):
     guardrails.clear_stop(session.id)
 
 
-async def test_worker_stop_interrupts_hung_review(db, project, session, monkeypatch):
-    """工具内的模型调用（核查）挂起时点停止：Worker 即时让位，不记为工具错误。"""
+async def test_worker_stop_interrupts_hung_review(db, project, session, monkeypatch, tmp_path):
+    """工具内的模型调用（生成前素材审查）挂起时点停止：Worker 即时让位，不记为工具错误。"""
     from backend.tools import review
-    a = Asset(project_id=project.id, kind="video", source="generated", path="/nonexistent.mp4")
+    card = tmp_path / "card.jpg"
+    card.write_bytes(b"jpeg")
+    a = Asset(project_id=project.id, kind="image", source="generated", path=str(card))
     db.add(a)
     db.flush()
     entered = asyncio.Event()
 
-    async def frame(*args, **kw):
-        return "/nonexistent-frame.jpg"
-
-    monkeypatch.setattr(review.ffmpeg, "extract_edge_frame", frame)
-    monkeypatch.setattr(review.ffmpeg, "extract_frames", frame)
     monkeypatch.setattr(review, "_frame_content", lambda paths: [])
 
     async def fake_chat(messages, tools=None, on_token=None, **kw):
-        if tools:  # Worker 自己的模型调用（带工具面）：派发核查工具
-            return {"text": "", "tool_calls": [{"id": "rv1", "name": "review_video",
-                    "arguments": json.dumps({"asset_id": a.id, "requirement": "测试画面"})}],
+        if tools:  # Worker 自己的模型调用（带工具面）：派发生成前素材审查
+            return {"text": "", "tool_calls": [{"id": "ra1", "name": "review_asset",
+                    "arguments": json.dumps({"asset_id": a.id, "requirement": "主角：齐肩黑发"})}],
                     "usage": {}}
-        entered.set()         # 核查工具内的视觉模型调用：挂起
+        entered.set()         # 审查工具内的视觉模型调用：挂起
         await asyncio.sleep(30)
 
     monkeypatch.setattr(llm, "chat", fake_chat)
-    task = asyncio.ensure_future(workers.run_worker(db, session, project, "reviewer", "核查镜头"))
+    task = asyncio.ensure_future(workers.run_worker(db, session, project, "reviewer", "生成前审查素材"))
     await asyncio.wait_for(entered.wait(), 2)
     guardrails.request_stop(session.id)
     r = await asyncio.wait_for(task, 3)
@@ -664,12 +662,59 @@ async def test_storyboarder_one_pass_critique_round(db, project, session, monkey
     r = await workers.run_worker(db, session, project, "storyboarder", "S4 据剧本切镜")
     assert r["summary"] == "分镜提示词完成，交接"
     assert "prompt_optimize" not in workers.WORKERS["storyboarder"]["tools"]
-    assert workers.WORKERS["storyboarder"]["skills"] == ["wan-video-prompting"]
+    assert workers.WORKERS["storyboarder"]["skills"] == ["wan-video-prompting", "happywan-prompt-recipes"]
     assert workers._CRITIQUE_RULES["storyboarder"][2] is workers.STORYBOARD_CRITIQUE_PROMPT
     assert seen_last_user[1].startswith("[自检修订轮]")
     assert "[系统检测] 尚未写完" in seen_last_user[1]         # 首批只覆盖 1/3 拍：续写提示随自检下达
     assert seen_last_user[2].startswith("[自检修订轮]")      # 修订后不重复注入
     assert [a["tool"] for a in r["artifacts"]] == ["storyboard_create", "storyboard_update"]
+
+
+def test_storyboarder_context_carries_optimization_skill(db, project):
+    """提示词师上下文必须自带提示词优化模式库：happywan-prompt-recipes 全文 + 写提示词必读的参考文件由代码预注入。
+    只把 Skill 放进「其他可用 Skills」目录、指望 Worker 自己 load_skill 是不成立的——Worker 每步只出一个工具调用，
+    按需加载要占一步步数预算，记录里几乎从不发生（优化 Skill 曾因此从未进入提示词师上下文）。"""
+    from backend.harness import skills
+
+    system = workers.build_messages(db, project, "storyboarder", "S4 据剧本切镜")[0]["content"]
+    assert "# Skill: wan-video-prompting\n" in system
+    assert "# Skill: happywan-prompt-recipes\n" in system            # 全文注入，不只是目录里的一行摘要
+    for needle in ("官方两条公式", "参考图片怎么用", "参考音频怎么用", "通用写法规则", "优化工作流"):
+        assert needle in system, needle
+    for ref in ("wan-video-prompting/references/shot-grammar.md",
+                "happywan-prompt-recipes/references/advanced-craft.md",
+                "happywan-prompt-recipes/references/sound-craft.md",
+                "happywan-prompt-recipes/references/editing-and-fixes.md"):
+        assert f"# Skill 参考: {ref}\n" in system, ref
+    assert "复合运镜" in system and "特殊字符区分声音类型" in system and "常见问题 12 条" in system
+    # 优化 Skill 是提示词师的依赖，按内置工艺库保护（不能从技能面板删除）；自检修订轮同样对照它的规则
+    meta = {s["name"]: s for s in skills.list_skills()}["happywan-prompt-recipes"]
+    assert meta["custom"] is False
+    assert "happywan-prompt-recipes" in workers.STORYBOARD_CRITIQUE_PROMPT
+    # 只给提示词师：其他角色的上下文不连带注入（Skill 目录里可见一行摘要）
+    for role in ("story-writer", "screenwriter", "asset-manager", "gen-supervisor", "reviewer", "editor"):
+        other = workers.build_messages(db, project, role, "x")[0]["content"]
+        assert "# Skill: happywan-prompt-recipes" not in other and "# Skill 参考" not in other, role
+
+
+def test_worker_context_degrades_when_skill_unavailable(db, project, monkeypatch, caplog):
+    """绑定的 Skill/必读参考不可用（被停用或缺失）时降级为目录、不阻断派发，但必须留日志：
+    静默缺失会让产物质量无声下降（优化 Skill 此前就是无声缺失）。"""
+    from backend.harness import skills
+
+    real_load = skills.load
+
+    def load_without_recipes(name, ref=None):
+        if name == "happywan-prompt-recipes":
+            raise KeyError("Skill 已停用: happywan-prompt-recipes")
+        return real_load(name, ref)
+
+    monkeypatch.setattr(skills, "load", load_without_recipes)
+    with caplog.at_level("WARNING", logger="bv.workers"):
+        system = workers.build_messages(db, project, "storyboarder", "S4 据剧本切镜")[0]["content"]
+    assert "# Skill: wan-video-prompting\n" in system           # 其余 Skill 照常注入
+    assert "# Skill: happywan-prompt-recipes" not in system     # 缺失的不阻断
+    assert "happywan-prompt-recipes" in caplog.text             # 但留痕
 
 
 async def test_screenwriter_critique_patch_dense(db, project, session, monkeypatch):
@@ -801,15 +846,22 @@ def test_snapshot_prologue_mirrors_ui(db, project):
 
 
 def test_reviewer_separation():
-    """生成/审查分离：裁决工具只在 reviewer；生成督导/剪辑师不裁决自己的产物；审查官无创作工具。"""
+    """生成/审查分离：审查官只做生成前审查（素材/提示词/可否生成），无创作工具、无生成触发；
+    生成督导/剪辑师不裁决；审查不触发生成（提示词契约）。"""
     rv = workers.WORKERS["reviewer"]
-    assert {"review_report", "review_video", "review_continuity", "select_shot_asset"} <= set(rv["tools"])
+    assert {"review_report", "review_asset"} <= set(rv["tools"])
+    # 生成后的产物由用户预览定夺：审查官不持有视频核查与选片裁决工具
+    assert not {"review_video", "review_continuity", "select_shot_asset"} & set(rv["tools"])
     assert not {"brief_create", "story_update", "script_create", "script_update",
-                "storyboard_create", "storyboard_update", "generate_video",
+                "storyboard_create", "storyboard_update", "generate_video", "generate_image",
                 "edit_plan_create", "compose_video"} & set(rv["tools"])
+    assert "审查不触发生成" in rv["system"] and "生成前审查" in rv["system"]
     assert "review-craft" in rv["skills"]
+    assert "select_shot_asset" in workers.SUPERVISOR_TOOLS
     for role in ("gen-supervisor", "editor"):
-        assert not {"review_video", "review_continuity", "select_shot_asset"} & set(workers.WORKERS[role]["tools"])
+        assert not {"review_video", "review_continuity", "select_shot_asset",
+                    "review_report", "review_asset"} & set(workers.WORKERS[role]["tools"])
+        assert "用户预览定夺" in workers.WORKERS[role]["system"]
 
 
 async def test_review_report_tool(db, project, session):

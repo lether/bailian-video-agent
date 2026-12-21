@@ -90,7 +90,7 @@ async def test_create_quality_gates(db, session, project):
             "【镜头控制】中景固定机位，起幅拍窗台全貌，落幅停在猫脸。【声音】只留窗外风声，无配乐。")
     r = await registry.dispatch(db, session, _call("storyboard_create", {
         "shots": [{"prompt": good, "duration": 4, "beat_idx": i} for i in range(3)]}))
-    assert "storyboard_id" in r and "warning" not in r, r       # 覆盖全部 3 拍：无需续写
+    assert "storyboard_id" in r and "warning" not in r, r       # 覆盖全部 3 镜：无需续写
     shot = db.get(Shot, r["shots"][0]["shot_id"])
     assert shot.prompt == good                                  # 提示词原样落库，无需再优化
     await registry.dispatch(db, session, _call("storyboard_confirm", {"storyboard_id": r["storyboard_id"]}))
@@ -114,7 +114,7 @@ async def test_update_quality_gate_before_write(db, session, project):
 
 
 async def test_append_to_continues_draft(db, session, project):
-    """分批落库：首批未覆盖全部节拍 → warning 提示续写；append_to 续写并入同一草稿
+    """分批落库：首批未覆盖全部镜头 → warning 提示续写；append_to 续写并入同一草稿
     （idx 续排、总预估按整份重算）；已确认的分镜不可续写；不带 beat_idx（直接模式）不判。"""
     bid = await _brief(db, session)
     await _script(db, session, bid)
@@ -242,6 +242,25 @@ async def test_stage_of_progression(db, session, project):
     db.flush()
     assert pipeline.stage_of(db, project)["stage"] == "S4"      # 分镜已建但无 anchors
     assert "产线阶段: S4" in progress.render(db, project, session)
+
+
+async def test_stage_all_shots_done_goes_to_edit(db, session, project):
+    """镜头全部生成后直接进 S8 剪辑：没有生成后的核查阶段，产物由用户预览定夺。"""
+    bid = await _brief(db, session)
+    await _script(db, session, bid)
+    db.add(Asset(project_id=project.id, kind="image", source="generated", path="/tmp/tone.png",
+                 meta_json=jdump({"tone_card": True, "tone_note": "暖黄色调"})))
+    db.add(Asset(id="anchor-1", project_id=project.id, kind="image", source="generated",
+                 path="/tmp/anchor.png"))
+    db.flush()
+    sb = await _sb(db, session, anchors=["anchor-1"])
+    for s in db.scalars(select(Shot).where(Shot.storyboard_id == sb["storyboard_id"])).all():
+        s.status = "done"          # 生成完成且未检查：不自动核查，也不拦后续剪辑
+        s.chosen_asset_id = f"v{s.idx}"
+    db.flush()
+    st = pipeline.stage_of(db, project)
+    assert st["stage"] == "S8" and "edit_plan_create" in st["next"]
+    assert "review" not in st["next"]
 
 
 async def test_stage_mode_field(db, session, project):
@@ -412,6 +431,101 @@ async def test_asset_detail_workspace_rest(db, session, project):
     assert client.delete("/api/assets/a-ed").status_code == 404
 
 
+async def test_asset_workbench_generate_rest(db, session, project):
+    """素材工作台直接生成：本界面改描述出图（不经对话）——任务挂在当前会话、留存被编辑素材（版本链）与卡片类型；
+    请求号幂等：同一次点击重发不重复建任务，再点一次出新图；预算超限 402，确认后 force 放行。"""
+    from fastapi.testclient import TestClient
+    from backend.app import app
+    from backend.models import Task
+
+    mid = config.default_model("image")
+    db.add(Asset(id="a-sheet", project_id=project.id, kind="image", source="generated", path="/nonexistent.png",
+                 description="阿满的定妆照", tags_json=jdump(["角色"]),
+                 meta_json=jdump({"sheet": True, "character": "阿满"})))
+    db.commit()                                   # REST 另开连接，先提交可见
+    client = TestClient(app)
+    url, body = "/api/assets/a-sheet/generate", {
+        "prompt": "阿满的定妆照，红色围巾", "model": mid, "size": "1024x1024",
+        "request_id": "r1", "session_id": session.id}
+    r = client.post(url, json=body)
+    assert r.status_code == 200, r.text
+    tid = r.json()["task_id"]
+    db.expire_all()
+    t = db.get(Task, tid)
+    p = jload(t.params_json)
+    assert t.kind == "image" and t.session_id == session.id and t.model_id == mid
+    assert p["parent_asset_id"] == "a-sheet" and p["origin"] == "workbench" and p["sheet"] is True
+    assert p["description"] == "阿满的定妆照" and p["parameters"]["size"] == "1024*1024"
+    assert p["raw_prompt"] == "阿满的定妆照，红色围巾"   # 用户原描述单独留存（工作台输入框回填，不含追加的版式）
+    assert p["prompt"].startswith("阿满的定妆照，红色围巾") and "配色色板" in p["prompt"]   # 角色设定图版式照常追加
+    # 请求号幂等：同一次点击重发不重复建任务；再点一次（新请求号）才出新图
+    assert client.post(url, json=body).json()["deduplicated"] is True
+    assert client.post(url, json={**body, "request_id": "r2"}).json()["task_id"] != tid
+    db.commit()
+    assert len(db.scalars(select(Task).where(Task.project_id == project.id)).all()) == 2
+    # 全片色调卡改一版仍是色调卡（色调说明留存）
+    db.add(Asset(id="a-tone", project_id=project.id, kind="image", source="generated", path="/nonexistent.png",
+                 meta_json=jdump({"tone_card": True})))
+    db.commit()
+    r = client.post("/api/assets/a-tone/generate", json={"prompt": "冷蓝色调，低饱和", "model": mid,
+                                                        "request_id": "t1", "session_id": session.id})
+    db.expire_all()
+    p = jload(db.get(Task, r.json()["task_id"]).params_json)
+    assert p["tone_card"] is True and p["tone_note"] == "冷蓝色调，低饱和" and p["parent_asset_id"] == "a-tone"
+    # 参数校验与预算闸门
+    assert client.post(url, json={**body, "request_id": "r3", "prompt": "  "}).status_code == 400
+    assert client.post(url, json={**body, "request_id": "r3", "session_id": "nope"}).status_code == 404
+    assert client.post("/api/assets/nope/generate", json=body).status_code == 404
+    project.budget_cents = config.estimate_image_cost_cents(mid, 1) - 1   # 预算不够这一次
+    db.commit()
+    r = client.post(url, json={**body, "request_id": "r3"})
+    assert r.status_code == 402 and "预算" in r.json()["detail"]
+    assert client.post(url, json={**body, "request_id": "r3", "force": True}).status_code == 200
+
+
+async def test_asset_workbench_version_archive(db, project, session, fake_provider, monkeypatch):
+    """工作台出的新版本归档：继承被编辑素材的标签与角色名（锚点不继承），素材列表透出 parent_asset_id；
+    终态只发进度事件，不唤醒 Agent 续跑产线（结果由工作台界面自己收口）。"""
+    import time
+    from fastapi.testclient import TestClient
+    from backend.app import app
+    from backend.engine.worker import TaskEngine
+    from backend.harness import loop
+    from backend.models import Task
+    from backend.tools.generation import generate_image
+    from backend.tools.registry import ToolContext
+
+    woken = []
+    monkeypatch.setattr(loop, "schedule_auto_wake", lambda sid, text: woken.append((sid, text)))
+    parent = Asset(project_id=project.id, kind="image", source="generated", path="/nonexistent.png",
+                   description="巷口的女人", tags_json=jdump(["角色", "锚点"]),
+                   meta_json=jdump({"sheet": True, "character": "女人"}))
+    db.add(parent)
+    db.flush()
+    r = await generate_image(ToolContext(db=db, project=project, session=session), {
+        "prompt": "巷口的女人，回头", "model": config.default_model("image"), "sheet": True,
+        "parent_asset_id": parent.id, "origin": "workbench", "request_id": "w1", "description": "巷口的女人"})
+    t = db.get(Task, r["task_id"])
+    engine = TaskEngine()
+    for _ in range(3):                            # 提交 → 轮询 → 下载归档
+        db.commit()
+        await engine.tick_once()
+        db.refresh(t)
+        if t.next_poll_at > time.time():
+            t.next_poll_at = 0
+            db.commit()
+    assert t.status == "ARCHIVED"
+    db.commit()
+    new = db.get(Asset, t.result_asset_id)
+    assert jload(new.tags_json) == ["角色"]      # 锚点是分镜里的显式绑定，不随版本继承
+    assert jload(new.meta_json).get("character") == "女人" and jload(new.meta_json).get("sheet") is True
+    assert new.description == "巷口的女人"
+    rows = TestClient(app).get(f"/api/projects/{project.id}/assets").json()
+    row = next(a for a in rows if a["id"] == new.id)
+    assert row["parent_asset_id"] == parent.id and row["prompt"].startswith("巷口的女人，回头")
+    assert woken == []                             # 工作台任务终态不唤醒 Agent
+
+
 async def test_storyboard_refs_merge_latest_task(db, session, project):
     """历史镜头 refs_json 只有建版旧绑定：分镜列表按每镜最新任务 refs 补齐（锚点/尾帧），去重保序。"""
     from fastapi.testclient import TestClient
@@ -489,7 +603,7 @@ async def test_subtitles_plan_and_compose(db, session, project, monkeypatch, fak
 
 
 async def test_ui_timeline_edit_and_compose(db, session, project, monkeypatch, fake_provider):
-    """剪辑 REST：重排/剪切/转场/字幕/BGM 保存 → 合成；未过检 409 → force 放行。"""
+    """剪辑 REST：重排/剪切/转场/字幕/BGM 保存 → 合成；检查结论为不合格的镜头 409 → 用户确认 force 放行。"""
     from pathlib import Path
     from fastapi.testclient import TestClient
     from backend.app import app
@@ -578,7 +692,7 @@ async def test_ui_timeline_edit_and_compose(db, session, project, monkeypatch, f
     r = client.post(f"/api/edit-plans/{r.json()['edit_plan_id']}/compose", json={})
     assert r.status_code == 200, r.text
     assert captured["kw"]["bgm_opts"]["end"] == 7.5
-    # 未过检 → 409；用户确认 force → 放行
+    # 检查结论为不合格 → 409；用户确认 force → 放行
     db.expire_all()
     shot0 = db.get(Shot, sb["shots"][0]["shot_id"])
     shot0.last_review_json = jdump({"pass": False})
@@ -588,6 +702,122 @@ async def test_ui_timeline_edit_and_compose(db, session, project, monkeypatch, f
     assert r.json()["detail"]["blocked_shots"] == [0]
     r = client.post(f"/api/edit-plans/{plan_id}/compose", json={"force": True})
     assert r.status_code == 200, r.text
+
+
+async def test_ui_edit_plan_free_clips(db, session, project, monkeypatch, fake_provider, tmp_path):
+    """剪辑台素材片段：上传/生成的任意视频作为独立片段与镜头片段混排（片段数不受镜头数限制，
+    轨道不再被镜头占满）；素材片段不参与合成闸门；素材被删后合成报错提示移除。"""
+    from pathlib import Path
+    from fastapi.testclient import TestClient
+    from backend.app import app
+
+    bid = await _brief(db, session)
+    await _script(db, session, bid)
+    sb = await _sb(db, session)
+    await _reviewed_shots(db, sb)
+    db.commit()
+    captured = {}
+
+    async def fake_dur(path):
+        return {"/tmp/fake_upload.mp4": 6.0, "/tmp/fake_clip.mp4": 4.0}.get(path, 0)
+
+    async def fake_concat_plan(clips, seams, out, **kw):
+        captured.update(clips=clips, seams=seams)
+        Path(out).parent.mkdir(parents=True, exist_ok=True)
+        Path(out).write_bytes(b"composed")
+        return str(out)
+
+    async def fake_probe(path):
+        return {"duration_sec": 10.0}
+
+    async def fake_burn(src, subs, out, **kw):
+        Path(out).write_bytes(b"subbed")
+        return str(out)
+
+    monkeypatch.setattr(ffmpeg, "probe_duration", fake_dur)
+    monkeypatch.setattr(ffmpeg, "concat_plan", fake_concat_plan)
+    monkeypatch.setattr(ffmpeg, "burn_subtitles", fake_burn)
+    monkeypatch.setattr(ffmpeg, "probe_info", fake_probe)
+    client = TestClient(app)
+    pid = project.id
+    up = Asset(project_id=pid, kind="video", source="uploaded", path="/tmp/fake_upload.mp4",
+               description="上传: 片头.mp4", meta_json=jdump({"duration_sec": 6.0}))
+    nod = Asset(project_id=pid, kind="video", source="uploaded", path="/tmp/fake_nodur.mp4")
+    au = Asset(project_id=pid, kind="audio", source="uploaded", path="/tmp/fake_bgm.mp3")
+    db.add_all([up, nod, au])
+    db.commit()
+    fk = "a:" + up.id
+    body = {"storyboard_id": sb["storyboard_id"], "order": [0, fk, 1], "excluded": [2],
+            "trims": [{"asset_id": up.id, "in_sec": 1.0, "out_sec": 5.0},
+                      {"shot_idx": 1, "in_sec": 0, "out_sec": 3.0}],
+            "seams": [{"after_idx": 0, "transition": "cut"},
+                      {"after_idx": 1, "transition": "xfade", "fade_sec": 0.5}]}
+
+    def post(**over):
+        return client.post(f"/api/projects/{pid}/edit-plan", json={**body, **over})
+
+    # 片段键校验：重复 / 不存在的素材 / 音频不能当视频片段 / 越界镜头 / 非法键 → 400
+    assert post(order=[0, fk, 0]).status_code == 400
+    assert post(order=[0, "a:nope"]).status_code == 400
+    assert post(order=[0, "a:" + au.id]).status_code == 400
+    assert post(order=[0, fk, 9]).status_code == 400
+    assert post(order=[0, "x:" + up.id]).status_code == 400
+    # trim 按片段键对齐：未入片的镜头 / 素材片段出点越界 → 400
+    assert post(trims=[{"shot_idx": 2, "in_sec": 0, "out_sec": 2}]).status_code == 400
+    assert post(trims=[{"asset_id": up.id, "in_sec": 0, "out_sec": 99}]).status_code == 400
+    # 读不到时长的素材片段（旧上传无时长元数据且探测失败）：算不出时间线 → 400
+    r = post(order=[0, "a:" + nod.id, 1], trims=[])
+    assert r.status_code == 400 and "读不到素材时长" in r.json()["detail"]
+    r = post()
+    assert r.status_code == 200, r.text
+    plan_id = r.json()["edit_plan_id"]
+    content = client.get(f"/api/projects/{pid}/edit-plan").json()["content"]
+    assert content["order"] == [0, fk, 1] and content["excluded"] == [2]   # 键原样落库（int / "a:<id>"）
+    assert any(t.get("asset_id") == up.id and t["out_sec"] == 5.0 for t in content["trims"])
+    # 合成：镜头片段 + 素材片段按 order 混排，trim 各自对齐（素材片段不设检查结论，直接放行）
+    r = client.post(f"/api/edit-plans/{plan_id}/compose", json={})
+    assert r.status_code == 200, r.text
+    assert r.json()["shots"] == 3 and "拼接 3 个片段" in r.json()["note"]
+    assert [c["path"] for c in captured["clips"]] == ["/tmp/fake_clip.mp4", "/tmp/fake_upload.mp4", "/tmp/fake_clip.mp4"]
+    assert captured["clips"][1] == {"path": "/tmp/fake_upload.mp4", "in_sec": 1.0, "out_sec": 5.0}
+    assert captured["clips"][0] == {"path": "/tmp/fake_clip.mp4", "in_sec": 0, "out_sec": None}
+    assert captured["clips"][2]["out_sec"] == 3.0
+    assert captured["seams"][1]["fade_sec"] == 0.5
+    # 只有素材片段入片（镜头全部移出）：即使镜头全部检查不合格也不触发闸门——素材片段不属于任何镜头
+    db.expire_all()
+    for s in sb["shots"]:
+        db.get(Shot, s["shot_id"]).last_review_json = jdump({"pass": False})
+    db.commit()
+    r = client.post(f"/api/projects/{pid}/edit-plan",
+                    json={"storyboard_id": sb["storyboard_id"], "order": [fk], "excluded": [0, 1, 2], "seams": []})
+    assert r.status_code == 200, r.text
+    only_plan = r.json()["edit_plan_id"]
+    r = client.post(f"/api/edit-plans/{only_plan}/compose", json={})
+    assert r.status_code == 200, r.text
+    assert len(captured["clips"]) == 1 and r.json()["shots"] == 1
+    # 素材片段的素材被删除：合成明确报错，提示回剪辑台移除
+    db.delete(db.get(Asset, up.id))
+    db.commit()
+    r = client.post(f"/api/edit-plans/{only_plan}/compose", json={})
+    assert r.status_code == 409, r.text
+    assert "素材片段" in r.json()["detail"]["error"]
+    # 旧上传缺时长元数据：素材列表懒补探测并回写（只补一次），剪辑台的素材片段/配乐依赖时长
+    old = tmp_path / "old.mp4"
+    old.write_bytes(b"old")
+    legacy = Asset(project_id=pid, kind="video", source="uploaded", path=str(old))
+    db.add(legacy)
+    db.commit()
+    probes = []
+
+    def fake_sync(path, timeout=60):
+        probes.append(path)
+        return {"duration_sec": 7.5, "width": 1280, "height": 720, "has_audio": True}
+
+    monkeypatch.setattr(ffmpeg, "probe_info_sync", fake_sync)
+    row = next(a for a in client.get(f"/api/projects/{pid}/assets").json() if a["id"] == legacy.id)
+    assert row["duration_sec"] == 7.5 and row["width"] == 1280
+    client.get(f"/api/projects/{pid}/assets")
+    assert probes == [str(old)]
 
 
 async def test_ui_edit_plan_effect_and_bgm_tracks(db, session, project, monkeypatch, fake_provider):
@@ -676,7 +906,10 @@ async def test_ui_edit_plan_effect_and_bgm_tracks(db, session, project, monkeypa
         {"path": "/tmp/bgm2.mp3", "start": 5, "end": None, "in": 0, "out": None, "loop": False,
          "volume": 1.5, "fade_in": 0, "fade_out": 0}]
     assert "BGM 混音 ×2" in r.json()["note"]
-    """剪辑台移出镜头：order 为镜头子集也能保存/合成；核查闸门只拦入片镜头。"""
+
+
+async def test_ui_edit_plan_subset(db, session, project, monkeypatch, fake_provider):
+    """剪辑台移出镜头：order 为镜头子集也能保存/合成；合成闸门只拦入片且检查不合格的镜头。"""
     from pathlib import Path
     from fastapi.testclient import TestClient
     from backend.app import app
@@ -710,7 +943,7 @@ async def test_ui_edit_plan_effect_and_bgm_tracks(db, session, project, monkeypa
     monkeypatch.setattr(ffmpeg, "burn_subtitles", fake_burn)
     client = TestClient(app)
     pid = project.id
-    # 镜1、镜2 未过检：镜1 移出成片后不再拦合成，入片的镜2 仍被闸门拦下
+    # 镜1、镜2 检查结论为不合格：镜1 移出成片后不再拦合成，入片的镜2 仍被闸门拦下
     db.expire_all()
     for i in (1, 2):
         db.get(Shot, sb["shots"][i]["shot_id"]).last_review_json = jdump({"pass": False})
@@ -734,7 +967,7 @@ async def test_ui_edit_plan_effect_and_bgm_tracks(db, session, project, monkeypa
     assert r.status_code == 200, r.text
     assert r.json()["shots"] == 2
     assert len(captured["clips"]) == 2 and len(captured["seams"]) == 1
-    # 只留已过检的镜0：未过检镜头全部移出后无需 force 即可合成（成片 4s，字幕随之收短）
+    # 只留镜0：检查不合格的镜头全部移出后无需 force 即可合成（成片 4s，字幕随之收短）
     r = client.post(f"/api/projects/{pid}/edit-plan",
                     json={**body, "order": [0], "excluded": [1, 2], "seams": [],
                           "subtitles": [{"start_sec": 0, "end_sec": 4, "text": "片尾"}]})
@@ -745,7 +978,7 @@ async def test_ui_edit_plan_effect_and_bgm_tracks(db, session, project, monkeypa
 
 
 async def test_ui_preview_compose(db, session, project, monkeypatch, fake_provider):
-    """合成前预览：快速低清不入库、不受核查闸门；定稿入库后预览文件清理。"""
+    """合成前预览：快速低清不入库、不受合成闸门；定稿入库后预览文件清理。"""
     from pathlib import Path
     from fastapi.testclient import TestClient
     from backend.app import app
@@ -754,7 +987,7 @@ async def test_ui_preview_compose(db, session, project, monkeypatch, fake_provid
     await _script(db, session, bid)
     sb = await _sb(db, session)
     await _reviewed_shots(db, sb)
-    # 一镜未过检：预览不受闸，定稿仍被拦
+    # 一镜检查结论为不合格：预览不受闸，定稿仍被拦
     shot0 = db.get(Shot, sb["shots"][0]["shot_id"])
     shot0.last_review_json = jdump({"pass": False})
     db.commit()
@@ -790,7 +1023,7 @@ async def test_ui_preview_compose(db, session, project, monkeypatch, fake_provid
     assert client.get(d["preview_url"]).status_code == 200
     preview_path = Path(captured["out"])
     assert preview_path.exists()
-    # 定稿仍受核查闸门；force 放行后预览文件被清理
+    # 定稿仍受合成闸门；force 放行后预览文件被清理
     assert client.post(f"/api/edit-plans/{plan_id}/compose", json={}).status_code == 409
     r = client.post(f"/api/edit-plans/{plan_id}/compose", json={"force": True})
     assert r.status_code == 200, r.text
@@ -1086,16 +1319,16 @@ async def test_storyboard_instruction_guard(db, session):
 # ---- 剧本扩写 / synopsis 直达 / 时长同步 ----
 
 async def test_script_update_expansion(db, session, project):
-    """剧本扩写：append 只传新拍，旧拍与 manifest 逐字保留；回草稿；replace 整体重写。"""
+    """剧本扩写：append 只传新镜，旧镜与 manifest 逐字保留；回草稿；replace 整体重写。"""
     bid = await _brief(db, session)
-    sid = await _script(db, session, bid)                      # confirmed，3拍×4s
+    sid = await _script(db, session, bid)                      # confirmed，3镜×4s
     r = await registry.dispatch(db, session, _call("script_update", {
         "script_id": sid, "mode": "append",
         "beats": [{"idx": 3, "scene": "外 夜 天台", "duration_sec": 5}]}))
     assert r["appended"] == 1 and r["beats"] == 4 and r["total_duration_sec"] == 17
     assert r["status"] == "draft"                              # 扩写回草稿待重新确认
     c = jload(db.get(Script, sid).content_json)
-    assert c["beats"][0]["scene"] == "场0"                     # 旧拍逐字保留
+    assert c["beats"][0]["scene"] == "场0"                     # 旧镜逐字保留
     assert c["manifest"]["characters"] == ["主角"]              # manifest 默认逐字保留
     r = await registry.dispatch(db, session, _call("script_update", {
         "script_id": sid, "mode": "replace",
@@ -1103,30 +1336,30 @@ async def test_script_update_expansion(db, session, project):
     assert r["beats"] == 1 and r["total_duration_sec"] == 6
     r = await registry.dispatch(db, session, _call("script_update", {
         "script_id": sid, "beats": []}))
-    assert "error" in r                                        # 空节拍拦截
+    assert "error" in r                                        # 空镜拦截
 
 
 async def test_script_density_floor_and_patch(db, session, project):
-    """剧本密度下限：过稀剧本（长拍、一场一句话）在工具结果里确定性提示并给出修法；
-    patch 局部拆拍只重写指定位置，未涉及节拍逐字保留；拆到达标后不再提示。"""
+    """剧本密度下限：过稀剧本（长镜、一场一句话）在工具结果里确定性提示并给出修法；
+    patch 局部拆镜只重写指定位置，未涉及镜头逐字保留；拆到达标后不再提示。"""
     bid = await _brief(db, session)
-    # 用户实测的病态形态：480 秒写成 40 拍 × 12 秒，每拍只有一句话
+    # 用户实测的病态形态：480 秒写成 40 镜 × 12 秒，每镜只有一句话
     sparse = [{"idx": i, "scene": "内 夜 卧室", "action": f"动作{i}", "duration_sec": 12} for i in range(40)]
     r = await registry.dispatch(db, session, _call("script_create", {"brief_id": bid, "beats": sparse}))
-    assert "剧本过稀" in r["warning"] and "40 拍 / 480 秒" in r["warning"] and "12.0 秒/拍" in r["warning"]
+    assert "剧本过稀" in r["warning"] and "40 镜 / 480 秒" in r["warning"] and "12.0 秒/镜" in r["warning"]
     assert "mode=patch" in r["warning"]                           # 提示里直接给出修法
     sid = r["script_id"]
-    # 第 3 拍（12 秒）拆成三拍 4 秒：idx 起替换 remove 拍，其余节拍不动
+    # 第 3 镜（12 秒）拆成三镜 4 秒：idx 起替换 remove 镜，其余镜头不动
     r = await registry.dispatch(db, session, _call("script_update", {
         "script_id": sid, "mode": "patch", "idx": 2, "remove": 1,
         "beats": [{"idx": 2, "scene": "内 夜 卧室", "action": f"细分{k}", "duration_sec": 4} for k in range(3)]}))
     assert r["patched"] == {"idx": 2, "removed": 1, "added": 3}
     assert r["beats"] == 42 and r["total_duration_sec"] == 480 and r["status"] == "draft"
-    assert "剧本过稀" in r["warning"]                             # 只拆一拍仍过稀，继续提示
+    assert "剧本过稀" in r["warning"]                             # 只拆一镜仍过稀，继续提示
     c = jload(db.get(Script, sid).content_json)
     assert [b["action"] for b in c["beats"][1:6]] == ["动作1", "细分0", "细分1", "细分2", "动作3"]
-    assert c["beats"][6:] == sparse[4:]                           # 未涉及节拍逐字保留
-    # 整体拆到位（80 拍 × 6 秒 = 密度下限；每 7 拍一场 = 42 秒 ≤ 场上限）：不再提示
+    assert c["beats"][6:] == sparse[4:]                           # 未涉及镜头逐字保留
+    # 整体拆到位（80 镜 × 6 秒 = 密度下限；每 7 镜一场 = 42 秒 ≤ 场上限）：不再提示
     dense = [{"idx": i, "scene": f"内 夜 卧室{i // 7}", "action": f"密{i}", "duration_sec": 6} for i in range(80)]
     r = await registry.dispatch(db, session, _call("script_update", {"script_id": sid, "beats": dense}))
     assert "warning" not in r and r["beats"] == 80
@@ -1138,7 +1371,7 @@ async def test_script_density_floor_and_patch(db, session, project):
             "beats": [{"idx": 0, "scene": "x", "duration_sec": 4}], **bad}))
         assert "patch 位置非法" in r["error"], bad
     assert jload(db.get(Script, sid).content_json) == before
-    # 纯插入（remove=0）：不替换任何拍
+    # 纯插入（remove=0）：不替换任何镜
     r = await registry.dispatch(db, session, _call("script_update", {
         "script_id": sid, "mode": "patch", "idx": 0, "remove": 0,
         "beats": [{"idx": 0, "scene": "序场", "duration_sec": 4}]}))
@@ -1148,22 +1381,22 @@ async def test_script_density_floor_and_patch(db, session, project):
 
 async def test_script_scene_structure_gate(db, session, project):
     """场次结构闸：一场总时长 ≤ 默认视频模型单次生成上限（HappyWan 45 秒），超长提示拆场；
-    一场不足 3 拍提示写细；只警告不拦截落库，拆场写细后不再提示。"""
+    一场不足 3 镜提示写细；只警告不拦截落库，拆场写细后不再提示。"""
     bid = await _brief(db, session)
     assert config.max_video_duration() == 45                  # 与注册表对齐：换模型只改 models.yaml
     r = await registry.dispatch(db, session, _call("script_create", {"brief_id": bid, "beats":
         [{"idx": i, "scene": "内 日 客厅", "action": "一个动作", "duration_sec": 5} for i in range(10)]   # 50 秒超长
-        + [{"idx": 10, "scene": "外 夜 天台", "action": "一个动作", "duration_sec": 4}]}))             # 只有 1 拍
+        + [{"idx": 10, "scene": "外 夜 天台", "action": "一个动作", "duration_sec": 4}]}))             # 只有 1 镜
     assert "超长场 1 个" in r["warning"] and "「内 日 客厅」50 秒" in r["warning"] and "45 秒" in r["warning"]
-    assert "过薄场 1 个" in r["warning"] and "「外 夜 天台」只有 1 拍" in r["warning"]
+    assert "过薄场 1 个" in r["warning"] and "「外 夜 天台」只有 1 镜" in r["warning"]
     assert "script_id" in r                                    # 只警告不拦截：草稿照常落库，自检轮按提示修订
-    # 拆场写细后达标：两场各 5 拍 × 5 秒 = 25 秒，一场 3 拍 × 4 秒 = 12 秒 → 不再提示
+    # 拆场写细后达标：两场各 5 镜 × 5 秒 = 25 秒，一场 3 镜 × 4 秒 = 12 秒 → 不再提示
     ok = ([{"scene": "内 日 客厅", "action": "一个动作", "duration_sec": 5}] * 5
           + [{"scene": "内 日 厨房", "action": "一个动作", "duration_sec": 5}] * 5
           + [{"scene": "外 夜 天台", "action": "一个动作", "duration_sec": 4}] * 3)
     r = await registry.dispatch(db, session, _call("script_update", {"script_id": r["script_id"], "beats": ok}))
     assert "warning" not in r and r["beats"] == 13 and r["total_duration_sec"] == 62
-    # 上限边界：一场恰好 45 秒（9 拍 × 5 秒）不提示
+    # 上限边界：一场恰好 45 秒（9 镜 × 5 秒）不提示
     r = await registry.dispatch(db, session, _call("script_update", {"script_id": r["script_id"],
         "beats": [{"scene": "内 日 客厅", "action": "一个动作", "duration_sec": 5}] * 9}))
     assert "warning" not in r
@@ -1185,7 +1418,7 @@ def test_screenwriting_visual_craft_contract():
 
 
 def test_script_density_contract():
-    """剧本密度口径多层一致：每拍 3-5 秒（上限 6 秒）、一场多拍（不是一场一句话）、一场总时长不超过
+    """剧本密度口径多层一致：每镜 3-5 秒（上限 6 秒）、一场多镜（不是一场一句话）、一场总时长不超过
     视频模型单次生成上限，写进工具描述 / 编剧提示词 / 自检轮 / Skill；工具层另有确定性检测兜底（不靠模型自觉）。"""
     from backend.harness import skills, workers
     from backend.tools import pipeline as pl
@@ -1193,7 +1426,7 @@ def test_script_density_contract():
     for text in (registry._TOOLS["script_create"]["description"],
                  workers.WORKERS["screenwriter"]["system"],
                  skills.load("screenwriting-craft")):
-        assert "3-5 秒" in text and "一场多拍" in text
+        assert "3-5 秒" in text and "一场多镜" in text
     assert "一场一句话" in skills.load("screenwriting-craft")     # 点名病态形态
     assert "剧本密度" in workers.SCRIPT_CRITIQUE_PROMPT
     assert "剧本密度" in skills.load("screenwriting-craft", ref="references/review-checklist.md")
@@ -1209,7 +1442,7 @@ def test_script_density_contract():
 
 
 def test_script_no_source_annotation_contract():
-    """剧本不写出处（用户裁定）：改编铁则与审查量规不再要求「标注来源章节」（旧口径会让每拍带上
+    """剧本不写出处（用户裁定）：改编铁则与审查量规不再要求「标注来源章节」（旧口径会让每镜带上
     「来源第一章」），工具描述 / 自检轮 / Skill / 审查量规四层一致改为明确禁止。"""
     from backend.harness import skills, workers
     registry._ensure_loaded()
@@ -1217,6 +1450,38 @@ def test_script_no_source_annotation_contract():
                  skills.load("screenwriting-craft"), skills.load("review-craft")):
         assert "标注来源章节" not in text and "来源章节" in text
     assert "来源第一章" in skills.load("screenwriting-craft")   # 点名要删掉的写法
+
+
+def test_script_shot_script_format_contract():
+    """剧本 = 镜头脚本（用户裁定：面向普通用户，不再像专业拍摄剧本；参考 Pixo 的镜头式组织但不照搬机位行）：
+    工具描述 / 编剧提示词 / Skill 三层统一为「按场景分组、逐镜写画面/声音/时长」，景别运镜归提示词阶段；
+    sound（环境音/音效/配乐）是每镜的正式字段；内联编辑白名单含 sound、不含旧稿的 shot_hints；
+    改稿提示词与自检轮同口径；审查量规不再卡「内/外 日/夜」场头。"""
+    from backend import app as appmod
+    from backend.harness import skills, workers
+    registry._ensure_loaded()
+    desc = registry._TOOLS["script_create"]["description"]
+    sys_prompt = workers.WORKERS["screenwriter"]["system"]
+    skill = skills.load("screenwriting-craft")
+    for text in (desc, sys_prompt, skill):
+        assert "镜头脚本" in text and "普通用户" in text
+        assert "内/外" in text and "sound" in text          # 不要专业剧本场头；声音是正式字段
+        assert "景别" in text and "运镜" in text           # 镜头术语明确归提示词阶段
+    assert "不写景别" in desc and "提示词师" in desc          # 分工写进工具描述
+    # 内联编辑白名单：sound 进、shot_hints 出（旧稿库内值原样保留，界面不再上屏）
+    assert "sound" in appmod._BEAT_TEXT_FIELDS and "shot_hints" not in appmod._BEAT_TEXT_FIELDS
+    assert "镜头脚本" in appmod._SCRIPT_FORMAT_RULE and "sound" in appmod._BEAT_REVISE_SYS
+    assert "sound" in appmod._SCENE_REVISE_SYS
+    assert "面向普通用户" in workers.SCRIPT_CRITIQUE_PROMPT   # 自检轮同口径
+    # 提示词师据剧本镜头设计景别运镜；剧本镜头是默认切法
+    sb = workers.WORKERS["storyboarder"]["system"]
+    assert "据剧本设计镜头" in sb and "剧本镜头" in sb and "sound" in sb
+    # 审查量规：格式红线改为面向普通用户；运镜词库已退出编剧 Skill
+    review = skills.load("review-craft")
+    assert "地点 · 时间" in review and "剧本行话" in review
+    checklist = skills.load("screenwriting-craft", ref="references/review-checklist.md")
+    assert "面向普通用户" in checklist and "sound" in checklist
+    assert "camera-hints" not in skill and "shot_hints" not in skill
 
 
 def test_storyboard_prompt_formula_contract():
@@ -1244,14 +1509,14 @@ async def test_script_batch_progress_note(db, session, project):
     bid = await _brief(db, session)                             # 简报 12 秒
     half = [{"idx": i, "scene": "内 夜 卧室", "action": f"动作{i}", "duration_sec": 3} for i in range(2)]   # 6 秒
     r = await registry.dispatch(db, session, _call("script_create", {"brief_id": bid, "beats": half}))
-    assert "尚未写完" in r["note"] and "2 拍共 6 秒" in r["note"] and "mode=append" in r["note"]
+    assert "尚未写完" in r["note"] and "2 镜共 6 秒" in r["note"] and "mode=append" in r["note"]
     r = await registry.dispatch(db, session, _call("script_update", {
         "script_id": r["script_id"], "mode": "append",
         "beats": [{"idx": i, "scene": "外 日 街道", "action": f"续{i}", "duration_sec": 3} for i in range(2)]}))
     assert "尚未写完" not in r["note"] and r["total_duration_sec"] == 12
     r = await registry.dispatch(db, session, _call("script_update", {
         "script_id": r["script_id"], "mode": "append",
-        "beats": [{"idx": 4, "scene": "外 日 街道", "action": "多出的一拍", "duration_sec": 3}]}))
+        "beats": [{"idx": 4, "scene": "外 日 街道", "action": "多出的一镜", "duration_sec": 3}]}))
     assert "超出简报" in r["note"]
 
 

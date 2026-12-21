@@ -1,7 +1,7 @@
 """长视频产线：模式判定 / 阶段推导 / 阶段硬闸门（Pre 钩子）。
 
-九阶段：S1 主题规划 → S2 剧本 → S3 资产准备 → S4 分镜提示词 → S5（已并入 S4：提示词落库即可生成）
-→ S6 逐镜生成 → S7 核查选片 → S8 剪辑 → S9 交付。
+阶段：S1 主题规划 → S2 剧本 → S3 资产准备 → S4 分镜提示词（S5 提示词优化已并入：提示词落库即可生成）
+→ S6 逐镜生成 → S8 剪辑 → S9 交付。审查一律在生成之前（分镜闸口），生成后不设核查阶段。
 长视频模式（brief 存在 / 分镜>=3 镜 / 总时长>15s）才启用阶段闸门；
 单镜直接生成路径不受影响。闸门返回结构化错误（missing_stage）供 LLM 自纠补阶段。
 """
@@ -85,7 +85,7 @@ def stage_of(db, project) -> dict:
                 "edit_plan": plan.id if plan else None}
 
     if composed is not None:
-        return st("S9", "交付", "对成片 review_video 终检并向用户交付（花费结算）")
+        return st("S9", "交付", "向用户交付成片预览并结算花费（成片由用户预览定夺）")
     if brief is None:
         return st("S1", "主题规划", "brief_create 产出创意简报并向用户确认")
     if brief.status != "confirmed":
@@ -102,7 +102,7 @@ def stage_of(db, project) -> dict:
             return st("S1", "主题规划", "直达简报待确认：brief_confirm")
         return st("S1", "主题规划", "向用户展示简报，获同意后 brief_confirm")
     if script is None:
-        return st("S2", "剧本生成", "script_create 按简报写场景节拍与资产清单")
+        return st("S2", "剧本生成", "script_create 把故事写成镜头脚本（逐镜画面/声音/时长）与角色·场景·道具清单")
     if script.status != "confirmed":
         if jload(script.content_json).get("stale"):
             # 故事改稿后剧本被同步回草稿：需按新故事修订，而不是原样重新确认
@@ -137,12 +137,8 @@ def stage_of(db, project) -> dict:
     pending = [s.idx for s in shots if s.status != "done"]
     if pending:
         return st("S6", "逐镜生成", f"生成镜头 {pending}（关键镜 candidates=2-3）")
-    unreviewed = [s.idx for s in shots if s.chosen_asset_id
-                  and jload(s.last_review_json, {}).get("pass") is not True]
-    if unreviewed:
-        return st("S7", "核查选片", f"review_video 核查镜头 {unreviewed}，多候选 select_shot_asset 选片")
     if plan is None:
-        return st("S8", "剪辑", "review_continuity 逐缝裁决后 edit_plan_create 产出剪辑计划")
+        return st("S8", "剪辑", "edit_plan_create 依据分镜接缝预设与剧本场末转场意图产出剪辑计划")
     return st("S8", "剪辑", "compose_video 传 edit_plan_id 执行剪辑计划合成成片")
 
 
@@ -167,7 +163,7 @@ def _stage_pre(ctx, name, args):
         if prospective_longform(db, ctx.project, args):
             script = latest_script(db, pid)
             if script is None:
-                return _err("S2", "长视频产线缺剧本：先 script_create 产出场景节拍与资产清单。")
+                return _err("S2", "长视频产线缺剧本：先 script_create 产出镜头脚本（逐镜画面/声音/时长）与资产清单。")
             if script.status != "confirmed":
                 return _err("S2", "剧本尚未获用户确认：展示后 script_confirm 再拆分镜。")
 
@@ -177,8 +173,8 @@ def _stage_pre(ctx, name, args):
         if sb is not None and (latest_brief(db, pid) is not None or _sb_is_longform(db, sb)):
             plan = db.scalars(select(EditPlan).where(EditPlan.storyboard_id == sb.id)).first()
             if plan is None:
-                return _err("S8", "长视频合成缺剪辑计划：先 review_continuity 裁决接缝，"
-                                  "再 edit_plan_create 产出逐缝转场/裁剪/调色/声音计划。")
+                return _err("S8", "长视频合成缺剪辑计划：先 edit_plan_create 依据分镜接缝预设（seam_to_next）"
+                                  "与剧本场末转场意图产出逐缝转场/裁剪/调色/声音计划。")
     return None
 
 

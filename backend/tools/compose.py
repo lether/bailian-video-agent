@@ -31,33 +31,46 @@ async def compose_video(ctx, args):
         return {"error": "预览需先保存剪辑计划（edit_plan_id）"}
 
     by_idx = {s.idx: s for s in shots}
-    # 入片镜头：剪辑计划 order 可为子集（剪辑台移出的镜头不参与合成/核查）；无计划 = 全部镜头
-    order = (jload(plan.content_json).get("order") if plan is not None else None) or list(by_idx)
-    if not order or len(set(order)) != len(order) or not set(order) <= set(by_idx):
-        return {"error": f"order 必须是镜头 idx 的非空子集: {order}"}
+    pc = jload(plan.content_json) if plan is not None else {}
+    # 入片片段：int = 镜头 idx（画面取选片，可为子集——剪辑台移出的镜头不参与合成/合成闸门）；
+    # "a:<asset_id>" = 素材片段（上传/生成的任意视频，不绑定镜头）。无计划 = 全部镜头按分镜序
+    order = pc.get("order") or list(by_idx)
+    if not order or len(set(order)) != len(order):
+        return {"error": "order 不能为空，且片段不得重复"}
     clips, missing, picked = [], [], []
-    for idx in order:
-        s = by_idx[idx]
-        a = ctx.db.get(Asset, s.chosen_asset_id) if s.chosen_asset_id else None
-        if a is None or a.kind != "video":
-            missing.append(s.idx)
-            continue
+    for key in order:
+        if isinstance(key, str) and key.startswith("a:"):
+            a = ctx.db.get(Asset, key[2:])
+            if a is None or a.project_id != ctx.project.id or a.kind != "video":
+                return {"error": f"时间线里的素材片段已被删除或不属于本项目，请回到剪辑台移除它: {key[2:]}"}
+            picked.append((key, None, a))
+        elif type(key) is int and key in by_idx:
+            s = by_idx[key]
+            a = ctx.db.get(Asset, s.chosen_asset_id) if s.chosen_asset_id else None
+            if a is None or a.kind != "video":
+                missing.append(s.idx)
+                continue
+            picked.append((key, s, a))
+        else:
+            return {"error": f"order 片段键非法（应为镜头 idx 或 a:<asset_id>）: {key}"}
         clips.append(a.path)
-        picked.append((s, a))
     if missing:
         return {"error": f"以下镜头尚无可用产物，请先生成: {missing}"}
 
-    # 核查闸门：未通过 review 的入片镜头不得混入成片（force 需用户确认豁免）；预览是草稿展示不受闸
-    unreviewed = [s.idx for s, _ in picked if jload(s.last_review_json, {}).get("pass") is not True]
-    if unreviewed and not ctx.confirm_override and not preview:
+    # 合成闸门：只有被检查明确判为不合格（pass=false）的入片镜头不得混入成片（force 需用户确认豁免）。
+    # 未检查的镜头不拦：审查发生在生成之前，产物由用户预览定夺，不强制生成后核查。预览是草稿展示不受闸。
+    # 素材片段是用户亲手放进时间线的素材，不属于任何镜头，不参与闸门
+    failed = [s.idx for _, s, _ in picked
+              if s is not None and jload(s.last_review_json, {}).get("pass") is False]
+    if failed and not ctx.confirm_override and not preview:
         if args.get("force"):
             raise ConfirmationRequired("review_override", {
-                "unreviewed_shots": unreviewed,
-                "message": "以下镜头未通过核查，强制合成需要用户确认。",
+                "unreviewed_shots": failed,
+                "message": "以下镜头的检查结论为不合格，强制合成需要用户确认。",
             })
-        return {"error": f"核查闸门：镜头 {unreviewed} 未通过 review_video 核查。"
-                         "请先核查、不合格则重生成；确需强制合成传 force=true（将触发用户确认）。",
-                "blocked_shots": unreviewed}
+        return {"error": f"合成闸门：镜头 {failed} 的检查结论为不合格。"
+                         "请向用户说明并等用户决定（重做该镜或确认强制合成）；确需强制合成传 force=true（将触发用户确认）。",
+                "blocked_shots": failed}
 
     audio_path = None
     if args.get("audio_asset_id"):
@@ -71,11 +84,12 @@ async def compose_video(ctx, args):
            else config.ASSETS_DIR / ctx.project.id / f"composed_{uuid.uuid4().hex}.mp4")
     plan_note = ""
     if plan is not None:
-        # 剪辑计划执行：order 重排 / 逐缝转场 / 每镜 trim / 统一调色 / J-cut + BGM / 字幕烧录
-        pc = jload(plan.content_json)
-        trims = {t["shot_idx"]: t for t in pc.get("trims", [])}
-        plan_clips = [{"path": a.path, "in_sec": trims.get(s.idx, {}).get("in_sec", 0),
-                       "out_sec": trims.get(s.idx, {}).get("out_sec")} for s, a in picked]
+        # 剪辑计划执行：order 重排 / 逐缝转场 / 逐片段 trim / 统一调色 / J-cut + BGM / 字幕烧录
+        # trim 按片段键对齐：镜头片段带 shot_idx，素材片段带 asset_id（键为 a:<asset_id>）
+        trims = {(t["shot_idx"] if t.get("shot_idx") is not None else "a:" + str(t.get("asset_id"))): t
+                 for t in pc.get("trims", [])}
+        plan_clips = [{"path": a.path, "in_sec": trims.get(k, {}).get("in_sec", 0),
+                       "out_sec": trims.get(k, {}).get("out_sec")} for k, _, a in picked]
         audio = pc.get("audio") or {}
         bgm = None
         bgm_opts = None
@@ -116,7 +130,7 @@ async def compose_video(ctx, args):
         plan_note = (f"已执行剪辑计划："
                      + f"拼接 {len(picked)} 个片段、"
                      + f"逐缝转场 {len(pc.get('seams', []))} 缝、"
-                     f"裁剪 {len(trims)} 镜、调色 {preset}"
+                     f"裁剪 {len(trims)} 个片段、调色 {preset}"
                      + (f"、字幕 {len(subs)} 条" if subs else "")
                      + ("、J-cut 声音先铺" if audio.get("jcut_sec") else "")
                      + ("、BGM 混音" + (f" ×{n_bgm}" if n_bgm > 1 else "") if n_bgm else "")
@@ -152,15 +166,17 @@ async def compose_video(ctx, args):
 
 registry.register(
     "compose_video", "按分镜顺序把各镜头已选产物拼接为成片，输出 MP4 并入库。"
-    "长视频传 edit_plan_id 执行剪辑计划（逐缝转场/裁剪/调色/字幕烧录/J-cut/BGM）；直接模式可配乐/全局叠化。",
+    "长视频传 edit_plan_id 执行剪辑计划（逐缝转场/裁剪/调色/字幕烧录/J-cut/BGM）；直接模式可配乐/全局叠化。"
+    "剪辑计划 order 里可混排素材片段（\"a:<asset_id>\"，上传/生成的任意视频）。"
+    "合成闸门只拦被检查明确判为不合格的入片镜头（pass=false），未检查的镜头不拦；拦截时向用户说明并等用户决定，不要自行重生成。",
     {"type": "object", "properties": {
         "storyboard_id": {"type": "string"},
         "edit_plan_id": {"type": "string", "description": "剪辑计划 ID（长视频必传，执行逐缝转场/裁剪/调色/声音计划）"},
         "audio_asset_id": {"type": "string", "description": "配乐音频素材（直接模式）"},
         "resolution": {"type": "string", "enum": ["480P", "720P", "1080P"]},
         "crossfade_sec": {"type": "number", "minimum": 0, "maximum": 1,
-                          "description": "接缝叠化秒数，0=硬切（默认）；接缝核查建议 bridge 时用 0.3-0.5"},
-        "force": {"type": "boolean", "description": "跳过核查闸门（触发用户确认）"},
+                          "description": "接缝叠化秒数，0=硬切（默认）；分镜接缝预设为 bridge 的缝可用 0.3-0.5"},
+        "force": {"type": "boolean", "description": "对检查结论为不合格的入片镜头强制合成（触发用户确认）"},
         "description": {"type": "string"},
     }, "required": ["storyboard_id"]},
     compose_video,

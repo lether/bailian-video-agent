@@ -90,7 +90,8 @@ def run_longform():
     assert len(sb["shots"]) == 3
     for s in sb["shots"]:
         assert s["status"] == "done" and s.get("prompt"), s
-        assert s["last_review"]["pass"] is True, s
+        # 审查在生成之前：产物不自动核查（未检查为空结论），只断言没有被判不合格
+        assert s["last_review"].get("pass") is not False, s
         assert "optimized" not in s and "prompt_draft" not in s, "S5 优化闭环字段应已下线"
     plan = req("GET", f"/api/projects/{pid}/edit-plan")
     assert plan and len(plan["content"]["seams"]) == 2, plan

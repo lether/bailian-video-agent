@@ -4,6 +4,7 @@
 - 绑定是项目级的（Project.voices_json），不写回逐镜 audio_refs：换样本后重新生成即生效
 - 只借用音色：绑定句由系统追加，台词仍按分镜所写
 - 显式 audio_refs 在前（分镜已按数组顺序写好 @音频N），自动附带的音色样本排在其后
+- 提示词页「引用音频」与生成实际提交同源：分镜接口按当前绑定与本镜提示词给出将附带的样本和追加句（voice_refs / voice_note）
 - 官方接口规定首帧与参考音频互斥：普通首帧镜头改参考模式，首尾帧咬合镜头保持严格首帧、不附带音频
 """
 from __future__ import annotations
@@ -151,6 +152,49 @@ async def test_explicit_audio_refs_number_before_voices(db, project, session, mo
     p = jload(db.get(Task, r["task_id"]).params_json)
     assert len(p["input"]["ref_audios_url"]) == 2
     assert "林小满的说话音色参考@音频2" in p["input"]["prompt"]
+
+
+async def test_storyboard_view_exposes_voice_refs(db, project, session, monkeypatch):
+    """提示词页「引用音频」与生成实际提交同源：按当前音色绑定 + 本镜提示词（与生成同一判定）给出将自动附带的
+    样本和追加句；显式引用在前（自动附带的编号接着排）；生成过的镜头并入上次任务实际附带的音频，不重复列出。"""
+    await _fake_resolve(monkeypatch)
+    v1 = _mk_asset(db, project, "/tmp/liniao.mp3")
+    v2 = _mk_asset(db, project, "/tmp/mother.wav")
+    bgm = _mk_asset(db, project, "/tmp/bgm.mp3")
+    assert (await _bind(db, session, "林小满", v1.id, "v1"))["ok"]
+    assert (await _bind(db, session, "母亲", v2.id, "v2"))["ok"]
+    shots = await _storyboard(db, session, [
+        {"prompt": "母亲把汤推到林小满面前。", "audio_refs": [bgm.id]},
+        {"prompt": "空镜：雨点打在窗玻璃上。"},
+    ])
+    client = TestClient(app)
+
+    def view():
+        db.commit()                                   # REST 另开连接，先提交可见
+        r = client.get(f"/api/projects/{project.id}/storyboards")
+        assert r.status_code == 200, r.text
+        return {s["idx"]: s for s in r.json()[0]["shots"]}
+
+    s0, s1 = view()[0], view()[1]
+    assert s0["audio_refs"] == [bgm.id]                                 # 手写的音频引用照常列出
+    nums = {v["character"]: v["num"] for v in s0["voice_refs"]}
+    assert nums == {"林小满": 2, "母亲": 3} and {v["asset_id"] for v in s0["voice_refs"]} == {v1.id, v2.id}
+    assert s0["voice_note"].startswith("[声音参考] ")                 # 自动附带的样本排在显式引用之后
+    assert f"林小满的说话音色参考@音频{nums['林小满']}" in s0["voice_note"] and f"母亲的说话音色参考@音频{nums['母亲']}" in s0["voice_note"]
+    assert s1["audio_refs"] == [] and s1["voice_refs"] == [] and s1["voice_note"] == ""   # 无绑定角色出镜的镜头不带
+
+    _, p = await _gen(db, session, shots[0]["shot_id"], "g1")
+    urls = p["input"]["ref_audios_url"]
+    assert urls[0].endswith("bgm.mp3")                                 # 显式引用在前，自动附带的样本按展示的编号就位
+    assert urls[nums["林小满"] - 1].endswith("liniao.mp3") and urls[nums["母亲"] - 1].endswith("mother.wav")
+    assert p["input"]["prompt"].endswith(s0["voice_note"])          # 展示的追加句 = 实际提交给模型的原句
+    s0, s1 = view()[0], view()[1]
+    assert set(s0["audio_refs"]) == {bgm.id, v1.id, v2.id} and s0["voice_refs"] == []   # 上次实际用过的并入引用列，不重复
+    assert s1["voice_refs"] == []
+    # 换样本后提示词页跟着变：新样本列为「将附带」，旧样本仍留在引用列（上次生成确实用过）
+    v3 = _mk_asset(db, project, "/tmp/liniao-new.mp3")
+    assert (await _bind(db, session, "林小满", v3.id, "v3"))["ok"]
+    assert view()[0]["voice_refs"] == [{"asset_id": v3.id, "character": "林小满", "num": 4}]
 
 
 async def test_first_frame_shot_with_voice_switches_to_reference(db, project, session, monkeypatch):

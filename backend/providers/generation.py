@@ -5,6 +5,11 @@ from .. import config
 from . import image, video
 
 
+def is_sync(kind: str, model_id: str) -> bool:
+    """同步协议（qwen-image 的 multimodal-generation）：一次请求内直接出图，没有平台任务号可轮询。"""
+    return kind == "image" and config.get_model(model_id).get("endpoint") == "multimodal"
+
+
 async def submit(kind: str, model_id: str, params: dict) -> dict:
     """返回 {"provider_task_id": str|None, "urls": list[str]|None}。
 
@@ -16,8 +21,7 @@ async def submit(kind: str, model_id: str, params: dict) -> dict:
     if kind == "video":
         task_id = await video.create_task(model_id, params["input"], params.get("parameters", {}))
         return {"provider_task_id": task_id, "urls": None}
-    m = config.get_model(model_id)
-    if m.get("endpoint") == "multimodal":
+    if is_sync(kind, model_id):
         urls = await image.create_multimodal(
             model_id, params["prompt"], params.get("ref_urls", []), params.get("parameters", {})
         )

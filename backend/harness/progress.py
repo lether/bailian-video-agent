@@ -36,13 +36,11 @@ def render(db, project, session) -> str:
         select(Storyboard).where(Storyboard.project_id == project.id)
         .order_by(Storyboard.version.desc()).limit(1)
     ).first()
-    pending_shots, unreviewed = [], []
+    pending_shots = []
     if sb:
         shots = db.scalars(select(Shot).where(Shot.storyboard_id == sb.id).order_by(Shot.idx)).all()
         done = [s.idx for s in shots if s.status == "done"]
         pending_shots = [s.idx for s in shots if s.status != "done"]
-        unreviewed = [s.idx for s in shots if s.chosen_asset_id
-                      and jload(s.last_review_json, {}).get("pass") is not True]
         lines.append(f"分镜 {sb.id} v{sb.version} [{sb.status}]: 完成镜头 {_idx_list(done) if done else '无'}；"
                      f"未完成 {_idx_list(pending_shots) if pending_shots else '无'}")
         composed = db.scalars(

@@ -54,9 +54,9 @@
       <!-- 主工作区（左）：harness 中间产物投影 -->
       <div class="panel main">
 
-        <!-- 分镜提示词（S4 切镜并一次写成生成提示词 / S6 生成 / S7 核查）：唯一的镜头视图 -->
+        <!-- 提示词（S4 据剧本设计镜头并写成 HappyWan 标准镜头提示词 / S6 生成）：唯一的镜头视图 -->
         <div class="view" id="v-prompt">
-          <div class="pw-top">S4 分镜提示词 · Agent 据剧本按场切镜，一次写成每镜可直接生成的提示词 · 全局风格与身份锁逐字注入每镜 · 按场分组、逐镜审阅后确认整份分镜进入生成</div>
+          <div class="pw-top">提示词 · 据剧本设计每一镜的景别、运镜与时长，写成符合 HappyWan 标准、可直接生成的镜头提示词 · 全局风格与身份锁逐字注入每镜 · 按场分组、逐镜审阅后确认进入生成</div>
           <div class="story-wrap">
             <aside class="story-toc slim hidden" id="prompt-toc"></aside>
             <div class="board-main">
@@ -70,7 +70,7 @@
           </div>
         </div>
 
-        <!-- 故事版（S1 文字故事） -->
+        <!-- 故事版（创作故事：S1 文字故事） -->
         <div class="view on" id="v-story">
           <div class="script-toolbar" id="story-toolbar"></div>
           <div class="story-wrap">
@@ -79,7 +79,7 @@
           </div>
         </div>
 
-        <!-- 剧本（S2 据故事改编） -->
+        <!-- 剧本（据故事创作或直接生成：S2 镜头脚本，逐镜写画面 / 声音 / 时长） -->
         <div class="view" id="v-script">
           <div class="script-toolbar" id="script-toolbar"></div>
           <div class="story-wrap">
@@ -103,7 +103,7 @@
           </div>
         </div>
 
-        <!-- 媒体（产物库） -->
+        <!-- 媒体（产物库）：左侧分组目录（镜头 / 角色 / 场景 / 其他）+ 右侧分组网格 -->
         <div class="view" id="v-media">
           <div class="media-top">
             <span class="n" id="media-count">0 个</span>
@@ -115,7 +115,10 @@
               <button class="fbtn" data-kind="audio">音频</button>
             </span>
           </div>
-          <div class="media-scroll" id="media-body"></div>
+          <div class="story-wrap">
+            <aside class="story-toc media-toc hidden" id="media-toc"></aside>
+            <div class="media-scroll" id="media-body"></div>
+          </div>
         </div>
 
         <!-- 剪辑（S8/S9）：视频拼接 + 字幕 + 配乐 → 一键合成 -->
@@ -191,10 +194,6 @@
           <select id="session-select" class="session-select" title="切换会话"></select>
         </div>
         <div class="chat-body" id="chat-body"></div>
-        <div class="pause-banner hidden" id="pause-banner">
-          <span>生成已暂停：改稿、查阅等照常进行，图片和视频不会生成</span>
-          <button class="gbtn pri" id="btn-resume" title="解除暂停并继续推进产线（等同发送「继续」）">恢复生成</button>
-        </div>
         <div class="chat-input">
           <textarea id="input" rows="1" title="Enter 发送 · Shift+Enter 换行" placeholder="输入想法，Agent 会推进产线并把中间产物写入左侧工作区"></textarea>
           <div class="ci-foot">
@@ -211,7 +210,7 @@
               Skills
             </button>
             <span class="spacer"></span>
-            <button class="stop hidden" id="btn-stop" title="停止生成：即时中断，在途任务继续归档；停止后进入暂停态，说「继续」或点「恢复生成」可恢复">■</button>
+            <button class="pausebtn" id="btn-pause" title="暂停生成：进入暂停态后改稿、查阅照常进行，图片和视频不会生成">⏸</button>
             <button class="send" id="btn-send" title="发送">↵</button>
           </div>
           <div class="ctx-pop hidden" id="ctx-pop">

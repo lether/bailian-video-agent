@@ -4,6 +4,9 @@
 - 提交幂等：provider_task_id 一旦落库，任何重启都只轮询不重建（防重复扣费）
 - 先落盘再确认：下载归档成功才置 ARCHIVED
 - 崩溃恢复：启动时扫描非终态任务，回到可续跑状态
+
+并发：到期的在途任务各起一个 job 独立推进（各自独立会话），平台提交受并发槽限制。
+同步出图协议（qwen-image）一次请求就占住几十秒到几分钟，只占自己的 job，不拖住其他任务的提交/轮询/下载。
 """
 from __future__ import annotations
 
@@ -18,7 +21,7 @@ from ..db import session_scope
 from ..harness import events
 from ..models import (
     ARCHIVED, CANCELLED, CONTENT_BLOCKED, DOWNLOADING, FAILED, POLLING, QUEUED,
-    SUBMITTING, TERMINAL, TIMEOUT, Ledger, Project, Shot, Task, jdump, jload,
+    SUBMITTING, TERMINAL, TIMEOUT, Asset, Ledger, Project, Shot, Task, jdump, jload,
 )
 from ..providers import generation
 from ..providers.errors import ProviderError
@@ -61,11 +64,19 @@ def settle_shot(db, t: Task):
 
 
 class TaskEngine:
-    def __init__(self, tick_interval: float = 2.0):
+    def __init__(self, tick_interval: float = 2.0, submit_concurrency: int | None = None):
         self.tick_interval = tick_interval
+        self.submit_concurrency = submit_concurrency or config.ENGINE_SUBMIT_CONCURRENCY
         self._task: asyncio.Task | None = None
         self._stop = asyncio.Event()
         self._wake_batch: dict[str, list[str]] = {}  # 同一 tick 内终态任务按会话合并，只唤醒一次
+        # 并发推进：每个在途任务一个 job（独立会话）。旧实现一轮内逐个串行 await——同步出图协议
+        # 一次请求就占住几十秒到几分钟，期间排在后面的任务既不提交也不下载，已出完图的任务也停在
+        # 「下载中」等它，最后集中入库（界面表现为长时间卡在提交中/下载中，随后素材一起冒出来）
+        self._inflight: set[str] = set()   # 正在推进的任务：同一任务不并行推进两步
+        self._jobs: set[asyncio.Task] = set()
+        self._gate: asyncio.Semaphore | None = None      # 平台提交并发槽：一批任务同时到期时不打爆平台限流
+        self._gate_loop: asyncio.AbstractEventLoop | None = None
 
     async def start(self):
         with session_scope() as db:
@@ -75,6 +86,14 @@ class TaskEngine:
 
     async def stop(self):
         self._stop.set()
+        jobs = list(self._jobs)
+        for job in jobs:
+            job.cancel()  # 在途推进随服务停止：未落库的中间状态由下次启动 recover 复位
+        for job in jobs:
+            try:
+                await job
+            except (asyncio.CancelledError, Exception):
+                pass
         if self._task:
             self._task.cancel()
             try:
@@ -85,7 +104,7 @@ class TaskEngine:
     async def _loop(self):
         while not self._stop.is_set():
             try:
-                await self.tick_once()
+                await self.tick_once(wait=False)  # 只入队不等待：慢任务不拖住下一轮对其他任务的调度
             except Exception:
                 log.exception("engine tick 异常")
             try:
@@ -112,33 +131,57 @@ class TaskEngine:
         db.flush()
 
     # ---- 单轮调度（测试可直接调用） ----
-    async def tick_once(self):
+    async def tick_once(self, wait: bool = True):
+        """把到期的在途任务各起一个 job。wait=True 等本轮 job 全部结束（测试断言用）；
+        常驻循环传 wait=False，不在任何单个任务上等待。"""
         with session_scope() as db:
-            pending = db.scalars(
+            now = time.time()
+            ids = [t.id for t in db.scalars(
                 select(Task).where(Task.status.in_([QUEUED, POLLING, DOWNLOADING]))
-                .order_by(Task.created_at)
-            ).all()
-            ids = [t.id for t in pending]
-        for tid in ids:
+                .order_by(Task.created_at)).all()
+                if t.id not in self._inflight and now >= (t.next_poll_at or 0)]
+        jobs = [self._spawn(tid) for tid in ids]
+        if wait and jobs:
+            await asyncio.gather(*jobs)
+        self._flush_wakes()
+
+    def _spawn(self, tid: str) -> asyncio.Task:
+        self._inflight.add(tid)
+        job = asyncio.create_task(self._run(tid), name=f"bv-task-{tid[:8]}")
+        self._jobs.add(job)
+        job.add_done_callback(self._jobs.discard)
+        return job
+
+    async def wait_idle(self):
+        """等在途 job 全部结束（优雅停机与测试用）。"""
+        while self._jobs:
+            await asyncio.gather(*list(self._jobs), return_exceptions=True)
+
+    async def _run(self, tid: str):
+        """推进一个任务一步：独立会话，异常只影响本任务。"""
+        try:
             with session_scope() as db:
                 t = db.get(Task, tid)
                 if t is None or t.status in TERMINAL:
-                    continue
+                    return
+                if t.status == POLLING and not t.provider_task_id:
+                    # 同步出图的 job 中途被取消（没有平台任务号可续）：回队列重提，不拿空任务号去轮询
+                    t.status = QUEUED
                 try:
-                    if t.status == QUEUED and time.time() >= t.next_poll_at:
+                    if t.status == QUEUED:
                         await self._submit(db, t)
-                    elif t.status == POLLING and time.time() >= t.next_poll_at:
+                    elif t.status == POLLING:
                         await self._poll(db, t)
-                    elif t.status == DOWNLOADING and time.time() >= t.next_poll_at:
+                    elif t.status == DOWNLOADING:
                         await self._download(db, t)
                 except Exception as e:  # 单任务异常不影响其他任务
                     log.exception("task %s 处理异常", tid)
                     db.refresh(t)  # await 期间可能已被外部取消
                     if t.status in TERMINAL:
-                        continue
+                        return
                     params = jload(t.params_json)
                     retries = params.get("_tick_retry", 0) + 1
-                    if t.status == SUBMITTING and not t.provider_task_id:
+                    if not t.provider_task_id and t.status in (SUBMITTING, POLLING):
                         t.status = QUEUED  # 提交中途异常且未拿到平台任务号：回队列重提（幂等键防重复创建）
                     if (t.provider_task_id or t.status == QUEUED) and retries < 5:
                         # 瞬时异常（DB 锁/网络抖动）：退避重试而非永久失败；
@@ -152,7 +195,10 @@ class TaskEngine:
                         t.error_code = "ENGINE"
                         t.error_msg = str(e)[:500]
                         self._notify(db, t)
-        self._flush_wakes()
+        except Exception:
+            log.exception("task %s 推进失败", tid)  # 如状态提交时写锁超时：本轮状态未落库，下轮重试
+        finally:
+            self._inflight.discard(tid)
 
     def _flush_wakes(self):
         """终态任务唤醒主循环（对标 Background Agents 完成通知），无需用户手动催促。"""
@@ -160,34 +206,52 @@ class TaskEngine:
         batch, self._wake_batch = self._wake_batch, {}
         for sid, items in batch.items():
             loop.schedule_auto_wake(sid, "[系统事件] 生成任务已终态：" + "；".join(items)
-                                    + "。请继续推进：视频产物及时核查选片（长视频模式派 reviewer 做核查，"
-                                      "直接生成模式自行 review_video）；图像素材按产线阶段推进"
+                                    + "。请继续推进：视频产物已归档，向用户交代预览即可——不要自动核查视频、"
+                                      "不要自动重生成（用户看过预览后明确要求重做某镜时才生成）；"
+                                      "图像素材按产线阶段推进"
                                       "（全片色调卡归档后，派 asset-manager 续产角色设定图与场景锚点图）；"
                                       "失败按错误语义处理；"
-                                      "全部就绪则推进下一镜头或合成。用户最新指令优先于本系统事件。")
+                                      "全部镜头就绪则推进下一镜头或合成。用户最新指令优先于本系统事件。")
 
     # ---- 提交 ----
+    def _submit_gate(self) -> asyncio.Semaphore:
+        # 并发槽绑定当前事件循环、惰性创建：模块级单例在导入时还没有事件循环
+        loop = asyncio.get_running_loop()
+        if self._gate is None or self._gate_loop is not loop:
+            self._gate = asyncio.Semaphore(self.submit_concurrency)
+            self._gate_loop = loop
+        return self._gate
+
     async def _submit(self, db, t: Task):
         if t.provider_task_id:  # 恢复场景：已有平台任务，绝不重建
             t.status = POLLING
             return
         t.status = SUBMITTING
         db.commit()  # 立即释放写锁：不持写事务跨平台提交 await，否则期间取消会被 SQLite 锁拒
-        try:
-            result = await generation.submit(t.kind, t.model_id, jload(t.params_json))
-        except ProviderError as e:
-            db.refresh(t)
-            if t.status in TERMINAL:  # 提交期间已被取消：不再写状态
+        async with self._submit_gate():
+            db.refresh(t)  # 等并发槽期间可能已被取消：不再提交，也不覆写终态
+            if t.status in TERMINAL:
                 return
-            t.attempt += 1
-            t.error_code, t.error_msg = e.code, e.message[:500]
-            if e.retryable and t.attempt < config.SUBMIT_RETRY:
-                t.status = QUEUED
-                t.next_poll_at = time.time() + _backoff(t.attempt)
-            else:
-                t.status = CONTENT_BLOCKED if e.code == CONTENT_BLOCKED else FAILED
-                self._notify(db, t)
-            return
+            if generation.is_sync(t.kind, t.model_id):
+                # 同步协议（qwen-image）：这一次请求里平台就在出图，几十秒到几分钟。状态给 POLLING（生成中）——
+                # 停在 SUBMITTING 看着像提交卡死；没有平台任务号，在途标记保证这期间不会被当成轮询任务推进
+                t.status = POLLING
+                db.commit()
+            try:
+                result = await generation.submit(t.kind, t.model_id, jload(t.params_json))
+            except ProviderError as e:
+                db.refresh(t)
+                if t.status in TERMINAL:  # 提交期间已被取消：不再写状态
+                    return
+                t.attempt += 1
+                t.error_code, t.error_msg = e.code, e.message[:500]
+                if e.retryable and t.attempt < config.SUBMIT_RETRY:
+                    t.status = QUEUED
+                    t.next_poll_at = time.time() + _backoff(t.attempt)
+                else:
+                    t.status = CONTENT_BLOCKED if e.code == CONTENT_BLOCKED else FAILED
+                    self._notify(db, t)
+                return
         db.refresh(t)  # 重查状态：await 期间取消可能已落库，内存旧对象不能覆写 CANCELLED
         t.provider_task_id = result["provider_task_id"]
         t.submitted_at = time.time()
@@ -257,6 +321,9 @@ class TaskEngine:
             return
         try:
             assets = []
+            # 素材工作台出的新版本：沿用被编辑素材的标签与角色名（角色卡身份、音色绑定不因换版而断）；
+            # 锚点是分镜里的显式绑定，不随版本继承（要用新版当锚点需重新「设为场景锚点」）
+            parent = db.get(Asset, params["parent_asset_id"]) if params.get("parent_asset_id") else None
             for url in urls:
                 a = await archive.archive_url(
                     db, t.project_id, url, t.kind,
@@ -268,6 +335,13 @@ class TaskEngine:
                               **({"tone_note": params["tone_note"]} if params.get("tone_note") else {})}
                              if params.get("tone_card") else {})},
                 )
+                if parent is not None:
+                    a.tags_json = jdump([x for x in jload(parent.tags_json, []) if x != "锚点"])
+                    pm = jload(parent.meta_json, {})
+                    if pm.get("character"):
+                        am = jload(a.meta_json, {})
+                        am["character"] = pm["character"]
+                        a.meta_json = jdump(am)
                 assets.append(a)
         except Exception as e:
             db.refresh(t)
@@ -315,10 +389,11 @@ class TaskEngine:
             "result_asset_id": t.result_asset_id, "cost_actual_cents": t.cost_actual_cents,
             **(extra or {}),
         })
-        if t.status in TERMINAL and t.session_id:
+        # 素材工作台直接生成的任务：结果由工作台界面自己收口，不唤醒 Agent 续跑产线
+        if t.status in TERMINAL and t.session_id and jload(t.params_json).get("origin") != "workbench":
             desc = f"{t.id}({t.kind}/{t.model_id})→{t.status}"
             if t.result_asset_id:
-                desc += f" 产物={t.result_asset_id}"  # 完整 ID：Agent 可直接用于 task_status / review_video / 选片
+                desc += f" 产物={t.result_asset_id}"  # 完整 ID：Agent 可直接用于 task_status / select_shot_asset 选片
             if t.error_code:
                 desc += f" 错误={t.error_code}"
             self._wake_batch.setdefault(t.session_id, []).append(desc)

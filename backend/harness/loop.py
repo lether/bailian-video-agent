@@ -473,7 +473,7 @@ async def _continue(db, session, project, messages: list[dict]):
                         progress.update(db, project, session)
                         return
                     except TurnStopped:
-                        # 工具内模型调用（核查/拉片）被停止中断：同步收尾，不记为工具错误
+                        # 工具内模型调用（素材审查/拉片）被停止中断：同步收尾，不记为工具错误
                         finalize_stop()
                         return
                     except Exception as e:

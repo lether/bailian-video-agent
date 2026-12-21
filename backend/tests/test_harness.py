@@ -1,4 +1,4 @@
-"""Harness 八大机制补全后的回归：schema 校验 / 核查闸门 / 单调用 / 进度 / token / 子代理。"""
+"""Harness 八大机制补全后的回归：schema 校验 / 合成闸门 / 单调用 / 进度 / token / 子代理。"""
 from __future__ import annotations
 
 import json
@@ -26,6 +26,7 @@ async def test_schema_type_validation(db, session):
 
 
 async def test_compose_review_gate(db, project, session):
+    """合成闸门只拦「检查结论明确为不合格」的入片镜头：未检查不拦（审查在生成前，产物由用户预览定夺）。"""
     sb = Storyboard(project_id=project.id, version=1, status="confirmed")
     db.add(sb)
     db.flush()
@@ -38,7 +39,13 @@ async def test_compose_review_gate(db, project, session):
 
     call = {"id": "c1", "name": "compose_video", "arguments": json.dumps({"storyboard_id": sb.id})}
     r = await registry.dispatch(db, session, call)
-    assert r.get("blocked_shots") == [0]  # 未核查 → 闸门拦截
+    assert "blocked_shots" not in r                        # 未检查 → 不拦，不再强制生成后核查
+
+    shot.last_review_json = jdump({"pass": False, "issues": ["身份漂移"]})
+    db.flush()
+    r = await registry.dispatch(db, session, call)
+    assert r.get("blocked_shots") == [0]                   # 检查结论明确不合格 → 闸门拦截
+    assert "重生成" not in r["error"]                      # 拦截只呈报并等用户决定，不驱动自动重生成
 
     call["arguments"] = json.dumps({"storyboard_id": sb.id, "force": True})
     with pytest.raises(ConfirmationRequired) as ei:
@@ -47,10 +54,10 @@ async def test_compose_review_gate(db, project, session):
 
     shot.last_review_json = jdump({"pass": True, "issues": []})
     db.flush()
-    # 核查通过后闸门放行（dummy 素材后续 ffmpeg 失败被生命周期规范化为结构化错误，关键是不再被闸门拦截）
+    # 检查通过后闸门放行（dummy 素材后续 ffmpeg 失败被生命周期规范化为结构化错误，关键是不再被闸门拦截）
     r = await registry.dispatch(db, session, {
         "id": "c2", "name": "compose_video", "arguments": json.dumps({"storyboard_id": sb.id})})
-    assert "核查闸门" not in str(r.get("error", ""))
+    assert "合成闸门" not in str(r.get("error", ""))
 
 
 async def test_single_call_deferral(db, session, monkeypatch):

@@ -14,11 +14,11 @@ from ..providers import errors, llm
 from . import registry
 
 # 只读/分析类工具子集：不含 generate_*/compose 等副作用与计费工具
-SUB_TOOLS = ["asset_list", "task_status", "review_video", "review_continuity", "fetch_video_frames",
-             "estimate_cost", "load_skill"]
+SUB_TOOLS = ["asset_list", "asset_get", "task_status", "review_asset", "review_video", "review_continuity",
+             "fetch_video_frames", "estimate_cost", "load_skill"]
 
 SUB_SYSTEM = """你是视频创作项目的子代理，只负责完成派发的单个子任务。
-可用工具为只读分析类（核查/拉片/检索/查进度），不能提交生成或合成。
+可用工具为只读分析类（素材审查/拉片/检索/查进度），不能提交生成或合成；检查结论只呈报，不驱动重生成。
 完成后用中文输出结论摘要（要点式，≤300字），不要输出过程流水账。"""
 
 
@@ -107,7 +107,7 @@ async def spawn_subagent(ctx, args):
 
 
 registry.register(
-    "spawn_subagent", "派发隔离子任务给子代理（独立上下文、只读工具）：多镜头核查/拉片分析/检索汇总，返回结论摘要。",
+    "spawn_subagent", "派发隔离子任务给子代理（独立上下文、只读工具）：素材审查/拉片分析/检索汇总，返回结论摘要。",
     {"type": "object", "properties": {
         "task": {"type": "string", "description": "子任务描述，含所需 asset_id/task_id 等引用"},
     }, "required": ["task"]},

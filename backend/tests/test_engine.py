@@ -1,14 +1,16 @@
 """任务引擎测试：状态机 / 幂等 / 崩溃恢复 / 错误分类（离线假 Provider）。"""
 from __future__ import annotations
 
+import asyncio
 import time
 import uuid
 
 import pytest
+from sqlalchemy import select
 
 from backend.engine.worker import TaskEngine
 from backend.models import (
-    ARCHIVED, CONTENT_BLOCKED, FAILED, POLLING, QUEUED, SUBMITTING,
+    ARCHIVED, CANCELLED, CONTENT_BLOCKED, FAILED, POLLING, QUEUED, SUBMITTING,
     Asset, Ledger, Project, Task, jdump, jload,
 )
 from backend.providers.errors import ProviderError
@@ -165,3 +167,158 @@ async def test_content_blocked_terminal(db, project, fake_provider, monkeypatch)
     assert t.status == CONTENT_BLOCKED
     db.refresh(project)
     assert project.spent_cents == 0   # 失败不记账，预估自动释放
+
+
+# ---- 并发推进 ----
+
+async def _until(db, obj, attr, value, timeout: float = 3.0):
+    """等后台 job 把状态推进到位（并发推进后，状态不再在 tick_once 返回时同步写完）。"""
+    for _ in range(int(timeout * 100)):
+        db.refresh(obj)
+        if getattr(obj, attr) == value:
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError(f"{attr} 未在 {timeout}s 内变为 {value}（当前 {getattr(obj, attr)}）")
+
+
+async def test_slow_submit_does_not_block_others(db, project, fake_provider, monkeypatch):
+    """并发推进：一个任务卡在提交（同步出图一次请求可达几分钟）时，已出完图的任务照常下载归档。
+
+    旧实现一轮内逐个串行 await：前一个任务出图期间，后面的任务既不提交也不下载，
+    界面长时间停在「提交中/下载中」，最后素材集中入库。
+    """
+    from backend.providers import generation
+
+    gate = asyncio.Event()
+
+    async def slow_submit(kind, model_id, params):
+        await gate.wait()
+        return {"provider_task_id": "fake-slow", "urls": None}
+
+    monkeypatch.setattr(generation, "submit", slow_submit)
+    slow = _mk_task(db, project)                          # 排在前：提交卡住
+    done = _mk_task(db, project, status="DOWNLOADING")    # 排在后：平台已出图，只差下载
+    done.params_json = jdump({"_urls": ["https://fake.example/out.mp4"]})
+    db.commit()
+    engine = TaskEngine()
+    await engine.tick_once(wait=False)
+    await _until(db, done, "status", ARCHIVED)
+    assert done.result_asset_id is not None
+    db.refresh(slow)
+    assert slow.status == SUBMITTING                     # 仍卡在提交，没有拖住 done
+    gate.set()
+    await engine.wait_idle()
+    db.refresh(slow)
+    assert slow.status == POLLING and slow.provider_task_id == "fake-slow"
+
+
+async def test_sync_image_generating_state(db, project, fake_provider, monkeypatch):
+    """同步出图协议：出图期间状态是 POLLING（生成中）而不是 SUBMITTING，且在途期间不会被重复推进。"""
+    from backend.providers import generation
+
+    assert generation.is_sync("image", "qwen-image-3.0-pro")
+    assert not generation.is_sync("image", "wan2.7-image-pro")
+    assert not generation.is_sync("video", "wan3.0-video")
+    gate = asyncio.Event()
+    calls = []
+
+    async def sync_submit(kind, model_id, params):
+        calls.append(model_id)
+        await gate.wait()
+        return {"provider_task_id": None, "urls": ["https://fake.example/a.png"]}
+
+    monkeypatch.setattr(generation, "submit", sync_submit)
+    engine = TaskEngine()
+    t = _mk_task(db, project)
+    t.kind, t.model_id = "image", "qwen-image-3.0-pro"
+    db.commit()
+    await engine.tick_once(wait=False)
+    await _until(db, t, "status", POLLING)
+    assert t.provider_task_id is None and calls.count("qwen-image-3.0-pro") == 1
+    await engine.tick_once(wait=False)    # 下一轮：在途任务不重复推进（不会拿空任务号去轮询）
+    await asyncio.sleep(0.05)
+    assert calls.count("qwen-image-3.0-pro") == 1
+    gate.set()
+    await engine.wait_idle()
+    db.refresh(t)
+    assert t.status == "DOWNLOADING" and t.provider_task_id is None
+
+
+async def test_recovery_sync_generating_back_to_queue(db, project, fake_provider):
+    """同步出图中途重启：状态停在 POLLING 但没有平台任务号，回到队列重提，而不是拿空任务号去轮询。"""
+    engine = TaskEngine()
+    t = _mk_task(db, project, status=POLLING)   # 无 provider_task_id
+    db.commit()
+    engine.recover(db)
+    db.commit()
+    db.refresh(t)
+    assert t.status == QUEUED
+
+
+async def test_submit_concurrency_capped(db, project, fake_provider, monkeypatch):
+    """平台提交有并发上限：一批任务同时到期时最多同时提交 N 个，其余排队等槽。"""
+    from backend.providers import generation
+
+    st = {"live": 0, "peak": 0}
+    release = asyncio.Event()
+
+    async def counted_submit(kind, model_id, params):
+        st["live"] += 1
+        st["peak"] = max(st["peak"], st["live"])
+        try:
+            await release.wait()
+        finally:
+            st["live"] -= 1
+        return {"provider_task_id": uuid.uuid4().hex, "urls": None}
+
+    monkeypatch.setattr(generation, "submit", counted_submit)
+    engine = TaskEngine(submit_concurrency=2)
+    for _ in range(5):
+        _mk_task(db, project)
+    db.commit()
+    await engine.tick_once(wait=False)
+    for _ in range(300):
+        if st["peak"] == 2:
+            break
+        await asyncio.sleep(0.01)
+    assert st["live"] == 2 and st["peak"] == 2
+    release.set()
+    await engine.wait_idle()
+    db.expire_all()
+    rows = db.scalars(select(Task).where(Task.project_id == project.id)).all()
+    assert len(rows) == 5 and all(r.provider_task_id for r in rows)   # 等槽的 3 个随后全部提交
+
+
+async def test_cancelled_while_waiting_submit_slot(db, project, fake_provider, monkeypatch):
+    """排队等提交槽期间被取消：拿到槽后不再提交平台，取消终态不被覆写。"""
+    from backend.providers import generation
+
+    st = {"live": 0}
+    release = asyncio.Event()
+
+    async def counted_submit(kind, model_id, params):
+        st["live"] += 1
+        try:
+            await release.wait()
+        finally:
+            st["live"] -= 1
+        return {"provider_task_id": uuid.uuid4().hex, "urls": None}
+
+    monkeypatch.setattr(generation, "submit", counted_submit)
+    hold = _mk_task(db, project)                          # 先到：占住唯一的提交槽
+    waiting = _mk_task(db, project)                       # 后到：排队等槽
+    db.commit()
+    engine = TaskEngine(submit_concurrency=1)
+    await engine.tick_once(wait=False)
+    for _ in range(300):
+        if st["live"] == 1:
+            break
+        await asyncio.sleep(0.01)
+    db.refresh(waiting)
+    assert waiting.status == SUBMITTING                   # 等槽期间显示提交中
+    waiting.status = CANCELLED                            # 用户取消排队中的任务（另一会话落库）
+    db.commit()
+    release.set()
+    await engine.wait_idle()
+    db.refresh(waiting)
+    assert waiting.status == CANCELLED and waiting.provider_task_id is None

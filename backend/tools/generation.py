@@ -68,6 +68,27 @@ async def _resolve_audio_refs(ctx, audio_ids: list[str], model_id: str) -> list[
     return urls
 
 
+def auto_voice_refs(project, base_prompt: str, exclude: list[str] | None = None) -> dict[str, str]:
+    """项目角色固定音色 → 本镜自动附带的音色样本 {asset_id: 角色名}。
+    角色名出现在本镜提示词原文即附带（只借音色）。绑定是项目级的、不写回逐镜 audio_refs，
+    所以分镜展示端（提示词页「引用音频」）用同一判定算出将附带的样本，与实际提交给模型的一致。"""
+    out: dict[str, str] = {}
+    for name, aid in (jload(project.voices_json) or {}).items() if project is not None else []:
+        if aid and aid not in (exclude or []) and name in base_prompt:
+            out[aid] = name
+    return out
+
+
+def voice_ref_note(voice_of: dict[str, str], audio_ids: list[str]) -> str:
+    """自动附带音色样本的提示词追加块（官方「音色参考」写法）：只借音色，台词仍按本镜所写。编号 = 音频数组里的序号。"""
+    if not voice_of:
+        return ""
+    num = {aid: i for i, aid in enumerate(audio_ids, 1)}
+    return "[声音参考] " + "\n".join(
+        f"{name}的说话音色参考@音频{num[aid]}，只借用音色，不使用@音频{num[aid]} 的原台词、背景音乐或其他声音；"
+        f"台词按本镜所写。" for aid, name in voice_of.items())
+
+
 def _create_task(ctx, kind: str, model_id: str, params: dict, est: int,
                  key: str, shot_id: str | None, description: str) -> Task:
     params = {**params, "description": description}
@@ -297,11 +318,8 @@ async def generate_video(ctx, args):
         return {"error": f"{model} 不支持 {resolution}，支持: {m.get('resolutions')}"}
     # 音频参考（官方 reference_audio）：显式 audio_refs 在前（数组顺序即提示词里的 @音频N）；项目角色固定音色在后——
     # voices 里绑定的角色名出现在本镜提示词即自动附带其声音样本，只借音色，台词仍按提示词所写
-    voice_of: dict[str, str] = {}   # 自动附带的音色样本 asset_id → 角色名
-    for name, aid in (jload(ctx.project.voices_json) or {}).items():
-        if aid not in audio_ids and name in base_prompt:
-            audio_ids.append(aid)
-            voice_of[aid] = name
+    voice_of = auto_voice_refs(ctx.project, base_prompt, audio_ids)   # 已显式引用的样本不重复附带
+    audio_ids += list(voice_of)
     if audio_ids:
         if not m.get("audio_ref"):
             avail = [mid for mid, mm in config.registry()["models"].items() if mm.get("audio_ref")]
@@ -337,11 +355,8 @@ async def generate_video(ctx, args):
 
     ref_urls = await _resolve_refs(ctx, ref_ids, model)
     audio_urls = await _resolve_audio_refs(ctx, audio_ids, model)
-    if voice_of:   # 自动附带的音色样本：逐角色写明只借音色（官方「音色参考」写法），台词仍按本镜所写
-        num = {aid: i for i, aid in enumerate(audio_ids, 1)}
-        prompt += "\n[声音参考] " + "\n".join(
-            f"{name}的说话音色参考@音频{num[aid]}，只借用音色，不使用@音频{num[aid]} 的原台词、背景音乐或其他声音；"
-            f"台词按本镜所写。" for aid, name in voice_of.items())
+    if voice_of:   # 逐角色写明只借音色：提示词页展示的「音色参考」与这里追加的是同一段文字
+        prompt += "\n" + voice_ref_note(voice_of, audio_ids)
     if mode == "i2v" and ref_ids and is_sheet(ctx.db.get(Asset, ref_ids[0])):
         # 首帧图是角色设定图（多视图排版）：不能作首帧（否则成片第一帧就是设定图），改走参考模式
         if "r2v" not in m.get("capabilities", []):
@@ -403,7 +418,7 @@ async def generate_video(ctx, args):
             "candidates": candidates, "est_cents": est_total, "est_yuan": round(est_total / 100, 2), "model": model,
             **({"warnings": warnings} if warnings else {}),
             "note": "异步任务已入队，通常 1-5 分钟完成。est_cents 单位为分，向用户报价用 est_yuan（元）。完成后产物自动归档，用 task_status 查询进度；"
-                    "多候选全部完成后用 review_video 逐个核查、select_shot_asset 选片。"}
+                    "多候选全部完成后向用户展示，由用户预览选定（select_shot_asset 换产物）；不要自动核查视频、不要自动重生成。"}
 
 
 async def generate_image(ctx, args):
@@ -468,9 +483,14 @@ async def generate_image(ctx, args):
                                "不要把色卡、色块或色板排版画进画面。")
     ref_urls = await _resolve_refs(ctx, ref_ids, model)
     params = {"prompt": prompt, "ref_urls": ref_urls, "parameters": parameters,
-              "refs": sorted(ref_ids)}   # refs 留存供素材精修面板回显参考图
+              "refs": sorted(ref_ids),   # refs 留存供素材精修面板回显参考图
+              "raw_prompt": raw_prompt}   # 用户原描述（未追加版式 / 色调说明）：素材工作台输入框据此回填
+    for k in ("parent_asset_id", "origin"):
+        # 素材工作台直接生成（REST 入口传入，对话工具不带）：归档时挂成被编辑素材的新版本，终态不唤醒 Agent
+        if args.get(k):
+            params[k] = args[k]
     if sheet:
-        params["sheet"] = True   # 归档时记入素材 meta.sheet：逐镜生成/核查据此把设定图当角色外观参考
+        params["sheet"] = True   # 归档时记入素材 meta.sheet：逐镜生成/生成前素材审查据此把设定图当角色外观参考
     if tone_card:
         params["tone_card"] = True   # 归档时记入素材 meta：之后的场景图自动以它为色彩基准
         params["tone_note"] = raw_prompt.replace(TONE_CARD_BLOCK, "").strip()[:_TONE_NOTE_MAX]
@@ -478,6 +498,9 @@ async def generate_image(ctx, args):
     attempt = 0
     spec = {"kind": "image", "project": ctx.project.id,
             "model": model, "prompt": prompt, "refs": sorted(ref_ids), "params": parameters}
+    if args.get("request_id"):
+        # 工作台每次点击带一个新请求号：同一次点击重发仍被幂等拦截，再点一次「重新生成」则出新图（对话工具口径不变）
+        spec["request_id"] = str(args["request_id"])[:64]
     while True:
         key = _idem_key(spec, attempt)
         existing = _find_existing(ctx.db, key)
@@ -486,6 +509,7 @@ async def generate_image(ctx, args):
         if existing.status not in TERMINAL or existing.status == ARCHIVED:
             return {"task_id": existing.id, "status": existing.status, "deduplicated": True,
                     "est_cents": existing.cost_est_cents, "est_yuan": round(existing.cost_est_cents / 100, 2),
+                    **({"result_asset_id": existing.result_asset_id} if existing.result_asset_id else {}),
                     "note": "相同生成请求已存在（幂等拦截）。"}
         attempt += 1
     t = _create_task(ctx, "image", model, params, est, key, None, args.get("description") or prompt[:80])

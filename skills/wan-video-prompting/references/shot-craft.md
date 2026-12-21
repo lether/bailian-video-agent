@@ -30,11 +30,10 @@ storyboarder 与 Supervisor 按需加载：切镜规则、景别运镜映射与�
 - 音色样本：尽量只有一个人在说话、声音清楚；还没制作的素材先用名称记录，上传后再绑实际编号。
 
 ## 执行纪律（生成与交付阶段，Supervisor 派发时对照）
-1. 先跑 1 个测试镜头（480P/快速档）验证画风与主体，通过后再批量。
-2. 关键镜头 candidates=2–3；完成后逐个 review_video（传 ref_asset_id 做身份比对），
-   select_shot_asset 选片——换产物后旧核查失效，必须复验。
-3. 不达标镜头：采纳核查 suggestion 改写提示词（storyboard_update）或换参考图重试（≤2 次）；原参数重试会被幂等拦截。
-4. 全部镜头通过后 review_continuity 接缝裁决；裁决结论写入 edit_plan_create 的 seams（S8）。
+1. 生成前审查已完成（素材达标/提示词可生成/go），再跑 1 个测试镜头（480P/快速档）验证画风与主体，用户看过后再批量。
+2. 关键镜头 candidates=2–3；多候选由用户预览后选定，select_shot_asset 换产物。
+3. 用户要求重做的镜头：按用户意见（或用户要求做的检查结论）改写提示词（storyboard_update）或换参考图；原参数重试会被幂等拦截；不自行重生成。
+4. 全部镜头产物就绪后按接缝预设（seam_to_next）与场末转场意图写 edit_plan_create 的 seams（S8）；用户要求检查接缝时才用 review_continuity。
 5. compose_video 传 edit_plan_id 执行剪辑计划（逐缝转场/裁剪/调色/J-cut/BGM）；直接模式才用 crossfade_sec。
 6. 改稿只动受影响镜头（storyboard_update），其余产物复用；改稿出的新版本是草稿，需重新 storyboard_confirm。
 

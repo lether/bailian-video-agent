@@ -82,22 +82,23 @@ def _shrink_warning(old_text: str, new_text: str) -> dict:
     return {}
 
 
-BEAT_MAX_AVG_SEC = 6   # 剧本密度下限：平均每拍不超过 6 秒（常规 3-5 秒）
+BEAT_MAX_AVG_SEC = 6   # 剧本密度下限：平均每镜不超过 6 秒（常规 3-5 秒）
 
 
 def _density_warning(beats) -> dict:
-    """剧本过稀提示（只卡下限、不设字数上限）：长片最常见的偷懒是把一拍拉到十几秒、一场只写一句话。"""
+    """剧本过稀提示（只卡下限、不设字数上限）：长片最常见的偷懒是把一镜拉到十几秒、一场只写一句话。
+    剧本口径为镜头脚本（beats 的一拍 = 一镜），提示文案对编剧与用户都说「镜」。"""
     total = sum(b.get("duration_sec", 0) for b in beats) if isinstance(beats, list) else 0
     if not beats or not total or len(beats) >= total / BEAT_MAX_AVG_SEC:
         return {}
-    return {"warning": f"剧本过稀：{len(beats)} 拍 / {total} 秒（平均 {total / len(beats):.1f} 秒/拍，"
-                       f"上限 {BEAT_MAX_AVG_SEC} 秒/拍，常规 3-5 秒）。每拍只写一个动作或一句台词，"
-                       "把长拍拆成多个节拍、每场写成多拍的动作链与对话来回后再交接："
-                       "只改部分位置用 script_update(mode=patch, idx=起始拍序号, remove=被替换拍数, beats=新拍)，"
+    return {"warning": f"剧本过稀：{len(beats)} 镜 / {total} 秒（平均 {total / len(beats):.1f} 秒/镜，"
+                       f"上限 {BEAT_MAX_AVG_SEC} 秒/镜，常规 3-5 秒）。每镜只写一个动作或一句台词，"
+                       "把长镜拆成多个镜头、每场写成多镜的动作链与对话来回后再交接："
+                       "只改部分位置用 script_update(mode=patch, idx=起始镜序号, remove=被替换镜数, beats=新镜头)，"
                        "整体重写才用 mode=replace。"}
 
 
-SCENE_MIN_BEATS = 3   # 一场至少 3 拍（起—变—结果），一场一句话即过薄
+SCENE_MIN_BEATS = 3   # 一场至少 3 镜（起—变—结果），一场只有一句话即过薄
 
 
 def _scene_cap() -> int:
@@ -106,7 +107,7 @@ def _scene_cap() -> int:
 
 
 def _scene_stats(beats) -> list:
-    """按场景标题相同的连续拍归场（与自检清单同口径），返回 [scene, 拍数, 秒数] 序列。"""
+    """按场景标题相同的连续镜归场（与自检清单同口径），返回 [scene, 镜数, 秒数] 序列。"""
     stats: list = []
     for b in beats if isinstance(beats, list) else []:
         if not isinstance(b, dict):
@@ -122,11 +123,11 @@ def _scene_stats(beats) -> list:
 
 
 def _scene_warning(beats) -> dict:
-    """场次结构检查：一场过薄（不足 3 拍）或过长（超过单次生成时长上限）都在工具结果里确定性提示。"""
+    """场次结构检查：一场过薄（不足 3 镜）或过长（超过单次生成时长上限）都在工具结果里确定性提示。"""
     cap = _scene_cap()
     stats = _scene_stats(beats)
     long_scenes = [f"「{n}」{sec} 秒" for n, cnt, sec in stats if n and sec > cap]
-    thin_scenes = [f"「{n}」只有 {cnt} 拍" for n, cnt, sec in stats if n and cnt < SCENE_MIN_BEATS]
+    thin_scenes = [f"「{n}」只有 {cnt} 镜" for n, cnt, sec in stats if n and cnt < SCENE_MIN_BEATS]
     issues = []
     if long_scenes:
         issues.append(f"超长场 {len(long_scenes)} 个：{'、'.join(long_scenes[:5])}"
@@ -134,29 +135,29 @@ def _scene_warning(beats) -> dict:
                       "把超长场拆成多个场：地点、时间或人物目标任一变化即另起一场，新场写清场景标题")
     if thin_scenes:
         issues.append(f"过薄场 {len(thin_scenes)} 个：{'、'.join(thin_scenes[:5])}"
-                      f"（一场至少 {SCENE_MIN_BEATS} 拍，走完起—变—结果）；"
-                      "把薄场写细成多拍的动作链与对话来回，或并入相邻场")
+                      f"（一场至少 {SCENE_MIN_BEATS} 镜，走完起—变—结果）；"
+                      "把薄场写细成多镜的动作链与对话来回，或并入相邻场")
     if not issues:
         return {}
     return {"warning": "；".join(issues) + "。"}
 
 
 def _quality_warning(beats) -> dict:
-    """密度（每拍秒数）与场次结构（一场多拍、场总时长不超过单次生成上限）两类问题合并成一条提示。"""
+    """密度（每镜秒数）与场次结构（一场多镜、场总时长不超过单次生成上限）两类问题合并成一条提示。"""
     msgs = [w["warning"] for w in (_density_warning(beats), _scene_warning(beats)) if w]
     return {"warning": " ".join(msgs)} if msgs else {}
 
 
 def _progress_note(brief, beats, total) -> str:
-    """分批落库的完成度（确定性检查，防首批写完就交接）：节拍总时长明显少于简报总时长 = 还有批次没写。"""
+    """分批落库的完成度（确定性检查，防首批写完就交接）：镜头总时长明显少于简报总时长 = 还有批次没写。"""
     want = jload(brief.content_json).get("total_duration") if brief is not None else None
     if not isinstance(want, (int, float)) or isinstance(want, bool) or not want \
             or abs(total - want) <= max(2, want * 0.05):
         return ""
     if total < want:
-        return (f" 尚未写完：现有 {len(beats)} 拍共 {total} 秒，简报总时长 {want} 秒；"
-                "请继续用 script_update(mode=append) 写下一批（每批不超过 30 拍），写满总时长后再交接。")
-    return f" 注意：节拍总时长 {total} 秒已超出简报的 {want} 秒，如非用户要求请先与用户确认。"
+        return (f" 尚未写完：现有 {len(beats)} 镜共 {total} 秒，简报总时长 {want} 秒；"
+                "请继续用 script_update(mode=append) 写下一批（每批不超过 30 镜），写满总时长后再交接。")
+    return f" 注意：镜头总时长 {total} 秒已超出简报的 {want} 秒，如非用户要求请先与用户确认。"
 
 
 _PROLOGUE_NUM = re.compile(r"\d+(\.\d+)?")   # 序章「总时长」标签值里的秒数（「90 秒」取 90）
@@ -266,7 +267,7 @@ def _bad_transition(beats) -> str:
     for i, b in enumerate(beats):
         t = b.get("transition")
         if t is not None and t not in ffmpeg.SCRIPT_TRANSITIONS:
-            return (f"第 {i + 1} 拍 transition 非法: {t}"
+            return (f"第 {i + 1} 镜 transition 非法: {t}"
                     f"（可选 {'/'.join(ffmpeg.SCRIPT_TRANSITIONS)}，缺省 cut 硬切）")
     return ""
 
@@ -287,7 +288,7 @@ async def script_create(ctx, args):
     ctx.db.flush()
     return {"script_id": s.id, "status": s.status, "beats": len(beats),
             "total_duration_sec": total, **_quality_warning(beats),
-            "note": "剧本为草稿：向用户展示节拍/台词/情绪曲线与资产清单，获同意后 script_confirm。"
+            "note": "剧本为草稿：向用户展示各场镜头（画面/声音/时长）与角色·场景·道具清单，获同意后 script_confirm。"
                     + _progress_note(brief, beats, total)}
 
 
@@ -308,16 +309,16 @@ async def script_update(ctx, args):
     appended = 0
     patched = {}
     if mode == "append":
-        # 扩写追加：只传新节拍，现有节拍在库内逐字保留
+        # 扩写追加：只传新镜头，现有镜头在库内逐字保留
         appended = len(beats)
         beats = old + beats
     elif mode == "patch":
-        # 局部改写：从第 idx 拍起用新拍替换连续 remove 拍（默认与新拍数相同），其余节拍在库内逐字保留
+        # 局部改写：从第 idx 镜起用新镜替换连续 remove 镜（默认与新镜数相同），其余镜头在库内逐字保留
         at, rm = args.get("idx"), args.get("remove", len(beats))
         if type(at) is not int or type(rm) is not int or rm < 0 \
                 or not 0 <= at <= len(old) or at + rm > len(old):
-            return {"error": f"patch 位置非法：idx={at} remove={rm}（现有 {len(old)} 拍；idx 从 0 起，"
-                             "idx+remove 不得超过节拍数，remove 缺省等于新拍数）"}
+            return {"error": f"patch 位置非法：idx={at} remove={rm}（现有 {len(old)} 镜；idx 从 0 起，"
+                             "idx+remove 不得超过镜头数，remove 缺省等于新镜数）"}
         patched = {"idx": at, "removed": rm, "added": len(beats)}
         beats = old[:at] + beats + old[at + rm:]
     total = sum(b.get("duration_sec", 0) for b in beats)
@@ -326,7 +327,7 @@ async def script_update(ctx, args):
     s.status = "draft"
     stale = mark_storyboards_stale(ctx.db, ctx.project.id)
     canon.record_decision(ctx.db, ctx.project,
-                          f"剧本改稿（{mode}）：现 {len(beats)} 节拍/{total}s，回草稿待重新确认")
+                          f"剧本改稿（{mode}）：现 {len(beats)} 镜/{total}s，回草稿待重新确认")
     ctx.db.flush()
     return {"script_id": s.id, "status": s.status, "beats": len(beats), "total_duration_sec": total,
             **({"appended": appended} if appended else {}),
@@ -334,7 +335,7 @@ async def script_update(ctx, args):
             **({"stale_storyboards": stale} if stale else {}),
             **(_shrink_warning(old_beats, jdump(beats)) if mode == "replace" else {}),
             **_quality_warning(beats),
-            "note": "剧本已更新并回草稿：向用户展示修改后节拍，获同意后重新 script_confirm；"
+            "note": "剧本已更新并回草稿：向用户展示修改后的镜头，获同意后重新 script_confirm；"
                     "若分镜已存在，需据新剧本重新切镜；总时长变化时同步 brief.total_duration。"
                     + (" 现有分镜已同步回草稿：按新剧本调整后需用户重新确认才会生成。" if stale else "")
                     + _progress_note(ctx.db.get(Brief, s.brief_id) if s.brief_id else None, beats, total)}
@@ -353,7 +354,7 @@ def confirm_script(db, project, script_id: str, source: str = "user") -> dict:
         s.content_json = jdump(c)
     s.status = "confirmed"
     canon.record_decision(db, project,
-                          f"S2 剧本确认：{len(c.get('beats') or [])}节拍，"
+                          f"S2 剧本确认：{len(c.get('beats') or [])}镜，"
                           f"角色={(c.get('manifest') or {}).get('characters', [])}", source=source)
     db.flush()
     return {"ok": True, "script_id": s.id, "status": s.status}
@@ -537,18 +538,25 @@ registry.register(
     story_update,
 )
 registry.register(
-    "script_create", "S2 剧本生成：按简报写场景节拍（scene/action/dialogue_or_narration/emotion/"
-    "duration_sec/shot_hints）与资产清单 manifest（characters/scenes/props）。节拍只写戏，不写来源章节等出处标注；"
-    "剧本密度：每拍 3-5 秒（上限 6 秒）、一拍一个动作或一句台词、一场多拍（至少 3 拍）；"
-    "场末拍可写 transition 转场意图（cut 硬切缺省 / dissolve 叠化 / fadeblack 黑场 / fadewhite 白场），页面靠右标记据此显示；"
+    "script_create", "S2 剧本生成：把故事（或用户直接给出的想法）写成镜头脚本——给普通用户看的剧本，按场景分组、"
+    "逐镜写清画面/声音/时长；提示词师再据它设计景别运镜、写成提示词。"
+    "每镜 {scene, action, speaker, emotion, dialogue_or_narration, sound, duration_sec, transition}："
+    "scene 写「地点 · 时间」的大白话（如「老屋客厅 · 黄昏」，不写内/外 日/夜这类剧本行头）；"
+    "action 写这一镜观众看得见的画面（谁在哪做什么、表情动作的变化、关键环境细节，不写心理与抒情）；"
+    "有台词填 speaker/emotion/dialogue_or_narration（谁、什么语气、说了什么），有环境音/音效/配乐填 sound，都没有就留空。"
+    "不写景别、运镜、特写、推拉摇移等镜头术语——那是提示词阶段的事；剧本只写戏，不写来源章节等出处标注。"
+    "剧本密度：每镜 3-5 秒（上限 6 秒）、一镜只做一件事（一个动作或一句台词）、一场多镜（至少 3 镜）；"
+    "每场最后一镜可写 transition 转场意图（cut 硬切缺省 / dissolve 叠化 / fadeblack 黑场 / fadewhite 白场），页面靠右标记据此显示；"
     f"一场总时长 ≤{config.max_video_duration()} 秒（默认视频模型单次生成的最长时长），超长场拆成多个场；"
-    "预计超过 30 拍时分批写（首批用本工具，后续 script_update mode=append）。草稿需用户确认。"
+    "预计超过 30 镜时分批写（首批用本工具，后续 script_update mode=append）。草稿需用户确认。"
     "synopsis 直达模式（简报 synopsis=true）下可据概要简报直接产剧本，与概要一并确认。",
     {"type": "object", "properties": {
         "brief_id": {"type": "string"},
         "beats": {"type": "array", "items": {"type": "object"},
-                  "description": "节拍数组：每拍 {scene, action, dialogue_or_narration, speaker, emotion, "
-                                "duration_sec, shot_hints}，单拍 3-5 秒（上限 6 秒）"},
+                  "description": "镜头数组（beats 的一拍 = 一镜）：每镜 {scene, action, speaker, emotion, dialogue_or_narration, "
+                                "sound, duration_sec, transition}。scene=地点 · 时间；action=画面（观众看得见的内容）；"
+                                "speaker/emotion/dialogue_or_narration=谁、什么语气、说了什么；sound=环境音/音效/配乐（可空）；"
+                                "单镜 3-5 秒（上限 6 秒），一镜只做一件事"},
         "manifest": {"type": "object", "description": "S3 资产清单（随剧本一并产出，定妆照/场景/道具准备依据）：键名用英文 "
                     "characters/scenes/props，条目为字符串或 {name, appearance/description} 对象；"
                     "角色外观逐字描述写入后成身份锁源头"},
@@ -556,21 +564,22 @@ registry.register(
     script_create,
 )
 registry.register(
-    "script_update", "剧本扩写/改稿：mode=replace（默认，整体重写 beats，未涉及节拍逐字保留）；"
-    "mode=append（扩写追加：只传新节拍，现有节拍自动保留）；"
-    "mode=patch（局部改写：idx 起用新拍替换连续 remove 拍，其余节拍自动保留；拆拍、把某场写细、改几拍用它）。"
+    "script_update", "剧本扩写/改稿：mode=replace（默认，整体重写 beats，未涉及镜头逐字保留）；"
+    "mode=append（扩写追加：只传新镜头，现有镜头自动保留）；"
+    "mode=patch（局部改写：idx 起用新镜替换连续 remove 镜，其余镜头自动保留；拆镜、把某场写细、改几镜用它）。"
     "manifest 不传则逐字保留（身份锁源头）；"
     "总时长自动按 beats 重算。剧本回草稿需重新 script_confirm；已确认的分镜会同步回草稿，"
     "需据新剧本 storyboard_update 调整并让用户重新确认后才会生成。",
     {"type": "object", "properties": {
         "script_id": {"type": "string"},
         "mode": {"type": "string", "enum": ["replace", "append", "patch"],
-                 "description": "replace=整体替换（默认）；append=只传新节拍追加 到末尾；"
-                                "patch=只替换指定位置的节拍（配合 idx/remove）"},
+                 "description": "replace=整体替换（默认）；append=只传新镜头追加到末尾；"
+                                "patch=只替换指定位置的镜头（配合 idx/remove）"},
         "beats": {"type": "array", "items": {"type": "object"},
-                  "description": "replace 时为全部节拍；append 时仅为新增节拍；patch 时为替换进去的新节拍；至少 1 拍"},
-        "idx": {"type": "integer", "description": "仅 patch：起始拍序号（从 0 起）"},
-        "remove": {"type": "integer", "description": "仅 patch：被替换的拍数，缺省等于新拍数（可为 0，即纯插入）"},
+                  "description": "replace 时为全部镜头；append 时仅为新增镜头；patch 时为替换进去的新镜头；至少 1 镜"
+                                "（每镜字段同 script_create：scene/action/speaker/emotion/dialogue_or_narration/sound/duration_sec/transition）"},
+        "idx": {"type": "integer", "description": "仅 patch：起始镜序号（从 0 起）"},
+        "remove": {"type": "integer", "description": "仅 patch：被替换的镜数，缺省等于新镜数（可为 0，即纯插入）"},
         "manifest": {"type": "object", "description": "可选：仅用户明确要求改设定时传，否则逐字保留"},
     }, "required": ["script_id", "beats"]},
     script_update,
@@ -586,8 +595,9 @@ registry.register(
     "effect 为叠化类转场的样式：fade 叠化（缺省）/fadeblack 黑场/fadewhite 白场/wipeleft 左擦除/"
     "wiperight 右擦除/wipeup 上擦除/wipedown 下擦除/slideleft 左滑/slideright 右滑/slideup 上滑/"
     "slidedown 下滑/circleopen 圆形展开/zoomin 推近；"
-    "引用 review_continuity 裁决；剧本场末转场意图（storyboard_get 的 scene_transitions，含 after_shot_idx/effect）"
-    "应落到对应场界缝：transition=xfade + effect 照抄，除非接缝裁决另有要求；叠化时长不得超过相邻两片段较短者）、每镜裁剪 trims（shot_idx/in_sec/out_sec）、"
+    "接缝按分镜预设（storyboard_get 的逐镜 seam_to_next：bridge 用 xfade，chain/cut/match 硬切；分镜带有用户要求产生的接缝检查结论 continuity_review 时从其结论）；"
+    "剧本场末转场意图（storyboard_get 的 scene_transitions，含 after_shot_idx/effect）"
+    "应落到对应场界缝：transition=xfade + effect 照抄，除非接缝检查结论另有要求；叠化时长不得超过相邻两片段较短者）、每镜裁剪 trims（shot_idx/in_sec/out_sec）、"
     "字幕 subtitles（start_sec/end_sec/text，成片时间线）、统一调色 color.preset、"
     "声音 audio（bgm_asset_id/jcut_sec 单条配乐，或 bgm_tracks=[{asset_id,start_sec,end_sec,volume,...}] 多条配乐叠加）。"
     "compose_video 的执行依据。",

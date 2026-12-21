@@ -62,7 +62,7 @@ svg { display: block }
 .view { display: none; flex: 1; min-height: 0; flex-direction: column }
 .view.on { display: flex }
 
-/* ===== 分镜提示词（S4 一次写成 / S6 生成 / S7 核查） ===== */
+/* ===== 分镜提示词（S4 一次写成 / S6 生成） ===== */
 .pw-top { padding: 14px 22px 4px; font-size: 12.5px; color: var(--sub) }
 .pw-scroll { flex: 1; overflow-y: auto; overflow-x: hidden; padding: 10px 22px 40px }
 /* 束状行（原型：docs/原型-提示词行束状排列 · 左右束）：六列不再横向平铺，而是三个束组 ——
@@ -100,34 +100,41 @@ svg { display: block }
 .script-toolbar .chip.ok { background: var(--lime-tint); color: var(--lime-ink) }
 .script-toolbar .chip.warn { background: #fdf0dc; color: #b7791f }
 .script-scroll { flex: 1; overflow-y: auto; padding: 44px 24px 80px }
-/* 标准剧本排版（spec script 样张）：场景标题靠左加粗、动作段通栏、角色名/括号提示/台词居中收窄、转场靠右；
-   一场内动作与台词连续往下走，不加每拍标题条；等宽拉丁 + 宋体中文，贴近 Courier 剧本样张 */
-.screenplay { max-width: 760px; margin: 0 auto; color: #3f3f46; font-family: "Courier New", "Songti SC", "STSong", "Noto Serif SC", monospace; font-size: 15.5px; line-height: 1.95 }
-/* 可编辑剧本：输入控件透明化，保持剧本格式排版；聚焦时虚线下划线提示可改 */
+/* 镜头脚本（给普通用户看的剧本）：场 = 场景名（地点 · 时间）+ 一叠镜头卡；每张卡 = 镜号与时长 + 画面 + 声音。
+   无衬线字体 + 卡片式排版，不套专业剧本的等宽样张、居中角色名与场头行话 */
+.screenplay { max-width: 760px; margin: 0 auto; color: #3f3f46; font-family: "Geist", "PingFang SC", "Noto Sans SC", system-ui, sans-serif; font-size: 14.5px; line-height: 1.8 }
+/* 可编辑剧本：输入控件透明化，保持镜头卡排版；聚焦时虚线下划线提示可改 */
 .sp-in { border: none; outline: none; background: transparent; font-family: inherit; font-size: inherit; color: inherit; line-height: inherit; letter-spacing: inherit; width: 100%; border-bottom: 1px dashed transparent; padding: 0 }
 .sp-in:focus { border-bottom-color: var(--dim) }
 .sp-in::placeholder { color: var(--faint); font-weight: 400; font-style: normal }
-textarea.sp-in { display: block; resize: none; overflow: hidden; min-height: 1.95em }
-.scene-meta { font-size: 11px; color: var(--dim); letter-spacing: .04em; margin-bottom: 4px; font-family: "Geist", "PingFang SC", "Noto Sans SC", system-ui, sans-serif }
-.sp-scene { font-weight: 700; font-size: 16.5px; letter-spacing: .05em; color: var(--ink); margin-bottom: 14px }
-.sp-action { margin-bottom: 10px }
-.sp-char { text-align: center; margin: 14px 0 2px; color: #3f3f46; font-weight: 700; letter-spacing: .12em }
-.sp-paren { text-align: center; font-style: italic; margin-bottom: 2px; color: var(--dim); font-size: 13.5px }
-.sp-dial { text-align: center; max-width: 62%; margin: 0 auto 12px }
-/* 第七元素镜头提示：独立成行靠左、置于该拍动作之前（INSERT - 主体 / CLOSE ON - 主体），极少用 */
-.sp-shot { margin: 0 0 10px; letter-spacing: .04em }
-/* 剧本创作直播：节拍只读上屏（落库后换回可编辑全文）；空段落不占版面，光标挂在正在写的段 */
+textarea.sp-in { display: block; resize: none; overflow: hidden; min-height: 1.8em }
+.scene-meta { font-size: 11px; color: var(--dim); letter-spacing: .04em; margin-bottom: 4px }
+.sp-scene { font-weight: 700; font-size: 17px; letter-spacing: .02em; color: var(--ink); margin-bottom: 14px }
+/* 镜头卡：浅底圆角卡，镜号徽标 + 靠右时长；「画面」「声音」各占一行，左标签右内容 */
+.shot-card { position: relative; background: #fcfcfd; border: 1px solid var(--line2); border-radius: 12px; padding: 9px 14px 6px; margin-bottom: 10px; transition: border-color .15s, background .15s }
+.shot-card:hover, .shot-card:focus-within { background: #fff; border-color: #d4d4d8 }
+.shot-head { display: flex; align-items: baseline; gap: 10px; margin-bottom: 2px }
+.shot-no { flex: none; font-size: 11px; font-weight: 700; color: var(--lime-ink); background: var(--lime-tint); border-radius: 999px; padding: 1px 9px; letter-spacing: .04em }
+.shot-dur { flex: none; margin-left: auto; font-size: 11.5px; color: var(--dim); font-variant-numeric: tabular-nums }
+.shot-row { display: flex; align-items: flex-start; gap: 10px }
+.shot-row + .shot-row { margin-top: 2px }
+.shot-row.empty { display: none } /* 直播稿：没有声音的镜头不出声音行 */
+.shot-lb { flex: none; width: 2.4em; font-size: 11.5px; color: var(--dim); letter-spacing: .1em; line-height: 1.8em; user-select: none }
+.shot-col { flex: 1; min-width: 0 }
+.shot-visual { color: #3f3f46 }
+/* 声音行：台词（谁 / 语气 / 说了什么）排成一行，环境音·音效·配乐另起一行 */
+.shot-say { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px }
+.shot-char { width: 9em; flex: none; font-weight: 600; color: var(--ink) }
+.shot-tone { width: 8em; flex: none; color: var(--dim); font-size: 13px }
+.shot-dial { flex: 1; min-width: 180px; color: var(--ink) }
+.shot-sound { color: var(--sub); margin-top: 2px }
+/* 剧本创作直播：镜头卡只读上屏（落库后换回可编辑全文）；空段落不占版面，光标挂在正在写的段 */
 .sp-ro { white-space: pre-wrap; word-break: break-word }
 .sp-ro:empty { display: none }
 .sp-ro.live-cur { display: block }
 .sp-ro.live-cur::after { content: "▍"; color: var(--ink); animation: wblink 1s steps(2) infinite }
 .sp-live-head { margin: 0 auto 26px; font-size: 12.5px; color: var(--dim); display: flex; align-items: center; gap: 8px; font-family: "Geist", "PingFang SC", "Noto Sans SC", system-ui, sans-serif }
-/* 开场转场 FADE IN: 靠左，与场末靠右标记呼应 */
-.sp-fadein { letter-spacing: .08em; margin: 0 0 30px }
-/* 拍号：左缘极淡的小数字，供「第 N 拍」改稿指令定位，不占正文宽度 */
-.script-beat { position: relative }
-.sp-n { position: absolute; left: -22px; top: 2px; font-size: 10.5px; color: var(--faint); font-family: "Geist", system-ui, sans-serif; user-select: none }
-/* 补写入口：悬停该拍才显现；预留一行高度避免悬停时版面抖动，空台词/空镜头提示平时不占版面 */
+/* 补写入口：悬停该镜才显现；预留一行高度避免悬停时版面抖动，没有台词/环境音的镜头平时不占版面 */
 .sp-add { display: flex; justify-content: flex-end; gap: 14px; height: 18px; visibility: hidden }
 .script-beat:hover .sp-add, .script-beat:focus-within .sp-add { visibility: visible }
 .sp-addbtn { border: none; background: none; padding: 0; font-size: 11px; color: var(--dim); font-family: "Geist", "PingFang SC", "Noto Sans SC", system-ui, sans-serif }
@@ -180,6 +187,8 @@ textarea.sp-in { display: block; resize: none; overflow: hidden; min-height: 1.9
 .story-chapter { max-width: 720px; width: 100%; margin: 0 auto; scroll-margin-top: 18px }
 /* 连续长卷：章与章之间留白 + 细分隔线，滚动即翻章 */
 .story-chapter + .story-chapter { margin-top: 54px; padding-top: 44px; border-top: 1px solid var(--line2) }
+/* 改稿直播：还没写到的新章之前垫着的旧章包在一层里，首章与前面的直播章之间同样留分隔 */
+.story-live-post > .story-chapter:first-child { margin-top: 54px; padding-top: 44px; border-top: 1px solid var(--line2) }
 .novel-top { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px }
 .novel-title { width: 100%; border: none; outline: none; background: transparent; text-align: center; font-family: "Songti SC", "STSong", "Noto Serif SC", serif; font-size: 20px; font-weight: 700; color: var(--ink); margin-bottom: 18px; border-bottom: 1px dashed transparent }
 .novel-title:focus { border-bottom-color: var(--dim) }
@@ -190,9 +199,10 @@ textarea.sp-in { display: block; resize: none; overflow: hidden; min-height: 1.9
 .live-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--lime-ink); animation: wblink 1s steps(2) infinite; flex: none }
 .live-chars { color: var(--sub) }
 .story-live-ch .live-tag { font-size: 11px; color: var(--lime-ink); background: var(--lime-tint); border-radius: 999px; padding: 2px 9px }
+.story-live-post .live-tag { font-size: 11px; color: var(--dim); background: var(--gray-bg); border-radius: 999px; padding: 2px 9px }
 .story-live-ch .novel-title { cursor: default }
 .novel-plain, .novel-live { white-space: pre-wrap; word-break: break-word }
-.story-live-ch:last-child .novel-live::after { content: "▍"; color: var(--ink); animation: wblink 1s steps(2) infinite }
+.story-live-ch:last-of-type .novel-live::after { content: "▍"; color: var(--ink); animation: wblink 1s steps(2) infinite }   /* 光标挂在最后一章直播章上（其后可能还垫着旧章，故不用 last-child） */
 /* 分镜提示词直播（S4）：提示词写在分镜参数里边写边显示，落库后让位给可编辑的正式视图 */
 .pw-live-bar b { font-size: 12.5px; color: var(--ink) }
 .desc-edit.live-ro { cursor: default; background: #fbfbfc }
@@ -257,6 +267,17 @@ textarea.sp-in { display: block; resize: none; overflow: hidden; min-height: 1.9
 .mcard .nm { font-size: 13px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
 .mcard .ds { font-size: 11px; color: var(--dim); margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
 .mcard .lock { display: inline-block; margin-top: 6px; font-size: 10.5px; font-weight: 700; background: var(--lime-tint); color: var(--lime-ink); border-radius: 999px; padding: 1px 8px }
+/* 音频栏：紧凑条目 + 内嵌播放器（不占正方形缩略图） */
+.acards { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 10px }
+.acard { display: flex; flex-direction: column; gap: 6px; border: 1px solid var(--line); border-radius: 10px; background: #fff; padding: 10px 12px 8px }
+.acard:hover { border-color: var(--dim) }
+.acard .ahead { display: flex; align-items: center; gap: 8px; min-width: 0 }
+.acard .aico { flex: none; width: 30px; height: 30px; border-radius: 8px; background: var(--gray-bg2); display: flex; align-items: center; justify-content: center; font-size: 16px }
+.acard .ainf { display: flex; flex-direction: column; gap: 1px; min-width: 0 }
+.acard .ainf b { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.acard .ainf small { font-size: 11.5px; color: var(--sub); overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.acard audio { width: 100%; height: 34px }
+.au-empty { padding: 2px; font-size: 13px; color: var(--sub) }
 .stylechip { display: flex; align-items: center; gap: 10px; border: 1px solid var(--line); border-radius: 10px; padding: 10px 14px; max-width: 560px }
 .stylechip .sw { width: 34px; height: 34px; border-radius: 8px; background: linear-gradient(135deg, #2b2118, #0e0c0a); flex: none }
 .stylechip .nm { font-size: 13px; font-weight: 600 }
@@ -314,6 +335,8 @@ textarea.sp-in { display: block; resize: none; overflow: hidden; min-height: 1.9
 .desc-edit:empty:before { content: attr(data-ph); color: var(--faint) }
 .desc-edit .mc { user-select: none }
 .sb-row .desc .meta { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 6px; color: var(--dim); font-size: 11px }
+/* 音色参考提示：角色固定音色由系统在生成时自动附带（只借音色），不是提示词里手写的引用 */
+.sb-row .desc .meta .vnote { color: var(--lime-ink); cursor: help }
 .sb-row .refs { display: flex; gap: 8px; flex-wrap: wrap }
 /* 引用素材按行换排：一行三张，多出的往下排（右束内宽 184 = 3×56 + 2×8），不横滚不挤占提示词 */
 .pw-scroll .refs:not(.arefs) { display: grid; grid-template-columns: repeat(3, 56px); gap: 8px; justify-content: start; align-content: start }
@@ -346,7 +369,9 @@ textarea.sp-in { display: block; resize: none; overflow: hidden; min-height: 1.9
 .filters { display: flex; gap: 6px }
 .fbtn { border: none; border-radius: 999px; padding: 6px 15px; font-size: 12.5px; background: var(--gray-bg); color: var(--sub) }
 .fbtn.on { background: var(--black); color: var(--black-ink); font-weight: 600 }
-.media-scroll { flex: 1; overflow-y: auto; padding: 0 22px 40px }
+/* 左侧分组目录：场景名较长，比故事/剧本目录略宽 */
+.media-toc { width: 232px }
+.media-scroll { flex: 1; min-width: 0; overflow-y: auto; padding: 4px 22px 40px }
 .media-empty { border: 1.5px dashed var(--faint); border-radius: var(--r); min-height: 290px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 9px }
 .media-empty .t { font-weight: 700; font-size: 15px }
 .media-empty .s { color: var(--sub); font-size: 13px }
@@ -356,9 +381,19 @@ textarea.sp-in { display: block; resize: none; overflow: hidden; min-height: 1.9
 .mtile .ph { aspect-ratio: 16/9; background: linear-gradient(135deg, #26282e, #101114); display: flex; align-items: center; justify-content: center; font-size: 26px; position: relative; overflow: hidden }
 .mtile .ph img { width: 100%; height: 100%; object-fit: cover }
 .mtile .ph .dur { position: absolute; right: 6px; bottom: 5px; font-size: 10px; color: #fff; background: rgba(0,0,0,.6); border-radius: 4px; padding: 0 5px }
-.mtile .inf { padding: 7px 10px; font-size: 12px; color: var(--sub); display: flex; justify-content: space-between; gap: 8px }
-.mtile .inf span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
-.mtile .inf .tag { flex: none; font-size: 10.5px; font-weight: 700; color: var(--lime-ink) }
+/* 分组：标题 + 数量，角色/场景组带类别小标 */
+.mgrp { margin-top: 24px }
+.mgrp:first-child { margin-top: 6px }
+.mgrp-h { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; font-size: 16px; font-weight: 700 }
+.mgrp-h .k { flex: none; font-size: 11px; font-weight: 700; color: var(--lime-ink); background: var(--lime-tint); border-radius: 999px; padding: 1px 8px }
+.mgrp-h .c { font-size: 13px; font-weight: 400; color: var(--dim) }
+/* 卡片：名称 + 类型/选片/日期一行 */
+.mtile .inf { padding: 7px 10px 8px; font-size: 12px; color: var(--sub); display: flex; flex-direction: column; gap: 5px }
+.mtile .inf .nm { color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.mtile .inf .mt { display: flex; align-items: center; gap: 8px; font-size: 11px; color: var(--dim); min-width: 0 }
+.mtile .inf .mt .kind { flex: none; font-weight: 700; color: var(--sub); background: var(--gray-bg2); border-radius: 999px; padding: 0 7px }
+.mtile .inf .mt .pick { flex: none; font-weight: 700; color: var(--lime-ink) }
+.mtile .inf .mt .dt { flex: none; margin-left: auto }
 
 /* ===== 剪辑（S8/S9）：素材库 + 播放器 + 三轨时间线（T1 字幕 / V1 视频 / A1 配乐） ===== */
 .tl-wrap { flex: 1; display: grid; grid-template-columns: 268px 1fr; grid-template-rows: minmax(0, 1fr); min-height: 0 }
@@ -462,7 +497,14 @@ textarea.sp-in { display: block; resize: none; overflow: hidden; min-height: 1.9
 .tl-clip.on { border-color: var(--lime); box-shadow: 0 0 0 2px rgba(154,230,0,.35) }
 .tl-clip.dragging { opacity: .4 }
 .tl-clip .lb { position: absolute; left: 0; right: 0; bottom: 0; display: flex; align-items: center; gap: 5px; padding: 10px 6px 3px; background: linear-gradient(transparent, rgba(0,0,0,.78)); color: #fff; font-size: 11px }
-.tl-clip .lb b { font-weight: 600; white-space: nowrap; text-shadow: 0 1px 2px rgba(0,0,0,.8) }
+.tl-clip .lb b { font-weight: 600; white-space: nowrap; text-shadow: 0 1px 2px rgba(0,0,0,.8); flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis }
+/* 素材片段（素材库视频直接入轨）：右上角「素材」角标与镜头片段区分；素材被删后虚线占位 */
+.tl-clip.free::after { content: "素材"; position: absolute; top: 3px; right: 4px; padding: 0 4px; border-radius: 3px; background: rgba(0,0,0,.55); color: #d4d4d8; font-size: 9px; line-height: 14px }
+@container (max-width: 52px) { .tl-clip.free::after { display: none } }
+.tl-clip.lost { border-style: dashed; border-color: #6b6b75; background: repeating-linear-gradient(135deg, #3a3d46 0 6px, #26282e 6px 12px) }
+/* 替换画面模式：可被替换的镜头片段虚线高亮，素材片段变淡（替换只针对镜头片段） */
+.tl-track.replacing .tl-clip.shot { outline: 2px dashed var(--lime); outline-offset: -3px; cursor: copy }
+.tl-track.replacing .tl-clip.free { opacity: .45 }
 .tl-clip .lb em { font-style: normal; color: #d4d4d8; white-space: nowrap }
 @container (max-width: 52px) { .tl-clip .lb b, .tl-clip .lb em { display: none } }
 /* 缝位转场按钮：位于相邻片段交界处；叠化时高亮，重叠区在下一片段左缘叠加渐变 */
@@ -536,7 +578,7 @@ textarea.sp-in { display: block; resize: none; overflow: hidden; min-height: 1.9
 .tl-pop-row input:disabled { opacity: .4 }
 .tl-pop-row b { min-width: 36px; text-align: right; font-variant-numeric: tabular-nums }
 .tl-pop-tip { margin-top: 8px; color: var(--dim); font-size: 11.5px }
-/* 应用内确认框（合成前核查闸门等） */
+/* 应用内确认框（合成闸门等） */
 .tl-cfm-mask { position: fixed; inset: 0; z-index: 70; background: rgba(21,23,29,.45); display: flex; align-items: center; justify-content: center }
 .tl-cfm { width: min(380px, 88vw); background: #fff; border-radius: 14px; padding: 18px 20px 16px; box-shadow: 0 16px 40px rgba(0,0,0,.22); font-size: 13.5px; line-height: 1.7; color: var(--ink) }
 .tl-cfm p { margin-bottom: 14px }
@@ -580,9 +622,6 @@ textarea.sp-in { display: block; resize: none; overflow: hidden; min-height: 1.9
 .gate .gt::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--lime) }
 .gate .gd { font-size: 12px; color: var(--sub); line-height: 1.6; margin-bottom: 9px; white-space: pre-wrap; word-break: break-word }
 .gate .row { display: flex; gap: 8px }
-.pause-banner { display: flex; align-items: center; gap: 10px; margin: 0 14px; padding: 7px 8px 7px 13px; border: 1px solid #f0dcb4; border-radius: 10px; background: #fdf6e8; color: #b7791f; font-size: 12px; line-height: 1.5 }
-.pause-banner span { flex: 1 }
-.pause-banner .gbtn { flex: none; padding: 4px 12px; font-size: 11.5px }
 .gbtn { border: 1px solid var(--line); background: #fff; border-radius: 999px; padding: 5px 14px; font-size: 12px; font-weight: 600; color: var(--ink); text-decoration: none; display: inline-flex; align-items: center; gap: 4px }
 .gbtn:hover { border-color: var(--dim) }
 .gbtn.pri { background: var(--black); border-color: var(--black); color: var(--black-ink) }
@@ -599,9 +638,14 @@ textarea.sp-in { display: block; resize: none; overflow: hidden; min-height: 1.9
 .send { width: 34px; height: 34px; border-radius: 50%; border: none; background: var(--black); color: var(--black-ink); display: flex; align-items: center; justify-content: center; font-size: 14px; flex: none }
 .send:hover { background: #000 }
 .send:disabled { background: var(--faint); cursor: not-allowed }
-.stop { width: 34px; height: 34px; border-radius: 50%; border: none; background: #d64545; color: #fff; display: flex; align-items: center; justify-content: center; font-size: 11px; flex: none; animation: stop-pulse 1.6s infinite }
-.stop:hover { background: #b93a3a }
-.stop:disabled { background: #9a9a94; animation: none; cursor: default }
+/* 暂停钮常驻输入框底栏：空闲=描边可暂停；运行中/待确认=红色（点击即时中断）；已暂停=琥珀色「▶」（点击恢复） */
+.pausebtn { width: 34px; height: 34px; border-radius: 50%; border: 1px solid var(--line); background: #fff; color: var(--sub); display: flex; align-items: center; justify-content: center; font-size: 12px; line-height: 1; flex: none }
+.pausebtn:hover { color: var(--ink); border-color: var(--dim) }
+.pausebtn.on { background: #d64545; border-color: #d64545; color: #fff; animation: stop-pulse 1.6s infinite }
+.pausebtn.on:hover { background: #b93a3a }
+.pausebtn.paused { background: #b7791f; border-color: #b7791f; color: #fff }
+.pausebtn.paused:hover { background: #96610f }
+.pausebtn:disabled { background: #9a9a94; border-color: transparent; color: #fff; animation: none; cursor: default }
 @keyframes stop-pulse { 50% { box-shadow: 0 0 0 4px rgba(214,69,69,.18) } }
 
 /* 输入框内底栏：上下文胶囊 + Skills 入口（对标现代 harness composer 布局） */
@@ -687,7 +731,7 @@ textarea.sp-in { display: block; resize: none; overflow: hidden; min-height: 1.9
 .modal-head { display: flex; align-items: center; gap: 10px; padding: 12px 16px; border-bottom: 1px solid var(--line2); font-size: 13.5px }
 .modal-body { flex: 1; min-height: 0; background: #000; display: flex; align-items: center; justify-content: center; overflow: hidden }
 .modal-body video, .modal-body img { max-width: 100%; max-height: 76vh; object-fit: contain }
-/* 素材详情工作台：左栏元信息/编辑/删除 + 右栏提示词/媒体卡/操作行 + 底部创作器 */
+/* 素材工作台：改描述直接出新一版（不经对话）。左栏描述/标签/角色卡语音/删除 + 右栏图片/设为/版本切换/重新生成 + 底部输入框 */
 .modal-card.ad-mode { width: min(1180px, 96vw); height: 88vh }
 .modal-body.ad-body { background: #fff; display: block; overflow: hidden; padding: 0 }
 .ad-wrap { display: flex; height: 100% }
@@ -699,7 +743,9 @@ textarea.sp-in { display: block; resize: none; overflow: hidden; min-height: 1.9
 .ad-tags { display: flex; flex-wrap: wrap; gap: 6px }
 .ad-input { width: 100%; border: 1px solid var(--line2); border-radius: 8px; background: var(--gray-bg); padding: 8px 10px; font-family: inherit; font-size: 12.5px; line-height: 1.7; color: #3f3f46; outline: none; resize: vertical }
 .ad-input:focus { border-color: var(--dim); background: #fff }
-.ad-refs { display: flex; flex-wrap: wrap; gap: 8px }
+/* 点文字即改：描述 / 标签悬停给出可编辑提示 */
+.ad-editable { cursor: text; border-radius: 8px; margin: 0 -6px; padding: 2px 6px; transition: background .15s }
+.ad-editable:hover { background: var(--gray-bg) }
 .ad-refth { display: flex; flex-direction: column; gap: 3px; width: 72px; border: none; background: transparent; cursor: pointer; padding: 0 }
 .ad-refth img { width: 72px; height: 72px; object-fit: cover; border-radius: 8px; border: 1px solid var(--line2) }
 .ad-refth span { font-size: 10.5px; color: var(--dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
@@ -710,8 +756,6 @@ textarea.sp-in { display: block; resize: none; overflow: hidden; min-height: 1.9
 .ad-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 18px 22px }
 .ad-meta { display: flex; align-items: center; gap: 10px; font-size: 12.5px; color: var(--dim); margin-bottom: 10px }
 .chip.kind { background: #e0e7ff; color: #3730a3; font-weight: 700; letter-spacing: .04em }
-.ad-prompt { font-size: 13.5px; line-height: 1.9; color: #3f3f46; margin-bottom: 14px; word-break: break-all }
-.ad-style { background: #fef3c7; color: #92400e; font-weight: 700; border-radius: 4px; padding: 1px 6px; margin-right: 6px }
 .ad-media { position: relative; display: inline-block; max-width: 100%; background: #18181b; border-radius: 12px; padding: 10px }
 .ad-media img, .ad-media video { display: block; max-width: 100%; max-height: 46vh; border-radius: 8px; object-fit: contain }
 .ad-media-ops { position: absolute; top: 16px; right: 16px; display: flex; gap: 6px }
@@ -743,6 +787,13 @@ textarea.sp-in { display: block; resize: none; overflow: hidden; min-height: 1.9
 .ad-comp-bar { display: flex; align-items: center; gap: 8px }
 .ad-comp-bar select { border: 1px solid var(--line2); border-radius: 8px; background: var(--gray-bg); padding: 6px 8px; font-family: inherit; font-size: 12px; color: #3f3f46; outline: none; max-width: 190px }
 #ad-send { flex: none; min-width: 96px; justify-content: center }
+/* 版本切换（同一张图在工作台出过不止一版时显示）与「生成中」遮罩 */
+.ad-vers { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--sub); white-space: nowrap }
+.ad-ver { width: 22px; height: 22px; padding: 0; border: 1px solid var(--line2); border-radius: 6px; background: var(--gray-bg); cursor: pointer; font-size: 15px; line-height: 1; color: var(--sub) }
+.ad-ver:disabled { opacity: .4; cursor: default }
+.ad-genmask { position: absolute; inset: 10px; z-index: 3; border-radius: 8px; background: rgba(24,24,27,.6); color: #fff; display: flex; align-items: center; justify-content: center; gap: 10px; font-size: 13.5px; pointer-events: none }
+.ad-genmask::before { content: ""; width: 16px; height: 16px; border: 2px solid rgba(255,255,255,.35); border-top-color: #fff; border-radius: 50%; animation: adspin 1s linear infinite }
+@keyframes adspin { to { transform: rotate(360deg) } }
 .modal-body audio { width: 80%; margin: 60px 0 }
 /* 角色卡语音：角色名 + 当前音色 + 选择语音（弹窗）/ 描述生成音色 */
 .ad-vrow { display: flex; gap: 6px }
@@ -811,6 +862,8 @@ textarea.sp-in { display: block; resize: none; overflow: hidden; min-height: 1.9
 .view-empty { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 9px; color: var(--dim); font-size: 13px; text-align: center; line-height: 1.8; padding: 30px }
 .view-empty .circ { width: 46px; height: 46px; border-radius: 50%; background: var(--gray-bg2); display: flex; align-items: center; justify-content: center; font-size: 19px }
 .view-empty .t { font-weight: 600; color: var(--sub); font-size: 14px }
+/* 创作直播起笔阶段的占位（故事/剧本/提示词共用）：正文一个字还没写出时也要有内容，不留一片空白 */
+.live-boiler { padding: 70px 30px }
 
 /* ===== 观测性：失败角标 / 任务详情 / 账本抽屉 ===== */
 #budget-pill { cursor: pointer }

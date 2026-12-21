@@ -464,14 +464,15 @@ async def test_chapter_revise_proposal_only(db, project, monkeypatch):
 
 
 async def test_script_beats_save_and_revise(db, project, monkeypatch):
-    """剧本内联编辑：白名单合并不改时长/结构键；单场改稿只返提案不写库。"""
+    """剧本内联编辑：白名单合并不改时长/结构键；sound 可改、旧稿的 shot_hints 不动；单场改稿只返提案不写库。"""
     from fastapi.testclient import TestClient
     from backend.app import app
     from backend.models import Script
     client = TestClient(app)
     sc = Script(project_id=project.id, brief_id="", status="confirmed", content_json=jdump({
         "beats": [{"scene": "礁石口", "action": "旧动作一", "dialogue_or_narration": "旧台词一",
-                   "speaker": "川川", "duration_sec": 12, "emotion_curve": [0.2, 0.8]},
+                   "speaker": "川川", "duration_sec": 12, "emotion_curve": [0.2, 0.8],
+                   "shot_hints": "特写", "sound": "海浪声"},
                   {"scene": "暗流", "action": "旧动作二", "duration_sec": 10}],
         "manifest": {"characters": ["川川"]}, "total_duration_sec": 22,
     }))
@@ -480,7 +481,7 @@ async def test_script_beats_save_and_revise(db, project, monkeypatch):
     # 保存：只改文字，时长/未知结构键/manifest 保留；回草稿
     r = client.post(f"/api/scripts/{sc.id}/beats", json={"beats": [
         {"scene": "礁石口·黄昏", "action": "新动作一", "dialogue_or_narration": "新台词一",
-         "speaker": "川川", "duration_sec": 999},
+         "speaker": "川川", "sound": "海浪拍岸，风声", "shot_hints": "该被忽略", "duration_sec": 999},
         {"scene": "暗流", "action": "新动作二"},
     ]})
     assert r.status_code == 200 and r.json()["status"] == "draft"
@@ -489,6 +490,8 @@ async def test_script_beats_save_and_revise(db, project, monkeypatch):
     assert c["beats"][0]["action"] == "新动作一" and c["beats"][0]["scene"] == "礁石口·黄昏"
     assert c["beats"][0]["duration_sec"] == 12                 # 时长不可经此端点改
     assert c["beats"][0]["emotion_curve"] == [0.2, 0.8]        # 非白名单键保留
+    assert c["beats"][0]["shot_hints"] == "特写"                # 旧稿的镜头术语不在白名单：界面不传也不改
+    assert c["beats"][0]["sound"] == "海浪拍岸，风声"           # 环境音/音效/配乐可内联修改
     assert c["manifest"] == {"characters": ["川川"]} and c["total_duration_sec"] == 22
     assert client.post(f"/api/scripts/{sc.id}/beats", json={"beats": []}).status_code == 400
 
@@ -505,7 +508,8 @@ async def test_script_beats_save_and_revise(db, project, monkeypatch):
     assert r.status_code == 200
     out = r.json()
     assert out["beat"]["dialogue_or_narration"] == "改后台词" and out["note"] == "口语化"
-    assert out["beat"]["shot_hints"] == ""                     # 白名单字段齐全
+    assert out["beat"]["sound"] == ""                       # 白名单字段齐全（环境音/音效/配乐）
+    assert "shot_hints" not in out["beat"]                  # 镜头术语退出内联白名单：提案不带、落库不动旧值
     db.expire_all()
     assert jload(db.get(Script, sc.id).content_json)["beats"][0]["action"] == "新动作一"  # 提案不落库
     assert client.post(f"/api/scripts/{sc.id}/beats/0/revise", json={"instruction": " "}).status_code == 400
@@ -513,8 +517,8 @@ async def test_script_beats_save_and_revise(db, project, monkeypatch):
 
 
 async def test_script_scene_revise_multi_beats(db, project, monkeypatch):
-    """一场多拍整场改稿：count>1 时整场各拍一起重写（拍数与各拍时长不变），只返提案不写库；
-    未保存编辑的工作副本优先入上下文；拍数不符 502、范围越界 404。"""
+    """一场多镜整场改稿：count>1 时整场各镜一起重写（镜头数与各镜时长不变），只返提案不写库；
+    未保存编辑的工作副本优先入上下文；镜头数不符 502、范围越界 404。"""
     from fastapi.testclient import TestClient
     from backend.app import app
     from backend.models import Script
@@ -545,11 +549,11 @@ async def test_script_scene_revise_multi_beats(db, project, monkeypatch):
     out = r.json()
     assert [b["action"] for b in out["beats"]] == ["新动作0", "新动作1", "新动作2"] and out["note"] == "整场重写"
     assert "duration_sec" not in out["beats"][0]                # 提案只含文字字段，时长不可经此改
-    assert "只重写用户指定的当前场次（连续多拍）" in seen["sys"]
+    assert "只重写用户指定的当前场次（连续多镜）" in seen["sys"]
     user = seen["user"]
-    assert "当前场（共 3 拍" in user and "整场加动作" in user
+    assert "当前场（共 3 镜" in user and "整场加动作" in user
     assert "拍零（未保存编辑）" in user and "旧台词" in user and "拍二" in user   # 工作副本（含未保存编辑）入上下文
-    assert "（4秒）" in user and "（5秒）" in user                            # 各拍时长随拍给出
+    assert "（4秒）" in user and "（5秒）" in user                            # 各镜时长随镜给出
     assert "邻场拍" in user                                        # 邻场摘录入上下文
     assert any("上一轮诉求" in m for m in seen["history"]) and any("上一轮提案" in m for m in seen["history"])   # 过往提案保持多轮连贯
     db.expire_all()

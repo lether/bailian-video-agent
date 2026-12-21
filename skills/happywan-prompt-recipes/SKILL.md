@@ -10,6 +10,9 @@ description: HappyWan 提示词优化模式库（官方《视频生成Prompt指�
 定位：**提示词优化/改写/诊断的模式库**——用户给一条提示词或一个创意，按本 Skill 选模式、补齐写法、修掉常见问题。
 分工：产线切镜工艺与落库约束见 wan-video-prompting（storyboarder 主 Skill）；本 Skill 覆盖官方指南全场景写法
 （参考素材、声音、运镜、节奏、光影、文戏武戏、编辑、调优），两者公式同源，冲突时产线约束优先。
+加载时机：storyboarder Worker 接到 S4 分镜任务时，本 Skill 全文随主 Skill 注入其一次性上下文——写每镜提示词与自检修订轮时
+逐条套用「通用写法规则」与对应模式；其中 references/advanced-craft.md、sound-craft.md、editing-and-fixes.md 由系统一并预注入，
+其余参考文件（reference-materials / example-recipes）按需加载。其他角色改写或诊断提示词时用 load_skill 加载本 Skill。
 
 ## 官方两条公式（一切写法的骨架）
 - 基础公式：**主体 + 场景 + 动作或事件 + 参考素材（可选）**，按需补镜头、光色和声音。

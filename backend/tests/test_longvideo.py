@@ -1,4 +1,4 @@
-"""长视频一致性机制回归：身份锁 / 首尾帧咬合 / 选片失效核查 / 批量候选 / 叠化 / 接缝核查。"""
+"""长视频一致性机制回归：身份锁 / 首尾帧咬合 / 换产物作废旧检查结论 / 批量候选 / 叠化 / 按需接缝检查 / 生成前素材审查。"""
 from __future__ import annotations
 
 import json
@@ -205,6 +205,7 @@ async def test_chain_first_last_frame(db, project, session, monkeypatch, tmp_pat
 
 
 async def test_select_shot_asset_invalidates_review(db, project, session):
+    """换产物：旧产物的检查结论作废（不要求重新核查）；未检查的新产物不拦，由用户预览定夺。"""
     sb = Storyboard(project_id=project.id, version=1, status="confirmed")
     db.add(sb)
     db.flush()
@@ -212,14 +213,60 @@ async def test_select_shot_asset_invalidates_review(db, project, session):
     a2 = Asset(id="v2", project_id=project.id, kind="video", source="generated", path="/nonexistent2.mp4")
     db.add_all([a1, a2])
     shot = Shot(storyboard_id=sb.id, idx=0, prompt="x", chosen_asset_id="v1", status="done",
-                last_review_json=jdump({"pass": True}))
+                last_review_json=jdump({"pass": False, "issues": ["身份漂移"]}))
     db.add(shot)
     db.flush()
+    r0 = await registry.dispatch(db, session, _call("compose_video", {"storyboard_id": sb.id}, "c0"))
+    assert r0.get("blocked_shots") == [0]  # 旧产物检查不合格：入片被拦
     r = await registry.dispatch(db, session, _call("select_shot_asset", {
         "shot_id": shot.id, "asset_id": "v2"}))
-    assert r["ok"] and shot.last_review_json == "{}"  # 换产物旧核查作废
+    assert r["ok"] and shot.last_review_json == "{}"  # 换产物：旧检查结论作废
     r2 = await registry.dispatch(db, session, _call("compose_video", {"storyboard_id": sb.id}, "c2"))
-    assert r2.get("blocked_shots") == [0]  # 闸门要求重新核查
+    assert "blocked_shots" not in r2  # 未检查的新产物不拦（不自动重新核查，由用户预览定夺）
+
+
+async def test_review_asset_pre_generation(db, project, session, monkeypatch, tmp_path):
+    """生成前素材审查：只审素材是否符合标准（不碰视频、不触发生成）。
+    角色设定图按多视图口径送视觉模型并携带对照要求；色调卡缺色调说明直接判不合格（代码级事实，
+    不靠模型看图）；音频样本只核规格（mp3/wav、2–45 秒）；视频产物不走生成前素材审查。"""
+    from backend.tools import review
+    card = tmp_path / "card.jpg"
+    card.write_bytes(b"jpeg")
+    sheet = Asset(project_id=project.id, kind="image", source="generated", path=str(card),
+                  description="主角设定图", tags_json=jdump(["角色", "定妆照"]),
+                  meta_json=jdump({"sheet": True}))
+    tone = Asset(project_id=project.id, kind="image", source="generated", path=str(card),
+                 meta_json=jdump({"tone_card": True}))
+    au = Asset(project_id=project.id, kind="audio", source="generated", path=str(tmp_path / "voice.txt"))
+    vid = Asset(project_id=project.id, kind="video", source="generated", path=str(tmp_path / "v.mp4"))
+    db.add_all([sheet, tone, au, vid])
+    db.flush()
+    seen = {}
+
+    async def fake_chat(messages, **kw):
+        seen["text"] = messages[0]["content"][0]["text"]
+        return {"text": '{"pass": true, "issues": [], "suggestion": ""}', "tool_calls": [], "usage": {}}
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    monkeypatch.setattr(review, "_frame_content", lambda paths: [])
+    r = await registry.dispatch(db, session, _call("review_asset", {
+        "asset_id": sheet.id, "requirement": "主角：齐肩黑发，右眉尾小痣"}))
+    assert r["pass"] is True and r["kind"] == "image" and "不会触发生成" in r["note"]
+    assert "角色设定图" in seen["text"] and "右眉尾小痣" in seen["text"]  # 素材类型口径 + 对照要求
+    assert "不评价尚未生成的视频" in seen["text"]
+    # 色调卡无色调说明：即使视觉模型放行也判不合格
+    r = await registry.dispatch(db, session, _call("review_asset", {"asset_id": tone.id}, "c2"))
+    assert r["pass"] is False and any("色调说明为空" in i for i in r["issues"])
+
+    async def fake_dur(path):
+        return 60.0
+
+    monkeypatch.setattr(review.ffmpeg, "probe_duration", fake_dur)
+    r = await registry.dispatch(db, session, _call("review_asset", {"asset_id": au.id}, "c3"))
+    assert r["pass"] is False and len(r["issues"]) == 2   # 格式非 mp3/wav + 超出 2–45 秒
+    # 视频产物不走生成前素材审查（用户明确要求时才用 review_video 按需检查）
+    r = await registry.dispatch(db, session, _call("review_asset", {"asset_id": vid.id}, "c4"))
+    assert "error" in r and "review_video" in r["error"]
 
 
 async def test_candidates_batch_and_idempotency(db, project, session):

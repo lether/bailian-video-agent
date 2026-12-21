@@ -66,7 +66,7 @@ def test_storyboard_get_exposes_transitions(db, project):
 def test_bad_transition_validator():
     assert pipeline._bad_transition([{"action": "a"}, {"action": "b", "transition": "cut"}]) == ""
     err = pipeline._bad_transition([{"action": "a", "transition": "star"}])
-    assert "第 1 拍 transition 非法: star" in err
+    assert "第 1 镜 transition 非法: star" in err
 
 
 def test_save_beats_transition_whitelist(db, project):

@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import re
 import shutil
+import subprocess
 import tempfile
 import time
 import uuid
@@ -57,7 +58,11 @@ async def probe_info(path: str | Path) -> dict:
         proc.kill()
         await proc.wait()
         raise RuntimeError(f"ffmpeg 探测超时: {path}")
-    text = err.decode(errors="ignore")
+    return _parse_probe(err.decode(errors="ignore"))
+
+
+def _parse_probe(text: str) -> dict:
+    """解析 ffmpeg -i 的输出：时长与分辨率。"""
     info: dict = {"duration_sec": 0.0, "width": None, "height": None, "has_audio": False}
     m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", text)
     if m:
@@ -68,6 +73,13 @@ async def probe_info(path: str | Path) -> dict:
         info["width"], info["height"] = int(m.group(1)), int(m.group(2))
     info["has_audio"] = bool(re.search(r"Audio:", text))
     return info
+
+
+def probe_info_sync(path: str | Path, timeout: float = PROBE_TIMEOUT_SEC) -> dict:
+    """probe_info 的同步版：给跑在线程池里的同步端点懒补时长元数据用；失败抛异常由调用方兜底。"""
+    proc = subprocess.run([ffmpeg_bin(), "-hide_banner", "-i", str(path)],
+                          capture_output=True, timeout=timeout)
+    return _parse_probe(proc.stderr.decode(errors="ignore"))
 
 
 async def probe_duration(path: str | Path) -> float:

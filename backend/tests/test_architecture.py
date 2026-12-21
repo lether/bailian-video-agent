@@ -323,8 +323,10 @@ async def test_worker_wakes_on_terminal(db, project, session, fake_provider, mon
     assert len(woken) == 1                                  # 同 tick 合并，只唤醒一次
     sid, text = woken[0]
     assert sid == session.id
-    assert "ARCHIVED" in text and "review_video" in text
-    assert "reviewer" in text                                # 长视频模式 Supervisor 没有 review_video，需派 reviewer
+    assert "ARCHIVED" in text
+    # 审查一律在生成之前：终态唤醒只交代产物已归档，不得驱动「自动核查视频 / 自动重生成」
+    assert "不要自动核查" in text and "不要自动重生成" in text
+    assert "review_video" not in text and "核查选片" not in text
 
 
 async def test_missed_auto_wake_rescheduled(db, project, session, monkeypatch):

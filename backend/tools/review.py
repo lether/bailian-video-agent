@@ -1,4 +1,5 @@
-"""核查与拉片：抽帧 + 视觉模型比对。核查驱动重试由 Agent 依据报告决策（受重试上限约束）。"""
+"""审查与拉片：生成前素材审查（review_asset：素材是否符合标准）+ 按需的视频检查/拉片（抽帧 + 视觉模型比对）。
+审查一律在生成之前；检查结论只呈报用户，不驱动自动重生成（重生成须用户明确要求）。"""
 from __future__ import annotations
 
 import base64
@@ -34,6 +35,11 @@ def _parse_verdict(text: str) -> dict:
 
 
 async def review_video(ctx, args):
+    """按需检查视频产物（仅在用户明确要求检查某条视频时调用）：首/中/尾帧 + 视觉模型比对。
+
+    结论落库到相关镜头的 last_review_json（合成闸门只拦 pass=false）并呈报用户；
+    本工具不触发任何重生成，是否重做由用户决定。
+    """
     a = ctx.db.get(Asset, args["asset_id"])
     if a is None or a.project_id != ctx.project.id:
         return {"error": f"素材不存在: {args['asset_id']}"}
@@ -73,16 +79,16 @@ async def review_video(ctx, args):
             content.append({"type": "text", "text": ref_note + "："})
             content += _frame_content([ref_asset.path])
             content.append({"type": "text", "text": "以上为视频首/中/尾帧。"
-                            '只输出 JSON：{"pass": true/false, "issues": ["..."], "suggestion": "重生成时的提示词修改建议"}'})
+                            '只输出 JSON：{"pass": true/false, "issues": ["..."], "suggestion": "修改建议（供用户决定是否重做时参考）"}'})
         else:
-            content[0]["text"] += '\n只输出 JSON：{"pass": true/false, "issues": ["..."], "suggestion": "重生成时的提示词修改建议"}'
+            content[0]["text"] += '\n只输出 JSON：{"pass": true/false, "issues": ["..."], "suggestion": "修改建议（供用户决定是否重做时参考）"}'
         content += _frame_content([first, mid, last])
         resp = await guardrails.chat_guarded(ctx.session.id, llm.chat(
             [{"role": "user", "content": content}],
             model=config.default_model("vision"), stream=False, temperature=0.2,
         ))
     verdict = _parse_verdict(resp["text"])
-    # 核查结论落库：compose 闸门与改稿决策的结构化依据
+    # 检查结论落库：合成闸门（只拦 pass=false）的结构化依据；未检查的镜头不拦
     record = {**verdict, "asset_id": a.id, "reviewed_at": time.time()}
     targets = []
     if args.get("shot_id"):
@@ -128,7 +134,9 @@ async def _review_seam_batch(ctx, batch: list, total: int, start: int) -> list[d
 
 
 async def review_continuity(ctx, args):
-    """接缝核查（逐缝裁决）：相邻镜头尾帧×首帧比对，输出 cut/chain/bridge 修复建议。
+    """接缝检查（按需，仅在用户明确要求检查接缝时调用）：相邻镜头尾帧×首帧逐缝判断连续性，输出 cut/chain/bridge 建议。
+
+    结论落分镜 continuity_review 供剪辑计划参考并呈报用户；本工具不触发任何重生成。
 
     每 6 缝一批分批调用后合并：长视频几十个接缝不再只审前 6 个（其余接缝等于没检就进合成）。
     """
@@ -156,14 +164,86 @@ async def review_continuity(ctx, args):
     return {"storyboard_id": sb.id, "seams": verdicts,
             "reviewed_seams": len(verdicts), "total_seams": len(seams),
             "failed_seams": failed, "unreviewed_seams": unreviewed,
-            "note": (f"{len(failed)} 个接缝不通过，按 mode 修复：" if failed else "接缝全部通过。")
-                    + "chain=generate_video 传 chain_from_shot_id 重生成后镜；"
-                      "bridge=加桥接镜头或 compose_video 传 crossfade_sec 叠化。"
-                    + (" 有接缝未得出结论（unreviewed_seams），请重新核查。" if unreviewed else "")}
+            "note": (f"{len(failed)} 个接缝不连续，mode 仅供参考：" if failed else "接缝全部连续。")
+                    + "cut=可硬切；chain=首尾帧咬合续写；bridge=加桥接镜头或 compose_video 传 crossfade_sec 叠化。"
+                    "本结论只呈报用户，不触发重生成，是否调整由用户决定。"
+                    + (" 有接缝未得出结论（unreviewed_seams），可在用户要求时重新检查。" if unreviewed else "")}
+
+
+async def review_asset(ctx, args):
+    """生成前素材审查（只在生成之前用）：检查设定图/锚点图/色调卡/音频样本是否符合标准。
+
+    输出 pass/issues/suggestion；只审查不生成——结论供 Supervisor 呈报用户或打回补素材，
+    本工具不写任何重生成指令，也不改变镜头/素材状态。
+    """
+    a = ctx.db.get(Asset, args["asset_id"])
+    if a is None or a.project_id != ctx.project.id:
+        return {"error": f"素材不存在: {args['asset_id']}"}
+    requirement = (args.get("requirement") or "").strip()
+    tags = jload(a.tags_json, [])
+    tail = "审查结论只用于呈报用户或补素材，不会触发生成。"
+    if a.kind == "audio":
+        # 音频样本只核可核实的规格（视觉模型听不到声音）：mp3/wav、2–45 秒
+        issues = []
+        fmt = Path(a.path).suffix.lower().lstrip(".")
+        if fmt not in ("mp3", "wav"):
+            issues.append(f"格式为 {fmt or '未知'}，音色样本须为 mp3/wav")
+        try:
+            dur = await ffmpeg.probe_duration(a.path)
+        except Exception as e:  # 文件缺失/损坏：不能判为符合标准，也不让审查流程崩
+            return {"error": f"音频无法读取，不能判为符合标准：{e}"}
+        if not 2 <= dur <= 45:
+            issues.append(f"时长 {dur:.1f} 秒，音色样本须在 2–45 秒之间")
+        return {"asset_id": a.id, "kind": "audio", "pass": not issues, "issues": issues,
+                "duration": round(dur, 1),
+                "suggestion": "更换为 mp3/wav、2–45 秒的干净人声样本" if issues else "",
+                "note": tail}
+    if a.kind != "image":
+        return {"error": "生成前素材审查只支持图片与音频素材；视频产物请在用户明确要求检查时用 review_video"}
+    if not Path(a.path).exists():
+        return {"error": f"素材文件不存在，无法审查: {a.path}"}
+    from . import generation
+    tone_note = jload(a.meta_json).get("tone_note") or ""
+    if generation.is_sheet(a):
+        kind = "角色设定图（应为同一角色的多视图排版：主形象+正面/侧面/背面等视图，不是单人照）"
+    elif generation.is_tone_card(a):
+        kind = "全片色调卡（应为调色参考板：主色/辅色/点缀色/阴影色/高光色色块 + 明暗渐变条 + 氛围示意图，不出现人物与剧情）"
+    else:
+        kind = "场景锚点图/参考图"
+    text = ("这是生成视频之前准备使用的素材，请只审查这张素材本身是否符合标准（不评价尚未生成的视频）：\n"
+            f"素材类型：{kind}\n素材说明：{a.description or '无'}\n标签：{'、'.join(tags) or '无'}\n"
+            f"对照要求：{requirement or '按该素材类型的通用标准'}\n"
+            "逐项检查：1) 画面内容与对照要求是否一致（角色外观特征/场景内容与色调）；"
+            "2) 版式是否符合该类型（角色设定图要有同一角色的多个视角；色调卡要有色块与渐变条）；"
+            "3) 有无肢体畸变、面部崩坏、乱码文字、多余人物或杂物、明显水印。")
+    content = [{"type": "text", "text": text}]
+    tone = generation.tone_card_of(ctx.db, ctx.project.id)
+    if tone is not None and tone.id != a.id and not generation.is_sheet(a):
+        # 场景图等普通图片：全片色调卡作色彩基准（只比整体色调/影调，不比主体与构图）
+        content.append({"type": "text", "text": "全片色调卡（色彩基准，只核对整体色调/影调是否一致）："})
+        content += _frame_content([tone.path])
+        content.append({"type": "text", "text": "以下为待审素材："})
+    content += _frame_content([a.path])
+    content.append({"type": "text", "text":
+                    '只输出 JSON：{"pass": true/false, "issues": ["..."], '
+                    '"suggestion": "不符合标准时的修订或补充建议（不涉及重新生成安排）"}'})
+    resp = await guardrails.chat_guarded(ctx.session.id, llm.chat(
+        [{"role": "user", "content": content}],
+        model=config.default_model("vision"), stream=False, temperature=0.2,
+    ))
+    verdict = _parse_verdict(resp["text"])
+    if generation.is_tone_card(a) and not tone_note:
+        # 色调卡的色调说明由系统逐镜注入提示词：说明为空等于没有色彩基准（代码级事实，不靠模型看图）
+        got = verdict.get("issues")
+        got = got if isinstance(got, list) else ([str(got)] if got else [])
+        verdict["issues"] = got + ["色调说明为空：全片色调卡须附带色调说明，否则各镜无法统一色调"]
+        verdict["pass"] = False
+    return {"asset_id": a.id, "kind": "image", "note": tail, **verdict}
 
 
 async def review_report(ctx, args):
-    """审查官结构化报告：闸口文稿/成片终检裁决落决策日志（只裁决，不改创作工件）。"""
+    """审查官结构化报告：闸口文稿审查与生成前审查（素材/提示词/可否生成）裁决落决策日志
+    （只裁决，不改创作工件，不触发生成）。"""
     kind, tid = args["target_kind"], args["target_id"]
     model = {"brief": Brief, "script": Script, "storyboard": Storyboard,
              "video": Asset, "final": Asset}[kind]
@@ -181,7 +261,8 @@ async def review_report(ctx, args):
     ctx.db.flush()
     return {"target_kind": kind, "target_id": tid, "verdict": verdict,
             "hard_issues": hard, "soft_notes": soft,
-            "note": "报告交 Supervisor：revise→打回原 Worker 修订一轮后复审；pass→随草稿呈用户确认。"}
+            "note": "报告交 Supervisor：revise→打回原 Worker 修订一轮后复审（素材不达标则提醒用户补素材）；"
+                    "pass→随草稿呈用户确认，是否生成由用户决定。本报告不触发任何重生成。"}
 
 
 async def fetch_video_frames(ctx, args):
@@ -208,8 +289,8 @@ async def fetch_video_frames(ctx, args):
 
 
 registry.register(
-    "review_video", "自动核查生成视频：首/中/尾帧+视觉模型比对分镜要求，输出 pass/issues/suggestion。"
-    "ref_asset_id 可传角色定妆图做身份比对。",
+    "review_video", "按需检查视频产物（仅在用户明确要求检查某条视频时调用）：首/中/尾帧+视觉模型比对分镜要求，"
+    "输出 pass/issues/suggestion。ref_asset_id 可传角色设定图做身份比对。结论只呈报用户，不据此自动重生成。",
     {"type": "object", "properties": {
         "asset_id": {"type": "string"},
         "shot_id": {"type": "string", "description": "以该分镜提示词为比对基准"},
@@ -219,16 +300,30 @@ registry.register(
     review_video,
 )
 registry.register(
-    "review_continuity", "接缝核查：相邻镜头尾帧×首帧逐缝裁决连续性，输出 cut/chain/bridge 修复建议（合成前必做）。",
+    "review_continuity", "按需接缝检查（仅在用户明确要求检查接缝时调用）：相邻镜头尾帧×首帧逐缝判断连续性，"
+    "输出 cut/chain/bridge 建议。结论只呈报用户，不据此自动重生成。",
     {"type": "object", "properties": {"storyboard_id": {"type": "string"}}, "required": ["storyboard_id"]},
     review_continuity,
 )
 registry.register(
-    "review_report", "审查官结构化审查报告（只裁决不改稿）：闸口文稿（brief/script/storyboard）对照量规审查，"
-    "或成片终检（final）结论。硬伤（偏移/身份链断裂/结构缺陷）进 hard_issues 且 verdict=revise；"
+    "review_asset", "生成前素材审查（只在生成之前用）：视觉模型检查图片素材是否符合标准——角色设定图"
+    "（多视图排版、与 canon 身份锁一致）、场景锚点图（与剧本场景及全片色调卡一致）、全片色调卡（色卡版式、色调说明非空）；"
+    "音频样本核规格（mp3/wav、2–45 秒）。输出 pass/issues/suggestion；只审查不生成，结论供呈报用户或补素材。",
+    {"type": "object", "properties": {
+        "asset_id": {"type": "string", "description": "待审素材完整 ID"},
+        "requirement": {"type": "string",
+                        "description": "对照要求：canon 身份锁原文/剧本场景描述/色调说明等（不传则按素材类型通用标准）"},
+    }, "required": ["asset_id"]},
+    review_asset,
+)
+registry.register(
+    "review_report", "审查官结构化审查报告（只裁决不改稿，不触发生成）：闸口文稿（brief/script/storyboard）对照量规审查，"
+    "或生成前审查结论（素材是否符合标准/提示词质量/是否可以生成 go-no-go，target_kind=storyboard）。"
+    "硬伤（偏移/身份链断裂/结构缺陷/素材不达标）进 hard_issues 且 verdict=revise；"
     "润色建议进 soft_notes 不阻塞确认。报告落 canon 决策日志，由 Supervisor 打回或呈用户。",
     {"type": "object", "properties": {
-        "target_kind": {"type": "string", "enum": ["brief", "script", "storyboard", "video", "final"]},
+        "target_kind": {"type": "string", "enum": ["brief", "script", "storyboard", "video", "final"],
+                        "description": "被审查工件类型；生成前审查（素材/提示词/可否生成）用 storyboard"},
         "target_id": {"type": "string", "description": "被审查工件完整 ID"},
         "verdict": {"type": "string", "enum": ["pass", "revise"]},
         "hard_issues": {"type": "array", "items": {"type": "string"},

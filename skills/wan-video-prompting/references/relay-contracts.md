@@ -52,7 +52,7 @@ C 是直达接力（story-writer 落库小说 → screenwriter 改编 → storyb
 ## 下游桥接（原包"交下游生成工具"的产线等价物）
 
 原包不调 API、产 JSON 交下游；本项目产线内置生成链：
-storyboard_confirm（提示词落库即可生成）→ 测试镜 → 批量生成 →
-review_video 核查 → select_shot_asset 选片 → review_continuity 接缝裁决 →
+storyboard_confirm（提示词落库即可生成；确认前审查官已做生成前审查：素材符合性/提示词质量/可否生成）→ 测试镜 → 批量生成 →
+用户预览选片（多候选用 select_shot_asset 换产物；不自动核查视频、不自动重生成）→
 edit_plan_create（seams/trims/subtitles/color/audio）→ compose_video。
-提示词师职责止于分镜草稿与改稿；生成执行归 gen-supervisor，剪辑计划裁决结论写入 seams。
+提示词师职责止于分镜草稿与改稿；生成执行归 gen-supervisor，接缝预设写入 seams。

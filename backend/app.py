@@ -9,7 +9,7 @@ import uuid
 import zipfile
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Union
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
@@ -31,7 +31,7 @@ from .models import (
     Task, jdump, jload,
 )
 from .tools.assets import bind_preset_sample, design_voice_sample, fetch_preset_sample, save_voice_sample, set_voice
-from .tools.generation import audio_ref_error
+from .tools.generation import audio_ref_error, auto_voice_refs, voice_ref_note
 
 log = logging.getLogger("bv.api")
 
@@ -127,7 +127,9 @@ class ConfirmIn(BaseModel):
 
 class UiEditPlanIn(BaseModel):
     storyboard_id: Optional[str] = None
-    order: list[int]
+    # 片段键：int = 镜头 idx（画面取选片）；"a:<asset_id>" = 素材片段（上传/生成的任意视频，不绑定镜头）。
+    # 两类片段可在同一轨道任意混排，片段数不受镜头数限制（轨道不再被镜头占满）
+    order: list[Union[int, str]]
     trims: list[dict] = []
     seams: list[dict] = []
     subtitles: list[dict] = []
@@ -581,6 +583,15 @@ def list_assets(pid: str, kind: Optional[str] = None):
         out = []
         for a in rows:
             meta = jload(a.meta_json, {})
+            # 旧上传缺时长元数据（入库时还不探测）：懒补一次并回写，剪辑台的素材片段/配乐都依赖时长
+            if a.kind in ("video", "audio") and not meta.get("duration_sec") and Path(a.path).is_file():
+                try:
+                    info = ffmpeg.probe_info_sync(a.path)
+                except Exception:
+                    info = {}
+                if info.get("duration_sec"):
+                    meta.update(info)
+                    a.meta_json = jdump(meta)
             t = tasks.get(meta.get("task_id"))
             tp = jload(t.params_json, {}) if t is not None else {}
             verr = audio_ref_error(a) if a.kind == "audio" else None   # 音频能否作角色音色样本（mp3/wav、2-45 秒）
@@ -597,9 +608,11 @@ def list_assets(pid: str, kind: Optional[str] = None):
                         "tone_card": bool(meta.get("tone_card")),   # 全片色调卡（素材面板色彩基准分组）
                         "tone_note": meta.get("tone_note") or "",   # 色调说明：场景图与每镜提示词逐字注入的色彩基准
                         "prompt": tp.get("prompt") or (tp.get("input") or {}).get("prompt") or "",
+                        "raw_prompt": tp.get("raw_prompt") or "",   # 用户原描述（工作台输入框回填用，不含系统追加的版式）
                         "model": meta.get("model") or (t.model_id if t is not None else None),
                         "refs": tp.get("refs") or [],
                         "gen_params": tp.get("parameters") or {},
+                        "parent_asset_id": tp.get("parent_asset_id") or "",   # 工作台编辑出的新版本：指向被编辑的那一版
                         "created_at": a.created_at})
         return out
 
@@ -646,6 +659,62 @@ def edit_asset(aid: str, body: AssetEditIn):
                 meta.pop("character", None)
             a.meta_json = jdump(meta)
         return {"ok": True, "asset_id": a.id}
+
+
+class AssetGenerateIn(BaseModel):
+    prompt: str
+    model: Optional[str] = None
+    size: Optional[str] = None
+    refs: Optional[list] = None
+    request_id: str = ""        # 工作台每次点击一个新号：同一次点击重发去重，再点一次出新图
+    session_id: str = ""        # 进度事件发回工作台所在的会话
+    force: bool = False         # 预算超限后用户确认继续
+
+
+@app.post("/api/assets/{aid}/generate")
+async def generate_asset_version(aid: str, body: AssetGenerateIn):
+    """素材工作台·直接生成：在本界面改描述出图，不经对话、不占 Agent 回合；产物作为该素材的新版本入库。"""
+    from .tools.generation import generate_image, is_sheet, is_tone_card
+    from .tools.registry import ToolContext
+    prompt = (body.prompt or "").strip()
+    if not prompt:
+        raise HTTPException(400, "描述不能为空")
+    with session_scope() as db:
+        a = db.get(Asset, aid)
+        if a is None:
+            raise HTTPException(404, "素材不存在")
+        if a.kind != "image":
+            raise HTTPException(400, "只有图片素材能在工作台里编辑")
+        sess = db.get(Session, body.session_id) if body.session_id else None
+        if sess is None or sess.project_id != a.project_id:
+            raise HTTPException(404, "会话不存在")
+        ctx = ToolContext(db=db, project=db.get(Project, a.project_id), session=sess,
+                          confirm_override=body.force)
+        args = {"prompt": prompt, "refs": [str(x) for x in body.refs or []], "description": a.description,
+                "parent_asset_id": a.id, "origin": "workbench"}   # 归档后挂成它的新版本
+        # 卡片类型随素材：角色设定图 / 全片色调卡改一版后仍是同一种卡（版式追加与归档标记不丢）
+        if is_sheet(a):
+            args["sheet"] = True
+        elif is_tone_card(a):
+            args["tone_card"] = True
+        if body.model:
+            args["model"] = body.model
+        if body.size:
+            args["size"] = body.size
+        if body.request_id:
+            args["request_id"] = body.request_id
+        try:
+            r = await generate_image(ctx, args)
+        except ValueError as e:   # 参考图校验：不存在 / 非本项目 / 非图片
+            raise HTTPException(400, str(e))
+        except guardrails.ConfirmationRequired as e:
+            # 预算闸门：工作台没有确认卡片，交由界面确认后带 force 重试
+            raise HTTPException(402, "本次生成预估 %.2f 元，将使项目累计花费超出预算" % (e.detail.get("this_est_cents", 0) / 100))
+        if r.get("error"):
+            raise HTTPException(409, r["error"])
+        if not r.get("task_id"):
+            raise HTTPException(409, r.get("message") or "生成未能提交")
+        return r
 
 
 class AssetMarkIn(BaseModel):
@@ -932,6 +1001,7 @@ def list_storyboards(pid: str):
         from urllib.parse import unquote, urlparse
         asset_ids = {a.id for a in db.scalars(select(Asset).where(Asset.project_id == pid)).all()}
         latest_refs: dict = {}
+        latest_audio: dict = {}   # 每镜最新任务实际附带的音频（含当时自动附带的角色音色样本）
         for t in db.scalars(select(Task).where(Task.project_id == pid)
                             .order_by(Task.created_at.desc())).all():
             if t.shot_id and t.shot_id not in latest_refs:
@@ -947,6 +1017,8 @@ def list_storyboards(pid: str):
                         if aid in asset_ids:
                             refs.append(aid)
                 latest_refs[t.shot_id] = refs
+                latest_audio[t.shot_id] = list(tp.get("audio_refs") or [])
+        prj = db.get(Project, pid)
         out = []
         for sb in sbs:
             shots = db.scalars(select(Shot).where(Shot.storyboard_id == sb.id).order_by(Shot.idx)).all()
@@ -961,11 +1033,19 @@ def list_storyboards(pid: str):
                         params.get("duration", 5), params.get("resolution", "720P"))
                 except Exception:
                     pass  # 模型下线等历史数据不阻断展示
+                audio_refs = list(dict.fromkeys(jload(s.audio_refs_json, []) + latest_audio.get(s.id, [])))
+                # 角色固定音色是项目级绑定、不写回逐镜（换样本后重新生成即生效）：按当前绑定与本镜提示词，
+                # 用生成时同一判定算出将自动附带的样本，让提示词页的「引用音频」与实际提交给模型的一致
+                voice_of = auto_voice_refs(prj, s.prompt, audio_refs)
+                all_audio = audio_refs + list(voice_of)
                 shot_out.append({"shot_id": s.id, "idx": s.idx, "prompt": s.prompt,
                                  "params": params, "status": s.status,
                                  "chosen_asset_id": s.chosen_asset_id,
                                  "refs": list(dict.fromkeys(jload(s.refs_json, []) + latest_refs.get(s.id, []))),
-                                 "audio_refs": jload(s.audio_refs_json, []),
+                                 "audio_refs": audio_refs,
+                                 "voice_refs": [{"asset_id": aid, "character": name, "num": all_audio.index(aid) + 1}
+                                                for aid, name in voice_of.items()],
+                                 "voice_note": voice_ref_note(voice_of, all_audio),   # 生成时追加到提示词末尾的原句
                                  "attempts": s.attempts,
                                  "last_review": jload(s.last_review_json, {})})
             out.append({"storyboard_id": sb.id, "version": sb.version, "status": sb.status,
@@ -1151,8 +1231,10 @@ def confirm_brief(bid: str):
         return r
 
 
-# 剧本内联编辑白名单：只允许改文字字段，时长/其余结构键保留原值（下游分镜/预算依赖）
-_BEAT_TEXT_FIELDS = ("scene", "action", "speaker", "emotion", "dialogue_or_narration", "shot_hints")
+# 剧本内联编辑白名单：只允许改文字字段，时长/其余结构键保留原值（下游分镜/预算依赖）。
+# 剧本是镜头脚本（一拍 = 一镜）：sound 为环境音/音效/配乐；旧稿的 shot_hints（镜头术语）不在白名单内——
+# 镜头怎么拍归提示词阶段，界面保存与改稿都不再碰它，库内旧值原样保留
+_BEAT_TEXT_FIELDS = ("scene", "action", "speaker", "emotion", "dialogue_or_narration", "sound")
 
 
 class ScriptBeatsIn(BaseModel):
@@ -1161,7 +1243,7 @@ class ScriptBeatsIn(BaseModel):
 
 @app.post("/api/scripts/{script_id}/beats")
 def save_script_beats(script_id: str, body: ScriptBeatsIn):
-    """直接改剧本：按拍序合并文字白名单字段（不增删节拍、不改时长），保存后回草稿需重新确认。"""
+    """直接改剧本：按镜序合并文字白名单字段（不增删镜头、不改时长），保存后回草稿需重新确认。"""
     with session_scope() as db:
         s = db.get(Script, script_id)
         if s is None:
@@ -1169,7 +1251,7 @@ def save_script_beats(script_id: str, body: ScriptBeatsIn):
         c = jload(s.content_json)
         old = c.get("beats") or []
         if len(body.beats) != len(old):
-            raise HTTPException(400, "拍数不一致：内联编辑不增删节拍，增删请走对话 Agent")
+            raise HTTPException(400, "镜头数不一致：内联编辑不增删镜头，增删请走对话 Agent")
         merged = []
         for i, (ob, nb) in enumerate(zip(old, body.beats)):
             mb = dict(ob)
@@ -1181,11 +1263,11 @@ def save_script_beats(script_id: str, body: ScriptBeatsIn):
                         mb[k] = mb[k].strip()
             if "transition" in nb:                      # 场末转场意图：白名单校验后合并（未传保留旧值）
                 if nb["transition"] not in ffmpeg.SCRIPT_TRANSITIONS:
-                    raise HTTPException(400, f"第 {i + 1} 拍 transition 非法: {nb['transition']}"
+                    raise HTTPException(400, f"第 {i + 1} 镜 transition 非法: {nb['transition']}"
                                              f"（可选 {'/'.join(ffmpeg.SCRIPT_TRANSITIONS)}）")
                 mb["transition"] = nb["transition"]
             if not (mb.get("action") or mb.get("dialogue_or_narration")):
-                raise HTTPException(400, f"第 {i + 1} 拍动作与台词不能同时为空")
+                raise HTTPException(400, f"第 {i + 1} 镜画面与台词不能同时为空")
             merged.append(mb)
         c["beats"] = merged
         c["total_duration_sec"] = sum(b.get("duration_sec", 0) for b in merged)
@@ -1196,7 +1278,7 @@ def save_script_beats(script_id: str, body: ScriptBeatsIn):
         stale = mark_storyboards_stale(db, s.project_id)   # 与对话改稿同口径：已确认分镜回草稿
         p = db.get(Project, s.project_id)
         if p is not None:
-            canon.record_decision(db, p, f"[界面] 剧本改稿：{len(merged)} 节拍，回草稿待重新确认", source="ui")
+            canon.record_decision(db, p, f"[界面] 剧本改稿：{len(merged)} 镜，回草稿待重新确认", source="ui")
         return {"script_id": s.id, "status": s.status, "beats": len(merged), "stale_storyboards": stale}
 
 
@@ -1204,60 +1286,66 @@ class BeatReviseIn(BaseModel):
     instruction: str
     beat: dict = {}
     history: list[dict] = []   # 本场内联对话过往提案 [{instruction, beat | beats}]，保多轮连贯
-    count: int = 1             # 改稿范围：从 idx 起连续多少拍（一场多拍时整场重写）
-    beats: list[dict] = []     # count > 1 时：整场各拍的工作副本（含未保存编辑）
+    count: int = 1             # 改稿范围：从 idx 起连续多少镜（一场多镜时整场重写）
+    beats: list[dict] = []     # count > 1 时：整场各镜的工作副本（含未保存编辑）
 
 
-_BEAT_REVISE_SYS = """你是剧本改稿编剧。只重写用户指定的当前场次，其余场次与资产清单一律不动。
+_SCRIPT_FORMAT_RULE = ("片语的剧本是给普通用户看的镜头脚本，不是文学剧本或专业拍摄剧本：按场景分组，每一镜写清"
+                       "「画面」（观众看得见的动作与环境，大白话）与「声音」（谁说了什么、环境音/音效）；"
+                       "不写「内/外 日/夜」场头、淡入淡出、INSERT/CLOSE ON、景别运镜等剧本行话与镜头术语。")
+
+_BEAT_REVISE_SYS = """你是剧本改稿编剧。只重写用户指定的当前场次（这一镜），其余镜头与角色/场景/道具清单一律不动。""" + _SCRIPT_FORMAT_RULE + """
 硬约束：
 - 角色姓名/外观/身份与已确认决策以故事圣经（canon）逐字块为准，禁止转述改写；
-- 与上一场结尾、下一场开头自然衔接（邻场摘录已提供），不得制造矛盾；
-- 剧本只写看得见的动作和听得见的台词，不写抒情句、比喻与心理描写；台词要有潜台词，不用对白交代剧情；
-- 本场时长预算（duration_sec）不变，台词量与时长匹配，不注水不删关键情节；
-- 保留本场核心事件与情绪弧光，只按修改诉求调整；剧本格式：动作段/角色名/情绪提示/台词/镜头提示。
-严格输出 JSON（不要 markdown 围栏）：{"beat": {"scene": "场景名", "action": "动作描述", "speaker": "角色名或旁白（无台词留空）", "emotion": "情绪提示（可空）", "dialogue_or_narration": "台词/旁白（可空）", "shot_hints": "镜头提示（可空）"}, "note": "一句话改动说明"}"""
+- 与上一镜、下一镜自然衔接（邻镜摘录已提供），不得制造矛盾；
+- 画面只写看得见的动作和细节，不写抒情句、比喻与心理描写；台词要有潜台词，不用对白交代剧情；
+- 本镜时长（duration_sec）不变，台词量与时长匹配，不注水不删关键情节；
+- 保留本镜核心内容，只按修改诉求调整。
+严格输出 JSON（不要 markdown 围栏）：{"beat": {"scene": "地点 · 时间", "action": "画面：这一镜观众看得见的内容", "speaker": "角色名或旁白（无台词留空）", "emotion": "语气（可空）", "dialogue_or_narration": "台词/旁白（可空）", "sound": "环境音/音效/配乐（可空）"}, "note": "一句话改动说明"}"""
 
 
 def _beat_excerpt(b: dict) -> str:
     parts = [f"场景：{b.get('scene') or ''}"]
     if b.get("action"):
-        parts.append(f"动作：{b['action']}")
+        parts.append(f"画面：{b['action']}")
     if b.get("dialogue_or_narration"):
-        parts.append(f"{b.get('speaker') or '台词'}：{b['dialogue_or_narration']}")
+        who = b.get("speaker") or "旁白"
+        parts.append(f"台词：{who}{'（' + b['emotion'] + '）' if b.get('emotion') else ''}：{b['dialogue_or_narration']}")
+    if b.get("sound"):
+        parts.append(f"环境音/音效：{b['sound']}")
     return "\n".join(parts)
 
 
 def _beats_excerpt(items) -> str:
-    """多拍摘录：items 为 [(场内序号, 拍), …]。"""
-    return "\n".join(f"第{k}拍（{b.get('duration_sec', '?')}秒）：{_beat_excerpt(b)}" for k, b in items)
+    """多镜摘录：items 为 [(场内序号, 镜), …]。"""
+    return "\n".join(f"第{k}镜（{b.get('duration_sec', '?')}秒）：{_beat_excerpt(b)}" for k, b in items)
 
 
-_SCENE_REVISE_SYS = """你是剧本改稿编剧。只重写用户指定的当前场次（连续多拍），其余场次与资产清单一律不动。
+_SCENE_REVISE_SYS = """你是剧本改稿编剧。只重写用户指定的当前场次（连续多镜），其余场次与角色/场景/道具清单一律不动。""" + _SCRIPT_FORMAT_RULE + """
 硬约束：
 - 角色姓名/外观/身份与已确认决策以故事圣经（canon）逐字块为准，禁止转述改写；
 - 与上一场结尾、下一场开头自然衔接（邻场摘录已提供），不得制造矛盾；
-- 剧本只写看得见的动作和听得见的台词，不写抒情句、比喻与心理描写；台词要有潜台词，不用对白交代剧情；
-- 输出拍数与各拍 duration_sec 必须和输入完全一致（不增删拍、不改时长），本场总时长不变；台词量与时长匹配，不注水不删关键情节；
-- 每拍一个动作、最多一句台词一个说话人；保留本场核心事件与情绪弧光，只按修改诉求调整。
-严格输出 JSON（不要 markdown 围栏）：{"beats": [{"scene": "场景名", "action": "动作描述", "speaker": "角色名或旁白（无台词留空）", "emotion": "情绪提示（可空）", "dialogue_or_narration": "台词/旁白（可空）", "shot_hints": "镜头提示（可空）"}], "note": "一句话改动说明"}"""
+- 画面只写看得见的动作和细节，不写抒情句、比喻与心理描写；台词要有潜台词，不用对白交代剧情；
+- 输出镜头数与各镜 duration_sec 必须和输入完全一致（不增删镜、不改时长），本场总时长不变；台词量与时长匹配，不注水不删关键情节；
+- 一镜一件事、最多一句台词一个说话人；保留本场核心事件与情绪走向，只按修改诉求调整。
+严格输出 JSON（不要 markdown 围栏）：{"beats": [{"scene": "地点 · 时间", "action": "画面：这一镜观众看得见的内容", "speaker": "角色名或旁白（无台词留空）", "emotion": "语气（可空）", "dialogue_or_narration": "台词/旁白（可空）", "sound": "环境音/音效/配乐（可空）"}], "note": "一句话改动说明"}"""
 
 
 async def _revise_scene(cur_list: list, body: BeatReviseIn, canon_block: str, prev_txt: str,
                         next_txt: str, scenes: str, total: int) -> dict:
-    """整场（连续多拍）改稿：拍数与各拍时长不变，只返回提案不写库。"""
+    """整场（连续多镜）改稿：镜头数与各镜时长不变，只返回提案不写库。"""
     messages = [{"role": "system", "content": _SCENE_REVISE_SYS}]
     for h in (body.history or [])[-4:]:
         done = h.get("beats") or ([h["beat"]] if h.get("beat") else [])
         messages.append({"role": "user", "content": f"过往修改诉求：{h.get('instruction', '')}"})
         messages.append({"role": "assistant", "content": f"过往提案：{_beats_excerpt(list(enumerate(done, 1)))[:2000]}"})
-    cur_txt = "\n".join(f"第{k}拍（{b.get('duration_sec', '?')}秒）：{_beat_excerpt(b)}\n情绪：{b.get('emotion') or ''}"
-                         f"\n镜头提示：{b.get('shot_hints') or ''}" for k, b in enumerate(cur_list, 1))
+    cur_txt = "\n".join(f"第{k}镜（{b.get('duration_sec', '?')}秒）：{_beat_excerpt(b)}" for k, b in enumerate(cur_list, 1))
     messages.append({"role": "user", "content": "\n\n".join(x for x in [
         canon_block,
-        f"# 全剧场次（共{total}拍）\n{scenes}",
+        f"# 全剧场景（共{total}镜）\n{scenes}",
         f"# 上一场摘录\n{prev_txt}" if prev_txt else "",
         f"# 下一场摘录\n{next_txt}" if next_txt else "",
-        f"# 当前场（共 {len(cur_list)} 拍，只改这一场；拍数与各拍时长不变）\n{cur_txt}",
+        f"# 当前场（共 {len(cur_list)} 镜，只改这一场；镜头数与各镜时长不变）\n{cur_txt}",
         f"# 本次修改诉求\n{body.instruction.strip()}",
     ] if x)})
     resp = await llm.chat(messages, model=config.default_model("reasoning"), stream=False)
@@ -1278,7 +1366,7 @@ async def _revise_scene(cur_list: list, body: BeatReviseIn, canon_block: str, pr
                                                 or str(nb.get("dialogue_or_narration") or "").strip()):
                 raise ValueError("empty")
     except (ValueError, KeyError, TypeError):
-        raise HTTPException(502, "AI 未返回有效改稿提案（需与本场拍数一致的 JSON），请重试或换种说法")
+        raise HTTPException(502, "AI 未返回有效改稿提案（需与本场镜头数一致的 JSON），请重试或换种说法")
     return {"beats": [{k: str(nb.get(k) or "").strip() for k in _BEAT_TEXT_FIELDS} for nb in nbs],
             "note": str(out.get("note") or "").strip()}
 
@@ -1286,7 +1374,7 @@ async def _revise_scene(cur_list: list, body: BeatReviseIn, canon_block: str, pr
 @app.post("/api/scripts/{script_id}/beats/{idx}/revise")
 async def revise_beat(script_id: str, idx: int, body: BeatReviseIn):
     """场次内联对话改稿：聚焦 LLM 重写当前场（canon 防偏移），只返回提案不写库；
-    count>1 时整场多拍一起重写（拍数与各拍时长不变）。前端应用后走 /beats 保存白名单，回草稿重新确认的流程不变。"""
+    count>1 时整场多镜一起重写（镜头数与各镜时长不变）。前端应用后走 /beats 保存白名单，回草稿重新确认的流程不变。"""
     if not body.instruction.strip():
         raise HTTPException(400, "修改诉求不能为空")
     count = max(1, body.count)
@@ -1298,15 +1386,15 @@ async def revise_beat(script_id: str, idx: int, body: BeatReviseIn):
         c = jload(s.content_json)
         beats = c.get("beats") or []
         if idx < 0 or idx >= len(beats):
-            raise HTTPException(404, f"节拍不存在: 第{idx + 1} 拍")
+            raise HTTPException(404, f"镜头不存在: 第{idx + 1} 镜")
         if idx + count > len(beats):
-            raise HTTPException(404, f"节拍范围越界: 第{idx + 1} 拍起不足 {count} 拍")
+            raise HTTPException(404, f"镜头范围越界: 第{idx + 1} 镜起不足 {count} 镜")
         canon_block = canon.build_block(db, p)
         prev_txt = _beat_excerpt(beats[idx - 1])[-300:] if idx > 0 else ""
         next_txt = _beat_excerpt(beats[idx + count])[:300] if idx + count < len(beats) else ""
         scenes = " / ".join(f"{i + 1}.{b.get('scene') or ''}" for i, b in enumerate(beats))
         if count > 1:
-            # 整场多拍：各拍以前端工作副本优先（含未保存编辑），拍数与时长沿用库内值
+            # 整场多镜：各镜以前端工作副本优先（含未保存编辑），镜头数与时长沿用库内值
             cur_list = []
             for j in range(count):
                 cur = dict(beats[idx + j])
@@ -1326,10 +1414,10 @@ async def revise_beat(script_id: str, idx: int, body: BeatReviseIn):
         messages.append({"role": "assistant", "content": f"过往提案：{_beat_excerpt(h.get('beat') or {})[:2000]}"})
     messages.append({"role": "user", "content": "\n\n".join(x for x in [
         canon_block,
-        f"# 全剧场次（共{len(beats)}场）\n{scenes}",
-        f"# 上一场摘录\n{prev_txt}" if prev_txt else "",
-        f"# 下一场摘录\n{next_txt}" if next_txt else "",
-        f"# 当前场（第{idx + 1}场，只改这一场，时长 {cur.get('duration_sec', '?')} 秒不变）\n{_beat_excerpt(cur)}\n情绪：{cur.get('emotion') or ''}\n镜头提示：{cur.get('shot_hints') or ''}",
+        f"# 全剧场景（共{len(beats)}镜）\n{scenes}",
+        f"# 上一镜摘录\n{prev_txt}" if prev_txt else "",
+        f"# 下一镜摘录\n{next_txt}" if next_txt else "",
+        f"# 当前镜（第{idx + 1}镜，只改这一镜，时长 {cur.get('duration_sec', '?')} 秒不变）\n{_beat_excerpt(cur)}",
         f"# 本次修改诉求\n{body.instruction.strip()}",
     ] if x)})
     resp = await llm.chat(messages, model=config.default_model("reasoning"), stream=False)
@@ -1415,7 +1503,7 @@ def ui_select_shot(shot_id: str, body: UiSelectIn):
         shot.last_review_json = "{}"
         # 界面选片是用户决定：留痕故事圣经，Agent 不得擅自换片
         canon.record_decision(db, db.get(Project, sb.project_id),
-                              f"S7 [界面] 选片：镜{shot.idx} → {a.id}", source="ui")
+                              f"[界面] 选片：镜{shot.idx} → {a.id}", source="ui")
         return {"ok": True, "shot_id": shot_id, "chosen_asset_id": a.id}
 
 
@@ -1444,18 +1532,34 @@ async def save_ui_edit_plan(pid: str, body: UiEditPlanIn):
             raise HTTPException(404, "分镜不存在")
         shots = db.scalars(select(Shot).where(Shot.storyboard_id == sb.id).order_by(Shot.idx)).all()
         idxs = [s.idx for s in shots]
-        # order 允许为镜头子集：剪辑台可把镜头移出成片；移出项记入 excluded，不参与合成与核查闸门
-        order = body.order
-        if not order or len(set(order)) != len(order) or not set(order) <= set(idxs):
-            raise HTTPException(400, f"order 必须是镜头 idx 的非空子集（不重复）{idxs}")
-        if not set(body.excluded) <= set(idxs) or set(body.excluded) & set(order):
-            raise HTTPException(400, "excluded 必须是未入片的镜头 idx，且不得与 order 重叠")
-        by_idx, missing = {}, []
-        for s in shots:
+        by_shot = {s.idx: s for s in shots}
+
+        def _clip_asset(key):
+            """片段键 → (镜头|None, 素材|None)：int = 镜头（画面取选片）；"a:<asset_id>" = 素材片段
+            （上传/生成的任意视频，不绑定镜头，归属本项目且为视频即可）。"""
+            if isinstance(key, str):
+                if not key.startswith("a:"):
+                    raise HTTPException(400, f"order 片段键非法: {key}（镜头 idx 或 a:<asset_id>）")
+                a = db.get(Asset, key[2:])
+                if a is None or a.project_id != pid or a.kind != "video":
+                    raise HTTPException(400, f"素材片段不存在或不是本项目视频: {key}")
+                return None, a
+            if key not in by_shot:
+                raise HTTPException(400, f"order 含不存在的镜头 idx: {key}（可选 {idxs}）")
+            s = by_shot[key]
             a = db.get(Asset, s.chosen_asset_id) if s.chosen_asset_id else None
-            by_idx[s.idx] = a
-            if s.idx in order and (a is None or a.kind != "video"):
-                missing.append(s.idx)
+            return s, a
+
+        # order 允许为镜头子集：剪辑台可把镜头移出成片；移出项记入 excluded，不参与合成与合成闸门。
+        # 镜头片段与素材片段可任意混排（见 _clip_asset）
+        order = body.order
+        if not order or len(set(order)) != len(order):
+            raise HTTPException(400, "order 不能为空，且片段不得重复")
+        picked = [_clip_asset(k) for k in order]            # 与 order 对齐：[(镜头, 素材)]
+        if not set(body.excluded) <= set(idxs) \
+                or set(body.excluded) & {k for k in order if isinstance(k, int)}:
+            raise HTTPException(400, "excluded 必须是未入片的镜头 idx，且不得与 order 重叠")
+        missing = [s.idx for s, a in picked if s is not None and (a is None or a.kind != "video")]
         if missing:
             raise HTTPException(400, f"以下镜头尚无可用视频产物，请先生成: {missing}")
         n = len(order)
@@ -1470,25 +1574,39 @@ async def save_ui_edit_plan(pid: str, body: UiEditPlanIn):
                 # 转场样式：xfade 的 transition 名（叠化/黑场/擦除/滑动/圆形/推近…），缺省叠化
                 if sm.get("effect") is not None and sm["effect"] not in ffmpeg.XFADE_EFFECTS:
                     raise HTTPException(400, f"转场样式非法: {sm['effect']}（可选 {sorted(ffmpeg.XFADE_EFFECTS)}）")
+        # 逐片段时长：probe 实测优先，失败/缺失回退入库时长（镜头片段再回退分镜参数时长），
+        # 避免 0 时长误拦合法计划；移出成片的镜头无产物也不拦
         durs = {}
-        for s in shots:
-            # probe 失败/缺失时回退 params.duration，避免 0 时长误拦合法计划；移出成片的镜头无产物也不拦
-            a = by_idx[s.idx]
-            durs[s.idx] = (await ffmpeg.probe_duration(a.path) if a is not None else 0) \
-                or jload(s.params_json, {}).get("duration", 0)
-        tb = {t["shot_idx"]: t for t in body.trims}
+        for key, (s, a) in zip(order, picked):
+            dur = await ffmpeg.probe_duration(a.path) if a is not None else 0
+            durs[key] = dur or (jload(a.meta_json, {}).get("duration_sec") or 0 if a is not None else 0) \
+                or (jload(s.params_json, {}).get("duration", 0) if s is not None else 0)
+        # 读不到时长的片段（旧上传无时长元数据且探测失败）算不出时间线，合成必坏：提示重新上传，不落库坏计划
+        nodur = [k for k in order if not durs[k]]
+        if nodur:
+            raise HTTPException(400, f"片段读不到素材时长，请重新上传后再加入时间线: {nodur}")
+
+        def _trim_key(t):
+            """trim 条目 → 片段键：镜头片段带 shot_idx，素材片段带 asset_id"""
+            if t.get("shot_idx") is not None:
+                return t["shot_idx"]
+            return "a:" + t["asset_id"] if t.get("asset_id") else None
+
+        tb = {}
         for t in body.trims:
-            if t.get("shot_idx") not in by_idx:
-                raise HTTPException(400, f"trim 镜头不存在: {t}")
-            dur = durs[t["shot_idx"]]
+            key = _trim_key(t)
+            if key not in durs:
+                raise HTTPException(400, f"trim 片段不存在或未入片: {t}")
+            dur = durs[key]
             if not 0 <= t.get("in_sec", 0) < t.get("out_sec", dur) <= dur + 0.05:
-                raise HTTPException(400, f"镜{t['shot_idx']} trim 区间非法（素材时长 {dur:.2f}s）")
-        # 逐镜有效时长（trim 后）：缝校验与字幕总时长共用同一口径
+                raise HTTPException(400, f"片段 {key} trim 区间非法（素材时长 {dur:.2f}s）")
+            tb[key] = t
+        # 逐片段有效时长（trim 后）：缝校验与字幕总时长共用同一口径
         eff = {}
-        for s in shots:
-            t = tb.get(s.idx) or {}
-            out = t["out_sec"] if t.get("out_sec") is not None else durs[s.idx]
-            eff[s.idx] = out - (t.get("in_sec") or 0)
+        for key in order:
+            t = tb.get(key) or {}
+            out = t["out_sec"] if t.get("out_sec") is not None else durs[key]
+            eff[key] = out - (t.get("in_sec") or 0)
         for pos, sm in enumerate(body.seams):
             if sm["transition"] != "xfade":
                 continue
@@ -1604,8 +1722,8 @@ async def save_ui_edit_plan(pid: str, body: UiEditPlanIn):
 
 @app.post("/api/edit-plans/{plan_id}/compose")
 async def ui_compose(plan_id: str, body: UiComposeIn):
-    """剪辑一键合成（本地 ffmpeg 零计费）；未过检镜头 409，用户确认后 force 重试。
-    preview=true 为合成前预览：快速低清不入库，不受核查闸门。"""
+    """剪辑一键合成（本地 ffmpeg 零计费）；检查结论为不合格的镜头 409，用户确认后 force 重试。
+    preview=true 为合成前预览：快速低清不入库，不受合成闸门。"""
     from .tools.compose import compose_video
     from .tools.registry import ToolContext
     with session_scope() as db:

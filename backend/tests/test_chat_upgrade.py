@@ -464,13 +464,15 @@ async def test_chapter_revise_proposal_only(db, project, monkeypatch):
 
 
 async def test_script_beats_save_and_revise(db, project, monkeypatch):
-    """剧本内联编辑：白名单合并不改时长/结构键；sound 可改、旧稿的 shot_hints 不动；单场改稿只返提案不写库。"""
+    """剧本内联编辑（制作台本）：白名单合并不改时长/结构键；机位四段与独立音轨（ambience/sfx）可改，
+    退役的 shot_hints 不在白名单（库内旧值原样保留、提交值忽略）；单场改稿只返提案不写库。"""
     from fastapi.testclient import TestClient
     from backend.app import app
     from backend.models import Script
     client = TestClient(app)
     sc = Script(project_id=project.id, brief_id="", status="confirmed", content_json=jdump({
-        "beats": [{"scene": "礁石口", "action": "旧动作一", "dialogue_or_narration": "旧台词一",
+        "beats": [{"scene": "礁石口", "shot_size": "全景", "angle": "平视", "camera_move": "固定",
+                   "action": "旧动作一", "dialogue_or_narration": "旧台词一",
                    "speaker": "川川", "duration_sec": 12, "emotion_curve": [0.2, 0.8],
                    "shot_hints": "特写", "sound": "海浪声"},
                   {"scene": "暗流", "action": "旧动作二", "duration_sec": 10}],
@@ -480,18 +482,23 @@ async def test_script_beats_save_and_revise(db, project, monkeypatch):
     db.commit()
     # 保存：只改文字，时长/未知结构键/manifest 保留；回草稿
     r = client.post(f"/api/scripts/{sc.id}/beats", json={"beats": [
-        {"scene": "礁石口·黄昏", "action": "新动作一", "dialogue_or_narration": "新台词一",
-         "speaker": "川川", "sound": "海浪拍岸，风声", "shot_hints": "该被忽略", "duration_sec": 999},
+        {"scene": "礁石口", "shot_size": "近景", "angle": "仰角", "shot_function": "过肩", "camera_move": "推近",
+         "action": "新动作一", "dialogue_or_narration": "新台词一", "speaker": "川川",
+         "ambience": "海浪拍岸的持续底噪", "sfx": "浪花溅起", "sound": "海浪拍岸，风声",
+         "shot_hints": "INSERT - 旧布条", "duration_sec": 999},
         {"scene": "暗流", "action": "新动作二"},
     ]})
     assert r.status_code == 200 and r.json()["status"] == "draft"
     db.expire_all()
     c = jload(db.get(Script, sc.id).content_json)
-    assert c["beats"][0]["action"] == "新动作一" and c["beats"][0]["scene"] == "礁石口·黄昏"
+    assert c["beats"][0]["action"] == "新动作一" and c["beats"][0]["scene"] == "礁石口"
     assert c["beats"][0]["duration_sec"] == 12                 # 时长不可经此端点改
     assert c["beats"][0]["emotion_curve"] == [0.2, 0.8]        # 非白名单键保留
-    assert c["beats"][0]["shot_hints"] == "特写"                # 旧稿的镜头术语不在白名单：界面不传也不改
-    assert c["beats"][0]["sound"] == "海浪拍岸，风声"           # 环境音/音效/配乐可内联修改
+    assert (c["beats"][0]["shot_size"], c["beats"][0]["angle"], c["beats"][0]["shot_function"],
+            c["beats"][0]["camera_move"]) == ("近景", "仰角", "过肩", "推近")   # 机位行四段在白名单：可内联修改
+    assert c["beats"][0]["ambience"] == "海浪拍岸的持续底噪" and c["beats"][0]["sfx"] == "浪花溅起"   # 独立音轨可内联修改
+    assert c["beats"][0]["shot_hints"] == "特写"               # 退役字段不在白名单：库内旧值不动，提交值忽略
+    assert c["beats"][0]["sound"] == "海浪拍岸，风声"           # 旧稿兼容字段仍可内联修改
     assert c["manifest"] == {"characters": ["川川"]} and c["total_duration_sec"] == 22
     assert client.post(f"/api/scripts/{sc.id}/beats", json={"beats": []}).status_code == 400
 
@@ -499,7 +506,9 @@ async def test_script_beats_save_and_revise(db, project, monkeypatch):
         assert "只重写用户指定的当前场次" in messages[0]["content"]
         user = messages[-1]["content"]
         assert "新动作一" in user and "台词更口语化" in user and "新动作二" in user   # 邻场摘录入上下文
-        return {"text": '{"beat": {"scene": "礁石口·黄昏", "action": "改后动作", "speaker": "川川", "dialogue_or_narration": "改后台词"}, "note": "口语化"}',
+        assert "近景 / 仰角 / 过肩" in user and "运镜：推近" in user   # 摘录带机位行
+        assert "环境：海浪拍岸的持续底噪" in user and "音效：浪花溅起" in user   # 摘录带独立音轨
+        return {"text": '{"beat": {"scene": "礁石口", "shot_size": "近景", "angle": "仰角", "camera_move": "推近", "action": "改后动作", "speaker": "川川", "dialogue_or_narration": "改后台词"}, "note": "口语化"}',
                 "tool_calls": [], "usage": {}}
 
     monkeypatch.setattr(llm, "chat", fake_revise)
@@ -508,8 +517,9 @@ async def test_script_beats_save_and_revise(db, project, monkeypatch):
     assert r.status_code == 200
     out = r.json()
     assert out["beat"]["dialogue_or_narration"] == "改后台词" and out["note"] == "口语化"
-    assert out["beat"]["sound"] == ""                       # 白名单字段齐全（环境音/音效/配乐）
-    assert "shot_hints" not in out["beat"]                  # 镜头术语退出内联白名单：提案不带、落库不动旧值
+    assert out["beat"]["sound"] == ""                       # 旧稿兼容字段同在白名单：提案字段齐全，未填留空
+    assert out["beat"]["ambience"] == "" and out["beat"]["sfx"] == ""   # 独立音轨字段齐全，未填留空
+    assert out["beat"]["camera_move"] == "推近" and "shot_hints" not in out["beat"]   # 机位行随提案返回；退役字段不进提案
     db.expire_all()
     assert jload(db.get(Script, sc.id).content_json)["beats"][0]["action"] == "新动作一"  # 提案不落库
     assert client.post(f"/api/scripts/{sc.id}/beats/0/revise", json={"instruction": " "}).status_code == 400

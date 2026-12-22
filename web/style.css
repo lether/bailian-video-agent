@@ -100,41 +100,43 @@ svg { display: block }
 .script-toolbar .chip.ok { background: var(--lime-tint); color: var(--lime-ink) }
 .script-toolbar .chip.warn { background: #fdf0dc; color: #b7791f }
 .script-scroll { flex: 1; overflow-y: auto; padding: 44px 24px 80px }
-/* 镜头脚本（给普通用户看的剧本）：场 = 场景名（地点 · 时间）+ 一叠镜头卡；每张卡 = 镜号与时长 + 画面 + 声音。
-   无衬线字体 + 卡片式排版，不套专业剧本的等宽样张、居中角色名与场头行话 */
-.screenplay { max-width: 760px; margin: 0 auto; color: #3f3f46; font-family: "Geist", "PingFang SC", "Noto Sans SC", system-ui, sans-serif; font-size: 14.5px; line-height: 1.8 }
-/* 可编辑剧本：输入控件透明化，保持镜头卡排版；聚焦时虚线下划线提示可改 */
+/* 制作台本：逐镜四行（标题行/机位行/画面/声音独立音轨）+ 场末转场，地点名分场；
+   无衬线台本排版（对齐纯文本制作台本的观感）：标题行加粗，机位行小字，音频标签行带标签块 */
+.screenplay { max-width: 760px; margin: 0 auto; color: #3f3f46; font-family: "PingFang SC", "Noto Sans SC", "Geist", system-ui, sans-serif; font-size: 15px; line-height: 1.8 }
+/* 可编辑剧本：输入控件透明化，保持台本排版；聚焦时虚线下划线提示可改 */
 .sp-in { border: none; outline: none; background: transparent; font-family: inherit; font-size: inherit; color: inherit; line-height: inherit; letter-spacing: inherit; width: 100%; border-bottom: 1px dashed transparent; padding: 0 }
 .sp-in:focus { border-bottom-color: var(--dim) }
 .sp-in::placeholder { color: var(--faint); font-weight: 400; font-style: normal }
 textarea.sp-in { display: block; resize: none; overflow: hidden; min-height: 1.8em }
-.scene-meta { font-size: 11px; color: var(--dim); letter-spacing: .04em; margin-bottom: 4px }
-.sp-scene { font-weight: 700; font-size: 17px; letter-spacing: .02em; color: var(--ink); margin-bottom: 14px }
-/* 镜头卡：浅底圆角卡，镜号徽标 + 靠右时长；「画面」「声音」各占一行，左标签右内容 */
-.shot-card { position: relative; background: #fcfcfd; border: 1px solid var(--line2); border-radius: 12px; padding: 9px 14px 6px; margin-bottom: 10px; transition: border-color .15s, background .15s }
-.shot-card:hover, .shot-card:focus-within { background: #fff; border-color: #d4d4d8 }
-.shot-head { display: flex; align-items: baseline; gap: 10px; margin-bottom: 2px }
-.shot-no { flex: none; font-size: 11px; font-weight: 700; color: var(--lime-ink); background: var(--lime-tint); border-radius: 999px; padding: 1px 9px; letter-spacing: .04em }
-.shot-dur { flex: none; margin-left: auto; font-size: 11.5px; color: var(--dim); font-variant-numeric: tabular-nums }
-.shot-row { display: flex; align-items: flex-start; gap: 10px }
-.shot-row + .shot-row { margin-top: 2px }
-.shot-row.empty { display: none } /* 直播稿：没有声音的镜头不出声音行 */
-.shot-lb { flex: none; width: 2.4em; font-size: 11.5px; color: var(--dim); letter-spacing: .1em; line-height: 1.8em; user-select: none }
-.shot-col { flex: 1; min-width: 0 }
-.shot-visual { color: #3f3f46 }
-/* 声音行：台词（谁 / 语气 / 说了什么）排成一行，环境音·音效·配乐另起一行 */
-.shot-say { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px }
-.shot-char { width: 9em; flex: none; font-weight: 600; color: var(--ink) }
-.shot-tone { width: 8em; flex: none; color: var(--dim); font-size: 13px }
-.shot-dial { flex: 1; min-width: 180px; color: var(--ink) }
-.shot-sound { color: var(--sub); margin-top: 2px }
-/* 剧本创作直播：镜头卡只读上屏（落库后换回可编辑全文）；空段落不占版面，光标挂在正在写的段 */
+.scene-meta { font-size: 11px; color: var(--dim); letter-spacing: .04em; margin-bottom: 4px; font-family: "Geist", "PingFang SC", "Noto Sans SC", system-ui, sans-serif }
+.sp-scene { font-weight: 700; font-size: 16px; letter-spacing: .04em; color: var(--ink); margin-bottom: 14px }
+/* 一镜一块：块间留白，对齐台本的空行分镜 */
+.script-beat { position: relative; margin-bottom: 14px }
+/* 标题行：镜头 N — X秒（全片镜序，时长只读） */
+.sp-title { font-weight: 700; color: var(--ink); margin-bottom: 4px; letter-spacing: .02em }
+/* 机位行：景别 / 角度 / 叙事功能 / 运镜 四段横排，斜杠分隔（可编辑态是输入框，直播态是纯文本） */
+.sp-cam { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 6px; margin-bottom: 8px; color: var(--sub); font-size: 13.5px }
+.sp-cam .sp-in { width: auto; flex: 1 1 0; min-width: 56px }
+.sp-lb { color: var(--dim); font-size: 12.5px; flex: none }
+.sp-sep { color: var(--faint); flex: none }
+.sp-ro.sp-cam { display: block; color: var(--sub); font-size: 13.5px }
+.sp-action { margin-bottom: 8px }
+/* 声音独立轨：[环境]/[音效]/[台词] 标签 + 内容；台词轨的角色名/语气/台词横排 */
+.sp-track { display: flex; align-items: flex-start; gap: 8px; margin-bottom: 6px }
+.sp-tag { flex: none; margin-top: 4px; padding: 1px 6px; border-radius: 4px; background: var(--gray-bg); color: var(--dim); font-size: 11.5px; font-weight: 700; letter-spacing: .04em; white-space: nowrap }
+.sp-track .sp-in { width: auto; flex: 1 1 0; min-width: 0 }
+.sp-track .sp-char { flex: 0 1 110px }
+.sp-track .sp-paren { flex: 0 1 150px }
+.sp-track .sp-dial { flex: 1 1 160px }
+.sp-track .sp-sound { color: var(--sub) }
+.sp-ro.sp-amb, .sp-ro.sp-sfx, .sp-ro.sp-sound { color: var(--sub); font-size: 14px }
+/* 剧本创作直播：制作台本只读上屏（落库后换回可编辑全文）；空段落不占版面，光标挂在正在写的段 */
 .sp-ro { white-space: pre-wrap; word-break: break-word }
 .sp-ro:empty { display: none }
 .sp-ro.live-cur { display: block }
 .sp-ro.live-cur::after { content: "▍"; color: var(--ink); animation: wblink 1s steps(2) infinite }
 .sp-live-head { margin: 0 auto 26px; font-size: 12.5px; color: var(--dim); display: flex; align-items: center; gap: 8px; font-family: "Geist", "PingFang SC", "Noto Sans SC", system-ui, sans-serif }
-/* 补写入口：悬停该镜才显现；预留一行高度避免悬停时版面抖动，没有台词/环境音的镜头平时不占版面 */
+/* 补写入口：悬停该镜才显现；预留一行高度避免悬停时版面抖动，没有环境/音效/台词的镜头平时不占版面 */
 .sp-add { display: flex; justify-content: flex-end; gap: 14px; height: 18px; visibility: hidden }
 .script-beat:hover .sp-add, .script-beat:focus-within .sp-add { visibility: visible }
 .sp-addbtn { border: none; background: none; padding: 0; font-size: 11px; color: var(--dim); font-family: "Geist", "PingFang SC", "Noto Sans SC", system-ui, sans-serif }

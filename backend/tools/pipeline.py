@@ -87,7 +87,7 @@ BEAT_MAX_AVG_SEC = 6   # 剧本密度下限：平均每镜不超过 6 秒（常�
 
 def _density_warning(beats) -> dict:
     """剧本过稀提示（只卡下限、不设字数上限）：长片最常见的偷懒是把一镜拉到十几秒、一场只写一句话。
-    剧本口径为镜头脚本（beats 的一拍 = 一镜），提示文案对编剧与用户都说「镜」。"""
+    剧本口径为制作台本（beats 的一拍 = 一镜），提示文案对编剧与用户都说「镜」。"""
     total = sum(b.get("duration_sec", 0) for b in beats) if isinstance(beats, list) else 0
     if not beats or not total or len(beats) >= total / BEAT_MAX_AVG_SEC:
         return {}
@@ -570,24 +570,29 @@ registry.register(
     story_update,
 )
 registry.register(
-    "script_create", "S2 剧本生成：把故事（或用户直接给出的想法）写成镜头脚本——给普通用户看的剧本，按场景分组、"
-    "逐镜写清画面/声音/时长；提示词师再据它设计景别运镜、写成提示词。"
-    "每镜 {scene, action, speaker, emotion, dialogue_or_narration, sound, duration_sec, transition}："
-    "scene 写「地点 · 时间」的大白话（如「老屋客厅 · 黄昏」，不写内/外 日/夜这类剧本行头）；"
-    "action 写这一镜观众看得见的画面（谁在哪做什么、表情动作的变化、关键环境细节，不写心理与抒情）；"
-    "有台词填 speaker/emotion/dialogue_or_narration（谁、什么语气、说了什么），有环境音/音效/配乐填 sound，都没有就留空。"
-    "不写景别、运镜、特写、推拉摇移等镜头术语——那是提示词阶段的事；剧本只写戏，不写来源章节等出处标注。"
+    "script_create", "S2 剧本生成：把故事（或用户直接给出的想法）写成制作台本——逐镜四行：标题行（镜头 N — X秒）/"
+    "机位行（景别 / 角度 / 叙事功能 / 运镜，全中文）/ 画面（制作级详细描述）/ 声音（独立音轨：环境/音效/台词）；"
+    "提示词师再据它细化成可直接生成的提示词。"
+    "每镜 {scene, shot_size, angle, shot_function, camera_move, action, speaker, emotion, dialogue_or_narration, ambience, sfx, duration_sec, transition}："
+    "scene=地点名（分场依据，同场各镜相同，时间光线写进画面）；"
+    "机位四段中文：shot_size 景别（远景/全景/中全景/中景/近景/特写/大特写）、angle 角度（平视/仰角/俯角/鸟瞰）、"
+    "shot_function 叙事功能（建立镜头/插入镜头/过肩/反应镜头，可空）、camera_move 运镜（固定/推近/拉远/左摇/右摇/跟移/手持/环绕/升降…，词库见 camera-hints）；"
+    "action=画面：制作级详细画面描述——机位高度/距离/运动速度、光线方向与色温、环境材质细节，量化到厘米/秒级，只写看得见的内容，不写心理与抒情；"
+    "声音独立轨：ambience=[环境] 环境底噪、sfx=[音效] 音效，台词填 speaker/emotion/dialogue_or_narration（[台词] 角色名（语气）：台词；旁白标「旁白」，内心独白 emotion 标「内心」），没有就留空；"
+    "剧本只写戏，不写来源章节等出处标注。"
     "剧本密度：每镜 3-5 秒（上限 6 秒）、一镜只做一件事（一个动作或一句台词）、一场多镜（至少 3 镜）；"
-    "每场最后一镜可写 transition 转场意图（cut 硬切缺省 / dissolve 叠化 / fadeblack 黑场 / fadewhite 白场），页面靠右标记据此显示；"
+    "每场最后一镜可写 transition 转场意图（cut 硬切缺省 / dissolve 叠化 / fadeblack 黑场 / fadewhite 白场），页面场末显示「切至：/叠化至：」等据此；"
     f"一场总时长 ≤{config.max_video_duration()} 秒（默认视频模型单次生成的最长时长），超长场拆成多个场；"
     "预计超过 30 镜时分批写（首批用本工具，后续 script_update mode=append）。草稿需用户确认。"
     "synopsis 直达模式（简报 synopsis=true）下可据概要简报直接产剧本，与概要一并确认。",
     {"type": "object", "properties": {
         "brief_id": {"type": "string"},
         "beats": {"type": "array", "items": {"type": "object"},
-                  "description": "镜头数组（beats 的一拍 = 一镜）：每镜 {scene, action, speaker, emotion, dialogue_or_narration, "
-                                "sound, duration_sec, transition}。scene=地点 · 时间；action=画面（观众看得见的内容）；"
-                                "speaker/emotion/dialogue_or_narration=谁、什么语气、说了什么；sound=环境音/音效/配乐（可空）；"
+                  "description": "镜头数组（beats 的一拍 = 一镜）：每镜 {scene, shot_size, angle, shot_function, camera_move, action, "
+                                "speaker, emotion, dialogue_or_narration, ambience, sfx, duration_sec, transition}。"
+                                "scene=地点名（同场各镜相同）；机位四段中文：shot_size=景别、angle=角度、shot_function=叙事功能（可空）、camera_move=运镜；"
+                                "action=画面（制作级详细描述：机位/光线/环境细节，量化到厘米/秒级）；"
+                                "ambience=[环境]、sfx=[音效]、台词=speaker/emotion/dialogue_or_narration；"
                                 "单镜 3-5 秒（上限 6 秒），一镜只做一件事"},
         "manifest": {"type": "object", "description": "S3 资产清单（随剧本一并产出，定妆照/场景/道具准备依据）：键名用英文 "
                     "characters/scenes/props，条目为字符串或 {name, appearance/description} 对象；"
@@ -609,7 +614,7 @@ registry.register(
                                 "patch=只替换指定位置的镜头（配合 idx/remove）"},
         "beats": {"type": "array", "items": {"type": "object"},
                   "description": "replace 时为全部镜头；append 时仅为新增镜头；patch 时为替换进去的新镜头；至少 1 镜"
-                                "（每镜字段同 script_create：scene/action/speaker/emotion/dialogue_or_narration/sound/duration_sec/transition）"},
+                                "（每镜字段同 script_create：scene/shot_size/angle/shot_function/camera_move/action/speaker/emotion/dialogue_or_narration/ambience/sfx/duration_sec/transition）"},
         "idx": {"type": "integer", "description": "仅 patch：起始镜序号（从 0 起）"},
         "remove": {"type": "integer", "description": "仅 patch：被替换的镜数，缺省等于新镜数（可为 0，即纯插入）"},
         "manifest": {"type": "object", "description": "可选：仅用户明确要求改设定时传，否则逐字保留"},

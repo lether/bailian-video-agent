@@ -65,5 +65,5 @@
 - [ ] beat_idx 覆盖全部节拍？名场面/关键转折无漏拍（小说入口对照 canon 核对）？
 - [ ] style/characters 全局块与 manifest/canon 逐字一致？anchors 是本项目图片素材？
 - [ ] duration 2-30s、总时长与 brief 对齐？台词镜按 4.5 字/秒核算？
-- [ ] 接缝预设有依据（剧本 shot_hints/视线方向守恒）？相邻镜头光线连续？
+- [ ] 接缝预设有依据（剧本机位行与画面/视线方向守恒）？相邻镜头光线连续？
 - [ ] estimate_cost 总预估已随分镜展示？确认权归用户（storyboard_confirm）。

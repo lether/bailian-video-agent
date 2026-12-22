@@ -1316,12 +1316,12 @@ function storyLiveSettle(role) {
 }
 /* ---------- 剧本创作直播：镜头边生成边写进剧本版 ---------- */
 /* 剧本正文写在 script_create / script_update 的工具参数（beats 数组）里，与故事同病：整段生成要数分钟。
-   同一套办法：后端推参数分片，这里容错解析出已写完与正在写的镜头，按场排成只读镜头脚本边写边看；
+   同一套办法：后端推参数分片，这里容错解析出已写完与正在写的镜头，按场排成只读制作台本边写边看；
    改稿（append / patch / replace）按与落库一致的口径把库内旧稿垫在直播稿前后，镜号连续；
    工具执行完（落库）直播稿让位，剧本版换回数据库事实的可编辑全文。 */
 const SCRIPT_STREAM_TOOLS = new Set(["script_create", "script_update"]);
 const SCRIPT_LIVE_RAW_CAP = 600000;   // 参数原文累积上限：防异常输出无限增长撑爆内存
-const SP_LIVE_FIELDS = ["scene", "action", "speaker", "emotion", "dialogue_or_narration", "sound"];
+const SP_LIVE_FIELDS = ["scene", "shot_size", "angle", "shot_function", "camera_move", "action", "speaker", "emotion", "dialogue_or_narration", "ambience", "sfx", "sound"];
 function scriptLiveFeed(d) {
   if (!SCRIPT_STREAM_TOOLS.has(d.tool)) return;
   let live = state.scriptLive;
@@ -1411,25 +1411,37 @@ function scriptLivePlan(raw, tool, old) {
 }
 function scriptLiveBeatEl() {
   const root = document.createElement("div");
-  root.className = "shot-card script-beat";
-  root.innerHTML = `<div class="shot-head"><span class="shot-no"></span><span class="shot-dur"></span></div>
-    <div class="shot-row"><span class="shot-lb">画面</span><div class="shot-col"><div class="sp-ro shot-visual"></div></div></div>
-    <div class="shot-row shot-sndrow"><span class="shot-lb">声音</span><div class="shot-col"><div class="sp-ro shot-say"></div>
-      <div class="sp-ro shot-sound"></div></div></div>`;
-  const [head, visualRow, sndRow] = root.children;
-  return { root, no: head.children[0], dur: head.children[1], visual: visualRow.querySelector(".shot-visual"),
-           sndRow, say: sndRow.querySelector(".shot-say"), sound: sndRow.querySelector(".shot-sound") };
+  root.className = "script-beat";
+  root.innerHTML = `<div class="sp-ro sp-title"></div>
+    <div class="sp-ro sp-cam"></div>
+    <div class="sp-ro sp-action"></div>
+    <div class="sp-ro sp-amb"></div>
+    <div class="sp-ro sp-sfx"></div>
+    <div class="sp-ro sp-dial"></div>
+    <div class="sp-ro sp-sound"></div>`;
+  return { root, title: root.querySelector(".sp-title"), cam: root.querySelector(".sp-cam"),
+           action: root.querySelector(".sp-action"), amb: root.querySelector(".sp-amb"),
+           sfx: root.querySelector(".sp-sfx"), dial: root.querySelector(".sp-dial"),
+           sound: root.querySelector(".sp-sound") };
+}
+/* 机位行纯文本：景别 / 角度 / 叙事功能（空显示 —）/ 运镜：X；写到哪段显示哪段 */
+function spCamText(b) {
+  const seg = [b.shot_size, b.angle, b.shot_function || (b.angle ? "—" : "")].filter(Boolean).join(" / ");
+  const move = b.camera_move ? `运镜：${b.camera_move}` : "";
+  const line = [seg, move].filter(Boolean).join(" / ");
+  return line ? `机位：${line}` : "";
 }
 function scriptLiveFill(el, b, n) {
   const put = (node, t) => { if (node.textContent !== t) node.textContent = t; };   // 纯文本写入，不解析 HTML
-  put(el.no, `镜头 ${n}`);
-  put(el.dur, b.duration_sec ? `${b.duration_sec} 秒` : "");
-  put(el.visual, b.action || "");
-  const say = b.dialogue_or_narration
-    ? `${b.speaker || "旁白"}${b.emotion ? `（${b.emotion}）` : ""}：${b.dialogue_or_narration}` : "";
-  put(el.say, say);
-  put(el.sound, typeof b.sound === "string" ? b.sound : (b.sound ? JSON.stringify(b.sound) : ""));
-  el.sndRow.classList.toggle("empty", !say && !el.sound.textContent);   // 没有声音的镜头不占版面
+  put(el.title, `镜头 ${n} — ${b.duration_sec ? `${b.duration_sec}秒` : "…"}`);
+  put(el.cam, spCamText(b));
+  put(el.action, b.action ? `画面：${b.action}` : "");
+  put(el.amb, b.ambience ? `[环境] ${b.ambience}` : "");
+  put(el.sfx, b.sfx ? `[音效] ${b.sfx}` : "");
+  put(el.dial, b.dialogue_or_narration
+    ? `[台词] ${b.speaker || "旁白"}${b.emotion ? `（${b.emotion}）` : ""}：${b.dialogue_or_narration}` : "");
+  const snd = typeof b.sound === "string" ? b.sound : (b.sound ? JSON.stringify(b.sound) : "");
+  put(el.sound, snd ? `声音（旧稿）：${snd}` : "");
 }
 function renderScriptLive() {
   const live = state.scriptLive;
@@ -1470,7 +1482,7 @@ function renderScriptLive() {
     let el = live.els[i];
     if (!el) el = live.els[i] = scriptLiveBeatEl();
     const si = sc.sceneOf[i];
-    scriptLiveFill(el, b, i - sc.headIdx[si] + 1);
+    scriptLiveFill(el, b, i + 1);   // 标题行镜序为全片镜序
     const sec = live.secs[si];
     if (el.root.parentNode !== sec) sec.appendChild(el.root);   // 归属场变化时挪过去
   });
@@ -1480,7 +1492,7 @@ function renderScriptLive() {
   sp.querySelectorAll(".live-cur").forEach((node) => node.classList.remove("live-cur"));
   const lastB = all[all.length - 1], lastEl = live.els[all.length - 1];
   if (lastB && lastEl && !lastB._closed) {
-    const tail = [lastEl.sound, lastEl.say, lastEl.visual].find((node) => node.textContent) || lastEl.visual;
+    const tail = [lastEl.sound, lastEl.dial, lastEl.sfx, lastEl.amb, lastEl.action, lastEl.cam, lastEl.title].find((node) => node.textContent) || lastEl.title;
     tail.classList.add("live-cur");
   }
   if (stick) scroller.scrollTop = scroller.scrollHeight;
@@ -1913,13 +1925,12 @@ async function saveStory() {
   } catch (err) { toast(err.message, "err"); }
 }
 
-/* ---------- 剧本视图（S2 镜头脚本：据故事创作或直接生成）：全文可编辑 + 每场内联 AI 对话改稿 ---------- */
-/* 内联编辑白名单（与后端 _BEAT_TEXT_FIELDS 同口径）：sound 为环境音/音效/配乐；旧稿的 shot_hints（镜头术语）
-   不再上屏也不改——镜头怎么拍归提示词阶段，库内旧值原样保留 */
-const BEAT_TEXT_FIELDS = ["scene", "action", "speaker", "emotion", "dialogue_or_narration", "sound"];
-/* 场末转场意图 → 靠右标记文案（与后端 ffmpeg.SCRIPT_TRANSITIONS 同口径）；点标记可改，存场末镜 transition */
-const SP_TRANS = [["cut", "硬切", "转场：硬切"], ["dissolve", "叠化", "转场：叠化"],
-                  ["fadeblack", "黑场", "转场：黑场"], ["fadewhite", "白场", "转场：白场"]];
+/* ---------- 剧本视图（S2 制作台本：据故事创作或直接生成）：全文可编辑 + 每场内联 AI 对话改稿 ---------- */
+/* 内联编辑白名单（与后端 _BEAT_TEXT_FIELDS 同口径）：机位四段全中文；ambience/sfx 为独立音轨，sound 保留为旧稿兼容字段 */
+const BEAT_TEXT_FIELDS = ["scene", "shot_size", "angle", "shot_function", "camera_move", "action", "speaker", "emotion", "dialogue_or_narration", "ambience", "sfx", "sound"];
+/* 场末转场意图 → 样张转场行文案（与后端 ffmpeg.SCRIPT_TRANSITIONS 同口径）；点转场行可改，存场末镜 transition */
+const SP_TRANS = [["cut", "硬切", "切至："], ["dissolve", "叠化", "叠化至："],
+                  ["fadeblack", "黑场", "淡出至黑："], ["fadewhite", "白场", "闪白至："]];
 const spTrans = (t) => SP_TRANS.find((x) => x[0] === t) || SP_TRANS[0];
 /* 分场：场 = 场景名相同的连续镜头。返回每镜的场序号/是否场首镜/起始秒，以及各场的首镜序号、镜数、结束秒与场名 */
 function scriptScenes(beats) {
@@ -1949,10 +1960,10 @@ function renderScript() {
   if (state.scriptLive && !state.scriptLive.done) { renderScriptLive(); return; }   // 创作直播中：剧本版由实时草稿接管，落库后再按事实重绘
   if (!s) {
     state.scriptDirty = false; state.scriptSid = null; state.scriptWork = null; state.scriptTalk = {};
-    tb.innerHTML = `<span class="spacer"></span><span>剧本 · 镜头脚本（逐镜写清画面 / 声音 / 时长）· 据故事创作或直接生成 · 确认后由提示词师设计镜头</span>`;
+    tb.innerHTML = `<span class="spacer"></span><span>剧本 · 制作台本（标题行/机位行/画面/声音独立音轨）· 据故事创作或直接生成 · 确认后由提示词师细化镜头</span>`;
     $("#script-toc").classList.add("hidden");
     sp.innerHTML = `<div class="view-empty"><span class="circ">✍</span><span class="t">暂无剧本</span>
-      <span>剧本是镜头脚本：按场景分组，每一镜写清画面、声音与时长；<br>可让 Agent 根据故事版的故事创作剧本，也可直接描述想法让它生成剧本；确认后进入提示词阶段。单镜短请求（≤15s）走直接生成，无需剧本。</span></div>`;
+      <span>剧本按制作台本书写：逐镜四行——标题行「镜头 N — X秒」、机位行「景别/角度/叙事功能/运镜」全中文、画面制作级详细描述、声音独立音轨「环境/音效/台词」，场末转场；<br>可让 Agent 根据故事版的故事创作剧本，也可直接描述想法让它生成剧本；确认后进入提示词阶段。单镜短请求（≤15s）走直接生成，无需剧本。</span></div>`;
     return;
   }
   if (state.scriptSid !== s.script_id) {
@@ -1992,25 +2003,36 @@ function markScriptDirty() {
   state.scriptDirty = true;
   $("#btn-save-script").disabled = false;
 }
-/* 一镜 = 一张镜头卡：镜号与时长 + 「画面」+「声音」（谁什么语气说了什么 / 环境音·音效·配乐）；
-   没有声音的镜头不出声音行，悬停该镜才露出补写入口（＋ 台词 / ＋ 环境音）；镜号是场内序号，全片序号放在提示里 */
+/* 一镜 = 一块制作台本：标题行（镜头 N — X秒，N 为全片镜序，时长不可经此改）+ 机位行四段输入（景别/角度/叙事功能/运镜）
+   + 画面 textarea + 声音独立轨（[环境]/[音效]/[台词]）；没有的声音轨悬停该镜才露出补写入口；旧稿 sound 兼容显示 */
 function scriptBeatHtml(b, i, n, startSec) {
-  const hasDial = !!(b.speaker || b.dialogue_or_narration || b._dial);   // 语气依附台词：没有台词时不开台词行，避免空占位框
+  const hasDial = !!(b.speaker || b.dialogue_or_narration || b._dial);   // 语气依附台词：没有台词时不开台词轨，避免空占位框
+  const hasAmb = !!(b.ambience || b._amb);
+  const hasSfx = !!(b.sfx || b._sfx);
   const hasSound = !!(b.sound || b._sound);
   const adds = [];
+  if (!hasAmb) adds.push(`<button class="sp-addbtn" data-add="amb">＋ 环境</button>`);
+  if (!hasSfx) adds.push(`<button class="sp-addbtn" data-add="sfx">＋ 音效</button>`);
   if (!hasDial) adds.push(`<button class="sp-addbtn" data-add="dial">＋ 台词</button>`);
-  if (!hasSound) adds.push(`<button class="sp-addbtn" data-add="sound">＋ 环境音 / 音效</button>`);
-  return `<div class="shot-card script-beat" data-bi="${i}">
-    <div class="shot-head"><span class="shot-no" title="全片第 ${i + 1} 镜 · ${startSec}s 起">镜头 ${n}</span>
-      <span class="shot-dur">${b.duration_sec || "?"} 秒</span></div>
-    <div class="shot-row"><span class="shot-lb">画面</span>
-      <textarea class="sp-in shot-visual" rows="1" placeholder="这一镜观众看得见的内容：谁、在哪、做什么">${esc(b.action || "")}</textarea></div>
-    ${hasDial || hasSound ? `<div class="shot-row shot-sndrow"><span class="shot-lb">声音</span><div class="shot-col">
-      ${hasDial ? `<div class="shot-say"><input class="sp-in shot-char" value="${esc(b.speaker || "")}" placeholder="谁在说（角色 / 旁白）">
-        <input class="sp-in shot-tone" value="${esc(b.emotion || "")}" placeholder="语气（可空）">
-        <textarea class="sp-in shot-dial" rows="1" placeholder="说了什么">${esc(b.dialogue_or_narration || "")}</textarea></div>` : ""}
-      ${hasSound ? `<textarea class="sp-in shot-sound" rows="1" placeholder="环境音 / 音效 / 配乐">${esc(b.sound || "")}</textarea>` : ""}
-    </div></div>` : ""}
+  return `<div class="script-beat" data-bi="${i}">
+    <div class="sp-title" title="第 ${n} 镜 · ${startSec}s 起">镜头 ${n} — ${b.duration_sec || "?"}秒</div>
+    <div class="sp-cam"><span class="sp-lb">机位：</span>
+      <input class="sp-in sp-size" value="${esc(b.shot_size || "")}" placeholder="景别（如：中景）">
+      <span class="sp-sep">/</span>
+      <input class="sp-in sp-angle" value="${esc(b.angle || "")}" placeholder="角度（如：平视）">
+      <span class="sp-sep">/</span>
+      <input class="sp-in sp-func" value="${esc(b.shot_function || "")}" placeholder="叙事功能（可空）">
+      <span class="sp-sep">/</span><span class="sp-lb">运镜：</span>
+      <input class="sp-in sp-move" value="${esc(b.camera_move || "")}" placeholder="运镜（如：固定）">
+    </div>
+    <textarea class="sp-in sp-action" rows="1" placeholder="画面：制作级详细描述（机位/光线/材质细节，量化到厘米/秒级）">${esc(b.action || "")}</textarea>
+    ${hasAmb ? `<div class="sp-track"><span class="sp-tag">[环境]</span><textarea class="sp-in sp-amb" rows="1" placeholder="环境底噪（雨声/车流/空气音底）">${esc(b.ambience || "")}</textarea></div>` : ""}
+    ${hasSfx ? `<div class="sp-track"><span class="sp-tag">[音效]</span><textarea class="sp-in sp-sfx" rows="1" placeholder="动作音效（门吱呀/水花/脚步）">${esc(b.sfx || "")}</textarea></div>` : ""}
+    ${hasDial ? `<div class="sp-track"><span class="sp-tag">[台词]</span>
+      <input class="sp-in sp-char" value="${esc(b.speaker || "")}" placeholder="角色 / 旁白">
+      <input class="sp-in sp-paren" value="${esc(b.emotion || "")}" placeholder="语气（可空，内心独白标「内心」）">
+      <textarea class="sp-in sp-dial" rows="1" placeholder="台词 / 旁白">${esc(b.dialogue_or_narration || "")}</textarea></div>` : ""}
+    ${hasSound ? `<div class="sp-track"><span class="sp-tag">旧稿</span><textarea class="sp-in sp-sound" rows="1" placeholder="声音（旧稿兼容字段）">${esc(b.sound || "")}</textarea></div>` : ""}
     ${adds.length ? `<div class="sp-add">${adds.join("")}</div>` : ""}
   </div>`;
 }
@@ -2023,17 +2045,24 @@ function bindScriptBeat(sec, beat, i) {
     grow();
     el.addEventListener("input", () => { beat[key] = el.value; markScriptDirty(); grow(); });
   };
-  bindField(".shot-visual", "action");
-  bindField(".shot-char", "speaker");
-  bindField(".shot-tone", "emotion");
-  bindField(".shot-dial", "dialogue_or_narration");
-  bindField(".shot-sound", "sound");
+  bindField(".sp-size", "shot_size");
+  bindField(".sp-angle", "angle");
+  bindField(".sp-func", "shot_function");
+  bindField(".sp-move", "camera_move");
+  bindField(".sp-action", "action");
+  bindField(".sp-char", "speaker");
+  bindField(".sp-paren", "emotion");
+  bindField(".sp-dial", "dialogue_or_narration");
+  bindField(".sp-amb", "ambience");
+  bindField(".sp-sfx", "sfx");
+  bindField(".sp-sound", "sound");
   box.querySelectorAll(".sp-addbtn").forEach((btn) => {
     btn.onclick = () => {
       const kind = btn.dataset.add;
-      if (kind === "dial") beat._dial = true; else beat._sound = true;
+      if (kind === "dial") beat._dial = true; else if (kind === "amb") beat._amb = true; else beat._sfx = true;
       renderScriptBody();
-      const el = $("#screenplay").querySelector(`.script-beat[data-bi="${i}"] ${kind === "dial" ? ".shot-char" : ".shot-sound"}`);
+      const sel = kind === "dial" ? ".sp-char" : (kind === "amb" ? ".sp-amb" : ".sp-sfx");
+      const el = $("#screenplay").querySelector(`.script-beat[data-bi="${i}"] ${sel}`);
       if (el) el.focus();
     };
   });
@@ -2044,7 +2073,7 @@ function renderScriptBody() {
   const keepScroll = $("#script-scroll").scrollTop;   // SSE 刷新重渲染不丢阅读位置
   const sc = scriptScenes(beats);   // 一场多镜：场景名相同的连续镜头归为一场
   state.scriptScenes = sc;
-  // 一场 = 场景名（地点 · 时间）+ 一叠镜头卡 + 靠右转场 + 场内 AI 改稿框
+  // 一场 = 地点名行 + 一叠制作台本镜头块 + 场末转场行 + 场内 AI 改稿框
   const scenesHtml = [];
   for (let si = 0; si < sc.count; si++) {
     const from = sc.headIdx[si], size = sc.size[si];
@@ -2052,10 +2081,10 @@ function renderScriptBody() {
     const dis = talk && talk.busy ? "disabled" : "";
     const tr = spTrans(beats[from + size - 1].transition);   // 转场标记取场末镜的意图，缺省硬切
     const body = [];
-    for (let j = 0; j < size; j++) body.push(scriptBeatHtml(beats[from + j], from + j, j + 1, sc.start[from + j]));
+    for (let j = 0; j < size; j++) body.push(scriptBeatHtml(beats[from + j], from + j, from + j + 1, sc.start[from + j]));
     scenesHtml.push(`<section class="script-scene" id="scene-${si}" data-scene="${si}" data-talk="${si}">
       <div class="scene-meta">场景 ${si + 1} · ${size} 镜 · ${sc.start[from]}–${sc.end[si]} 秒</div>
-      <input class="sp-in sp-scene" value="${esc(sc.name[si])}" placeholder="地点 · 时间（如：老屋客厅 · 黄昏）">
+      <input class="sp-in sp-scene" value="${esc(sc.name[si])}" placeholder="地点名（如：老屋客厅），同场各镜相同">
       ${body.join("")}
       <div class="trans" data-trans="${si}" title="点选转场方式（当前：${tr[1]}）">${tr[2]}</div>
       <div class="ch-talk">
@@ -2082,7 +2111,7 @@ function renderScriptBody() {
   for (const [k, v] of Object.entries(mf)) {                 // 兜底：未知键名也不静默隐藏
     if (!(k in mfKnown) && Array.isArray(v) && v.length) mfHtml += mfLine(esc(k), v);
   }
-  // 资产清单置顶（剧本的“序章”：S3 角色设定图/场景/道具准备依据），场景连续长卷随后
+  // 资产清单置顶（剧本的“序章”：S3 角色设定图/场景/道具准备依据），随后场景连续长卷
   sp.innerHTML = (mfHtml
     ? `<section class="manifest" id="script-manifest"><div class="mf-title">角色 · 场景 · 道具（制作设定图的依据）</div>${mfHtml}</section>` : "")
     + scenesHtml.join("");
@@ -2170,14 +2199,18 @@ function renderScriptBody() {
   mountToc($("#script-toc"), $("#script-scroll"), `目录 · ${sc.count} 场`, tocItems, tocTargets);
 }
 
-/* 提案卡预览：镜头脚本纯文本（画面 / 谁什么语气说了什么 / 环境音·音效·配乐） */
+/* 提案卡预览：制作台本纯文本（机位行 / 画面 / [环境] / [音效] / [台词]） */
 function beatPreview(b) {
   const parts = [];
+  const cam = spCamText(b);
+  if (cam) parts.push(cam);
   if (b.action) parts.push(`画面：${b.action}`);
+  if (b.ambience) parts.push(`[环境] ${b.ambience}`);
+  if (b.sfx) parts.push(`[音效] ${b.sfx}`);
   if (b.dialogue_or_narration) {
-    parts.push(`台词：${b.speaker || "旁白"}${b.emotion ? `（${b.emotion}）` : ""}：${b.dialogue_or_narration}`);
+    parts.push(`[台词] ${b.speaker || "旁白"}${b.emotion ? `（${b.emotion}）` : ""}：${b.dialogue_or_narration}`);
   }
-  if (b.sound) parts.push(`声音：${b.sound}`);
+  if (b.sound) parts.push(`声音（旧稿）：${b.sound}`);
   return parts.join("\n");
 }
 function renderScriptTalk(si) {

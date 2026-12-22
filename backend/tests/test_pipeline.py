@@ -1454,11 +1454,12 @@ def test_script_no_source_annotation_contract():
     assert "来源第一章" in skills.load("screenwriting-craft")   # 点名要删掉的写法
 
 
-def test_script_shot_script_format_contract():
-    """剧本 = 镜头脚本（用户裁定：面向普通用户，不再像专业拍摄剧本；参考 Pixo 的镜头式组织但不照搬机位行）：
-    工具描述 / 编剧提示词 / Skill 三层统一为「按场景分组、逐镜写画面/声音/时长」，景别运镜归提示词阶段；
-    sound（环境音/音效/配乐）是每镜的正式字段；内联编辑白名单含 sound、不含旧稿的 shot_hints；
-    改稿提示词与自检轮同口径；审查量规不再卡「内/外 日/夜」场头。"""
+def test_script_production_script_format_contract():
+    """剧本 = 制作台本（用户裁定对齐 Pixo 式台本，机位/音频术语一律中文）：逐镜四行——标题行/机位行
+    （shot_size 景别 / angle 角度 / shot_function 叙事功能 / camera_move 运镜，全中文，取值查 camera-hints 词库）/
+    画面（制作级详细描述）/ 声音（独立音轨 ambience 环境 / sfx 音效 / 台词）；scene 为地点名分场，场末转场保留；
+    shot_hints 退役、sound 仅作旧稿兼容；工具描述 / 编剧提示词 / Skill / 内联白名单 / 改稿提示词 / 自检轮 /
+    审查量规同口径；提示词师默认采纳机位行并细化。"""
     from backend import app as appmod
     from backend.harness import skills, workers
     registry._ensure_loaded()
@@ -1466,24 +1467,37 @@ def test_script_shot_script_format_contract():
     sys_prompt = workers.WORKERS["screenwriter"]["system"]
     skill = skills.load("screenwriting-craft")
     for text in (desc, sys_prompt, skill):
-        assert "镜头脚本" in text and "普通用户" in text
-        assert "内/外" in text and "sound" in text          # 不要专业剧本场头；声音是正式字段
-        assert "景别" in text and "运镜" in text           # 镜头术语明确归提示词阶段
-    assert "不写景别" in desc and "提示词师" in desc          # 分工写进工具描述
-    # 内联编辑白名单：sound 进、shot_hints 出（旧稿库内值原样保留，界面不再上屏）
-    assert "sound" in appmod._BEAT_TEXT_FIELDS and "shot_hints" not in appmod._BEAT_TEXT_FIELDS
-    assert "镜头脚本" in appmod._SCRIPT_FORMAT_RULE and "sound" in appmod._BEAT_REVISE_SYS
-    assert "sound" in appmod._SCENE_REVISE_SYS
-    assert "面向普通用户" in workers.SCRIPT_CRITIQUE_PROMPT   # 自检轮同口径
-    # 提示词师据剧本镜头设计景别运镜；剧本镜头是默认切法
+        assert "制作台本" in text and "机位行" in text
+        for k in ("shot_size", "angle", "shot_function", "camera_move", "ambience", "sfx"):   # 机位四段与独立音轨
+            assert k in text
+        assert "中文" in text and "运镜" in text                 # 机位术语全中文
+        assert "shot_hints" not in text and "七元素" not in text  # 旧口径退役
+        assert "内/外" not in text                                 # 场头行话不再是格式要求
+    assert "camera-hints" in desc and "camera-hints" in skill     # 机位运镜中文词库写进工具描述与 Skill
+    # 内联编辑白名单：机位四段 + 独立音轨上屏可改；shot_hints 退役，sound 仅旧稿兼容
+    for k in ("shot_size", "angle", "shot_function", "camera_move", "ambience", "sfx", "sound"):
+        assert k in appmod._BEAT_TEXT_FIELDS
+    assert "shot_hints" not in appmod._BEAT_TEXT_FIELDS
+    assert "制作台本" in appmod._SCRIPT_FORMAT_RULE
+    for rule in (appmod._BEAT_REVISE_SYS, appmod._SCENE_REVISE_SYS):
+        assert "制作台本" in rule and "camera_move" in rule and "ambience" in rule and "sfx" in rule
+        assert "shot_hints" not in rule
+    critique = workers.SCRIPT_CRITIQUE_PROMPT
+    assert "制作台本" in critique and "camera-hints" in critique and "ambience" in critique and "sfx" in critique
+    # 提示词师：机位行默认采纳并细化；画面与独立音轨是提示词内容的直接来源
     sb = workers.WORKERS["storyboarder"]["system"]
-    assert "据剧本设计镜头" in sb and "剧本镜头" in sb and "sound" in sb
-    # 审查量规：格式红线改为面向普通用户；运镜词库已退出编剧 Skill
+    assert "机位行" in sb and "默认采纳" in sb and "shot_hints" not in sb
+    for k in ("shot_size", "camera_move", "ambience", "sfx"):
+        assert k in sb
+    # 审查量规：机位行完整 + 制作级画面 + 独立音轨红线
     review = skills.load("review-craft")
-    assert "地点 · 时间" in review and "剧本行话" in review
-    checklist = skills.load("screenwriting-craft", ref="references/review-checklist.md")
-    assert "面向普通用户" in checklist and "sound" in checklist
-    assert "camera-hints" not in skill and "shot_hints" not in skill
+    for text in (review, skills.load("screenwriting-craft", ref="references/review-checklist.md")):
+        assert "机位行" in text and "camera-hints" in text and "ambience" in text and "sfx" in text
+        assert "shot_hints" not in text and "内/外" not in text
+    # 机位运镜中文词库：四段取值齐备，不写英文术语
+    cam = skills.load("screenwriting-craft", ref="references/camera-hints.md")
+    for kw in ("shot_size", "angle", "shot_function", "camera_move", "远景", "平视", "建立镜头", "跟移"):
+        assert kw in cam
 
 
 def test_storyboard_prompt_formula_contract():

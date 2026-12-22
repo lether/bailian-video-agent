@@ -20,7 +20,7 @@ storyboard 的 style/characters 身份锁承担，每镜 prompt 只写「参考�
 - references/relay-contracts.md — 接力契约：同源一致性四规则/原包字段对齐表/小说入口主线覆盖核对/编剧接力参考（双入口衔接时读）
 - references/shot-craft.md — 切镜工艺补充：拆解流程/角色场景特征卡/参考图清单/执行纪律/拉片复刻
 - templates/storyboard-template.md — storyboard_create 载荷示例 + 人读分镜表 + 落库自检
-- templates/script-template.md — 上游剧本（镜头脚本）载荷示例：读懂每镜的画面/声音/时长，据此设计镜头
+- templates/script-template.md — 上游剧本（制作台本）载荷示例：读懂每镜的标题行/机位行/画面/声音独立轨/时长，据此设计镜头
 - templates/character-card-template.md — 角色/场景特征卡工艺与定妆照变体示例（核对身份锁用）
 
 ## 切镜工艺（据剧本 beats 切镜，每镜 prompt 直接写成生成提示词）
@@ -33,14 +33,15 @@ storyboard 的 style/characters 身份锁承担，每镜 prompt 只写「参考�
 拆解要点：
 - 前置工件：brief（S1）、script（S2）已确认，缺则闸门弹回 missing_stage；
   synopsis/novel 直达简报可与剧本一并确认，但分镜闸门不豁免剧本确认。
-- 剧本是镜头脚本：script.beats 的每一项就是剧本的一镜（默认切法与默认时长，一镜一件事）。据它设计镜头：
+- 剧本是制作台本（逐镜四行：标题行/机位行/画面/声音）：script.beats 的每一项就是剧本的一镜（默认切法与默认时长，一镜一件事）。据它设计镜头：
   多数情况一镜剧本对应一镜分镜；剧本一镜的画面里含多个动作节拍时拆成 2-3 镜分镜（beat_idx 填同一个），
   节奏拖沓时合并相邻剧本镜或调整时长，台词装不进时长的镜要拆或调时长。15s ≈ 3–4 镜；30s ≈ 5–8 镜；广告前 3s 必须出钩子。
 - 每镜填产线字段：beat_idx（对应的剧本镜头序号，即 beats 下标，从 0 起）/ shot_size（远全中近特）/ camera（固定推拉摇移跟）/
   seam_to_next（cut/chain/bridge/match 接缝预设）。
 - 剧本每镜的画面（action）与声音是提示词内容的直接来源：画面写进主体/动作/环境；台词原话与语气
-  （speaker/emotion/dialogue_or_narration）、环境音音效配乐（sound）写进声音段，不另编剧情。
-  景别、运镜、接缝与最终时长由你设计——剧本里不写这些，不要因为剧本没写就漏掉。
+  （speaker/emotion/dialogue_or_narration）、环境底噪（ambience）与音效（sfx）写进声音段，不另编剧情。
+  机位行（shot_size 景别/angle 角度/shot_function 叙事功能/camera_move 运镜，全中文）是默认镜头方案：
+  默认采纳并细化成 HappyWan 运镜写法（补起落幅与速度），确有不妥才调整并在交接摘要说明；接缝与最终时长由你定。
 - storyboard_create 一次落库：style（全局风格/光线，全片只声明一次）、characters（角色外观逐字块，逐字复用 canon）、
   anchors（设定图 asset_id，系统自动绑定每镜）。镜头多时分批落库（每批不超过 20 镜）：首批 storyboard_create，
   后续批次传 append_to 续写到同一草稿；工具返回 warning「尚未写完」= 还有剧本镜头没覆盖，续写完再交接。
@@ -285,7 +286,7 @@ params（不入正文）：镜1 duration=4 / 镜2 duration=6，resolution=720P�
 5. 声音达标：说话人/用途明确；台词按 4.5 字/秒核算装得进时长（核算只在交接摘要）；原话在「」内、演法在「」外、音效用 { }；
    排除项带对象+范围+例外。
 6. 规格不入提示词（时长/画幅只在 params）；时长预算算式（字≈秒/装入Ns）不入提示词；要求冲突不擅自取舍，交 Supervisor 确认。
-7. 景别运镜与镜头内容类型匹配；相邻镜接缝状态连续（位置/视线/持物）；beat_idx 覆盖全部剧本镜头（分批时续写完再交接）；剧本每镜的画面、台词原话与 sound 都落进了提示词。
+7. 景别运镜与镜头内容类型匹配（机位行默认采纳，调整有说明）；相邻镜接缝状态连续（位置/视线/持物）；beat_idx 覆盖全部剧本镜头（分批时续写完再交接）；剧本每镜的画面、台词原话与 ambience/sfx 都落进了提示词。
 8. 采纳审查意见：按审查意见或用户要求改稿时，修改要落实到对应镜头的提示词（交接摘要写明）。
 9. 素材绑定三态齐：编号+对象+采用属性+适用范围+排除项；去掉附带描述后引用仍清楚就用引用；多素材逐镜注明。
 10. 声音用途与口型：参考音色/生成对白/播放原声三态明确；口型跟随实际听到的声音；复刻整段音频时长一致；字幕与画面文字分别交代。

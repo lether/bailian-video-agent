@@ -1233,9 +1233,9 @@ def confirm_brief(bid: str):
 
 
 # 剧本内联编辑白名单：只允许改文字字段，时长/其余结构键保留原值（下游分镜/预算依赖）。
-# 剧本是镜头脚本（一拍 = 一镜）：sound 为环境音/音效/配乐；旧稿的 shot_hints（镜头术语）不在白名单内——
-# 镜头怎么拍归提示词阶段，界面保存与改稿都不再碰它，库内旧值原样保留
-_BEAT_TEXT_FIELDS = ("scene", "action", "speaker", "emotion", "dialogue_or_narration", "sound")
+# 剧本是制作台本（一拍 = 一镜）：机位四段（景别/角度/叙事功能/运镜）+ 画面 + 独立音轨（环境/音效/台词）；sound 为旧稿兼容字段
+_BEAT_TEXT_FIELDS = ("scene", "shot_size", "angle", "shot_function", "camera_move", "action",
+                     "speaker", "emotion", "dialogue_or_narration", "ambience", "sfx", "sound")
 
 
 class ScriptBeatsIn(BaseModel):
@@ -1291,9 +1291,11 @@ class BeatReviseIn(BaseModel):
     beats: list[dict] = []     # count > 1 时：整场各镜的工作副本（含未保存编辑）
 
 
-_SCRIPT_FORMAT_RULE = ("片语的剧本是给普通用户看的镜头脚本，不是文学剧本或专业拍摄剧本：按场景分组，每一镜写清"
-                       "「画面」（观众看得见的动作与环境，大白话）与「声音」（谁说了什么、环境音/音效）；"
-                       "不写「内/外 日/夜」场头、淡入淡出、INSERT/CLOSE ON、景别运镜等剧本行话与镜头术语。")
+_SCRIPT_FORMAT_RULE = ("片语的剧本是制作台本，逐镜四行：标题行（镜头 N — X秒）/机位行/画面/声音。"
+                       "机位行四段全中文：shot_size 景别（远景/全景/中全景/中景/近景/特写/大特写）、angle 角度（平视/仰角/俯角/鸟瞰）、"
+                       "shot_function 叙事功能（建立镜头/插入镜头/过肩/反应镜头，可空）、camera_move 运镜（固定/推近/拉远/摇/跟移/手持/环绕…）；"
+                       "scene 写地点名（同场各镜相同）；action=画面：制作级详细描述（机位/光线/环境细节，量化到厘米/秒级，不写心理抒情）；"
+                       "声音独立轨：ambience=[环境]、sfx=[音效]、台词 speaker/emotion/dialogue_or_narration（旁白标「旁白」，内心独白 emotion 标「内心」）。")
 
 _BEAT_REVISE_SYS = """你是剧本改稿编剧。只重写用户指定的当前场次（这一镜），其余镜头与角色/场景/道具清单一律不动。""" + _SCRIPT_FORMAT_RULE + """
 硬约束：
@@ -1302,18 +1304,25 @@ _BEAT_REVISE_SYS = """你是剧本改稿编剧。只重写用户指定的当前�
 - 画面只写看得见的动作和细节，不写抒情句、比喻与心理描写；台词要有潜台词，不用对白交代剧情；
 - 本镜时长（duration_sec）不变，台词量与时长匹配，不注水不删关键情节；
 - 保留本镜核心内容，只按修改诉求调整。
-严格输出 JSON（不要 markdown 围栏）：{"beat": {"scene": "地点 · 时间", "action": "画面：这一镜观众看得见的内容", "speaker": "角色名或旁白（无台词留空）", "emotion": "语气（可空）", "dialogue_or_narration": "台词/旁白（可空）", "sound": "环境音/音效/配乐（可空）"}, "note": "一句话改动说明"}"""
+严格输出 JSON（不要 markdown 围栏）：{"beat": {"scene": "地点名", "shot_size": "景别", "angle": "角度", "shot_function": "叙事功能（可空）", "camera_move": "运镜", "action": "画面：制作级详细描述", "speaker": "角色名或旁白（无台词留空）", "emotion": "语气（可空，内心独白标内心）", "dialogue_or_narration": "台词/旁白（可空）", "ambience": "环境底噪（可空）", "sfx": "音效（可空）"}, "note": "一句话改动说明"}"""
 
 
 def _beat_excerpt(b: dict) -> str:
     parts = [f"场景：{b.get('scene') or ''}"]
+    cam = " / ".join(x for x in (b.get("shot_size"), b.get("angle"), b.get("shot_function")) if x)
+    if cam or b.get("camera_move"):
+        parts.append(f"机位：{cam or '—'} / 运镜：{b.get('camera_move') or '—'}")
     if b.get("action"):
         parts.append(f"画面：{b['action']}")
     if b.get("dialogue_or_narration"):
         who = b.get("speaker") or "旁白"
         parts.append(f"台词：{who}{'（' + b['emotion'] + '）' if b.get('emotion') else ''}：{b['dialogue_or_narration']}")
+    if b.get("ambience"):
+        parts.append(f"环境：{b['ambience']}")
+    if b.get("sfx"):
+        parts.append(f"音效：{b['sfx']}")
     if b.get("sound"):
-        parts.append(f"环境音/音效：{b['sound']}")
+        parts.append(f"声音：{b['sound']}")
     return "\n".join(parts)
 
 
@@ -1329,7 +1338,7 @@ _SCENE_REVISE_SYS = """你是剧本改稿编剧。只重写用户指定的当前
 - 画面只写看得见的动作和细节，不写抒情句、比喻与心理描写；台词要有潜台词，不用对白交代剧情；
 - 输出镜头数与各镜 duration_sec 必须和输入完全一致（不增删镜、不改时长），本场总时长不变；台词量与时长匹配，不注水不删关键情节；
 - 一镜一件事、最多一句台词一个说话人；保留本场核心事件与情绪走向，只按修改诉求调整。
-严格输出 JSON（不要 markdown 围栏）：{"beats": [{"scene": "地点 · 时间", "action": "画面：这一镜观众看得见的内容", "speaker": "角色名或旁白（无台词留空）", "emotion": "语气（可空）", "dialogue_or_narration": "台词/旁白（可空）", "sound": "环境音/音效/配乐（可空）"}], "note": "一句话改动说明"}"""
+严格输出 JSON（不要 markdown 围栏）：{"beats": [{"scene": "地点名", "shot_size": "景别", "angle": "角度", "shot_function": "叙事功能（可空）", "camera_move": "运镜", "action": "画面：制作级详细描述", "speaker": "角色名或旁白（无台词留空）", "emotion": "语气（可空，内心独白标内心）", "dialogue_or_narration": "台词/旁白（可空）", "ambience": "环境底噪（可空）", "sfx": "音效（可空）"}], "note": "一句话改动说明"}"""
 
 
 async def _revise_scene(cur_list: list, body: BeatReviseIn, canon_block: str, prev_txt: str,

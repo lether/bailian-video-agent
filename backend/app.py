@@ -720,36 +720,6 @@ async def generate_asset_version(aid: str, body: AssetGenerateIn):
         return r
 
 
-class AssetMarkIn(BaseModel):
-    role: str   # character=角色卡 / anchor=场景锚点 / none=取消标记
-
-
-@app.post("/api/assets/{aid}/mark")
-def mark_asset(aid: str, body: AssetMarkIn):
-    """素材精修·设为：角色卡打『角色』标签（canon 角色卡源），锚点入分镜 spec.anchors。"""
-    if body.role not in ("character", "anchor", "none"):
-        raise HTTPException(400, "role 需为 character/anchor/none")
-    with session_scope() as db:
-        a = db.get(Asset, aid)
-        if a is None:
-            raise HTTPException(404, "素材不存在")
-        tags = [t for t in jload(a.tags_json, []) if t not in ("角色", "锚点")]
-        if body.role == "character":
-            tags.append("角色")
-        if body.role == "anchor":
-            tags.append("锚点")
-        a.tags_json = jdump(tags)
-        sb = pipeline.latest_storyboard(db, a.project_id)
-        if sb is not None:
-            spec = jload(sb.spec_json, {})
-            anchors = [x for x in (spec.get("anchors") or []) if x != aid]
-            if body.role == "anchor":
-                anchors.append(aid)
-            spec["anchors"] = anchors
-            sb.spec_json = jdump(spec)
-        return {"ok": True, "asset_id": aid, "role": body.role}
-
-
 @app.delete("/api/assets/{aid}")
 def delete_asset(aid: str):
     """素材精修·删除：被分镜选片占用拦截（409）；清锚点/refs 引用后删库删文件。"""

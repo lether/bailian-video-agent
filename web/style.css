@@ -759,10 +759,6 @@ textarea.sp-in { display: block; resize: none; overflow: hidden; min-height: 1.8
 .ad-media img, .ad-media video { display: block; max-width: 100%; max-height: 46vh; border-radius: 8px; object-fit: contain }
 .ad-media-ops { position: absolute; top: 16px; right: 16px; display: flex; gap: 6px }
 .ad-media-ops .gbtn, .ad-media-ops .icobtn { background: rgba(255,255,255,.92); box-shadow: 0 2px 8px rgba(0,0,0,.25) }
-.ad-markwrap { position: relative }
-.ad-menu { position: absolute; top: calc(100% + 6px); right: 0; z-index: 5; background: #fff; border: 1px solid var(--line2); border-radius: 10px; box-shadow: 0 8px 24px rgba(0,0,0,.14); padding: 6px; display: flex; flex-direction: column; min-width: 130px }
-.ad-menu button { border: none; background: transparent; text-align: left; font-size: 12.5px; padding: 7px 10px; border-radius: 6px; cursor: pointer; color: #3f3f46 }
-.ad-menu button:hover { background: var(--gray-bg) }
 .ad-actions { display: flex; align-items: center; gap: 8px; margin: 14px 0 6px }
 .ad-time { font-size: 12px; color: var(--dim) }
 .ad-composer { border-top: 1px solid var(--line2); padding: 12px 22px 14px; display: flex; flex-direction: column; gap: 8px; position: relative }

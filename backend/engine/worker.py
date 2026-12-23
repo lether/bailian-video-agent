@@ -322,7 +322,7 @@ class TaskEngine:
         try:
             assets = []
             # 素材工作台出的新版本：沿用被编辑素材的标签与角色名（角色卡身份、音色绑定不因换版而断）；
-            # 锚点是分镜里的显式绑定，不随版本继承（要用新版当锚点需重新「设为场景锚点」）
+            # 锚点是分镜里的显式绑定，不随版本继承（要用新版当锚点，需在分镜里重新登记）
             parent = db.get(Asset, params["parent_asset_id"]) if params.get("parent_asset_id") else None
             for url in urls:
                 a = await archive.archive_url(

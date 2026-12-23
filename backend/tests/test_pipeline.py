@@ -442,7 +442,7 @@ async def test_assets_list_exposes_prompt(db, session, project):
 
 
 async def test_asset_detail_workspace_rest(db, session, project):
-    """素材详情工作台：models 清单 / PATCH 描述·标签 / mark 角色·锚点 / DELETE 选片占用拦截与引用清理。"""
+    """素材详情工作台：models 清单 / PATCH 描述·标签 / DELETE 选片占用拦截与引用清理。"""
     from fastapi.testclient import TestClient
     from backend.app import app
     from backend.models import Asset, Storyboard, Shot, jdump, jload
@@ -463,11 +463,9 @@ async def test_asset_detail_workspace_rest(db, session, project):
     db.expire_all()
     a = db.get(Asset, "a-ed")
     assert a.description == "新描述" and jload(a.tags_json) == ["场景"]
-    assert client.post("/api/assets/a-ed/mark", json={"role": "anchor"}).status_code == 200
-    db.expire_all()
-    assert "a-ed" in jload(db.get(Storyboard, sb.id).spec_json)["anchors"]
-    assert "锚点" in jload(db.get(Asset, "a-ed").tags_json)
-    assert client.post("/api/assets/a-ed/mark", json={"role": "bad"}).status_code == 400
+    # 该图登记为分镜锚点：删除素材时同步清掉锚点与镜头引用（之后的生成不再带上已删的图）
+    sb.spec_json = jdump({"anchors": ["a-ed"]})
+    db.commit()
     # 选片占用拦截：chosen 指向它时 409；换片后可删且清 anchors/refs
     sh.chosen_asset_id = "a-ed"
     db.commit()

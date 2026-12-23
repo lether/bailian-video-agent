@@ -2668,19 +2668,83 @@ function boardMentions() {
     .sort((a, b) => b.name.length - a.name.length);
 }
 const escRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+/* 编号引用：提示词里的「图1 / 图片2 / @图3」按本镜参考图的提交顺序对应，与生成入口同一规则——
+   本镜引用在前、分镜锚点在后（落库时已按此顺序合并进 refs），全片色调卡不进视频参考（编号顺延） */
+function numberedRefs(refs) {
+  const out = [];
+  (refs || []).forEach((id) => {
+    const a = assetById(id);
+    if (!out.includes(id) && !(a && a.tone_card)) out.push(id);
+  });
+  return out;
+}
+/* @ 后面整段引用文字对到本镜参考图：含清单名/素材名的按名称认领；「设定图/场景图/道具图」这类类别词
+   对到本镜唯一的那一类参考图；再按角色名/素材名与这段文字互相包含（至少 2 字）取重合最长的，并列认不出就不猜 */
+const REF_KIND_TERMS = [[/设定图|定妆照|三视图|角色卡|人物参考/, "mc-char"],
+  [/场景图|背景图|场景参考|背景参考|锚点|环境图/, "mc-scene"], [/道具图|道具参考|物品参考/, "mc-prop"]];
+function resolveRefToken(tok, mentions, refs, numbered) {
+  const m = mentions.find((x) => tok.includes(x.name));
+  if (m) {
+    const aids = [...new Set(m.aids || [])];
+    const byName = aids.find((id) => refs.includes(id)) || aids[0];
+    if (byName) return byName;
+  }
+  const ofKind = (cls) => numbered.filter((id) => tagClass((assetById(id) || {}).tags)[0] === cls);
+  for (const [re, cls] of REF_KIND_TERMS) {
+    const ids = re.test(tok) ? ofKind(cls) : [];
+    if (ids.length === 1) return ids[0];
+  }
+  if (/首帧/.test(tok) && numbered.length) return numbered[0];
+  let best = "", bestLen = 1;
+  numbered.forEach((id) => {
+    [assetById(id).character, assetById(id).description].forEach((name) => {
+      const n = String(name || "").trim();
+      if (n.length < 2) return;
+      const len = tok.includes(n) ? n.length : (n.includes(tok) ? tok.length : 0);
+      if (len > bestLen) { best = id; bestLen = len; } else if (len && len === bestLen) best = "";
+    });
+  });
+  return best;
+}
+/* 提示词富文本：提及与引用着色，有对应参考图的挂悬停预览。单遍正则，编号引用与 @ 引用先于名称匹配，防嵌套芯片 */
 function richPrompt(text, mentions, refs) {
   const h = esc(text || "");
-  if (!mentions.length) return h;
+  const numbered = numberedRefs(refs);
+  const parts = [
+    String.raw`(@\s*(?:图片|图)\s*[1-9]\d?)(?!\d)`,                      // @图1 / @图片2
+    String.raw`(^|[^@构插配地版截草拼])((?:图片|图)\s*[1-9]\d?)(?!\d)`,      // 图1 / 图片2（「构图1」「截图1」这类不算引用）
+    String.raw`(@[^\s，。；,;！!？?：:、（）()【】「」『』《》<>“”"'&@]+)`,      // @ + 引用名称
+  ];
+  const names = mentions.map((m) => escRe(esc(m.name)));
+  if (names.length) parts.push(`(${names.join("|")})`);
   const meta = new Map(mentions.map((m) => [esc(m.name), m]));
-  const re = new RegExp(mentions.map((m) => escRe(esc(m.name))).join("|"), "g");
-  return h.replace(re, (hit) => {
-    const m = meta.get(hit);
+  const chip = (aid, cls, text, tip) => (aid
+    ? `<span class="mc ${cls} mc-ref" data-maid="${esc(aid)}" contenteditable="false">${text}</span>`
+    : `<span class="mc ${cls}"${tip ? ` title="${esc(tip)}"` : ""} contenteditable="false">${text}</span>`);
+  const clsOf = (id) => tagClass((assetById(id) || {}).tags)[0];   // 引用芯片按素材类别着色（角色紫/场景绿/道具红/其他橙）
+  return h.replace(new RegExp(parts.join("|"), "g"), (hit, atRef, pre, bareRef, tok, name) => {
+    if (atRef !== undefined || bareRef !== undefined) {   // 编号引用：图N = 本镜第 N 张参考图
+      const lead = bareRef !== undefined ? pre : "";
+      const ref = atRef !== undefined ? atRef : bareRef;
+      const n = +(ref.match(/\d+/) || [0])[0];
+      const id = numbered[n - 1];
+      if (id && assetById(id)) return lead + chip(id, clsOf(id), ref);
+      // 对不上的编号：带 @ 的仍标出来并说明缺哪张；不带 @ 的可能只是行文里的词，原样保留
+      return atRef !== undefined
+        ? chip("", "mc-other", hit, `本镜没有第 ${n} 张参考图（现有 ${numbered.length} 张）`)
+        : hit;
+    }
+    if (tok !== undefined) {
+      const body = hit.slice(1);
+      if (/^(音频|视频|声音|音色|配乐|音乐)/.test(body)) return hit;   // 声音类引用不是参考图
+      const aid = resolveRefToken(body, mentions, refs || [], numbered);
+      return aid ? chip(aid, clsOf(aid), hit) : chip("", "mc-other", hit, "未对应到本镜的参考图");
+    }
+    const m = meta.get(name);
     const aids = [...new Set(m.aids || [])];
     // 优先取本镜实际引用的那张参考图，其次是项目里对应的素材；没有对应参考图的提及只着色
     const aid = aids.find((id) => (refs || []).includes(id)) || aids[0] || "";
-    return aid
-      ? `<span class="mc ${m.cls} mc-ref" data-maid="${esc(aid)}" contenteditable="false">${hit}</span>`
-      : `<span class="mc ${m.cls}" contenteditable="false">${hit}</span>`;
+    return chip(aid, m.cls, name);
   });
 }
 /* 参考图悬停预览：提示词里带参考图的提及（.mc-ref），鼠标移上去在文字旁浮出对应参考图，点击打开预览 */
@@ -4333,7 +4397,7 @@ function openPreview(aid) {
   $("#preview-modal").classList.remove("hidden");
 }
 /* 素材工作台（图片编辑窗口）：改描述直接在这里出新版本（不经对话）。左栏描述/标签/角色卡语音/删除，
-   右栏图片（设为角色卡或场景锚点、版本切换、重新生成）+ 底部输入框（描述 / 模型 / 尺寸 / 参考图） */
+   右栏图片（版本切换、重新生成）+ 底部输入框（描述 / 模型 / 尺寸 / 参考图） */
 const AD_SIZES = [["1024*1024", "1:1"], ["1280*720", "16:9"], ["720*1280", "9:16"], ["768*1024", "3:4"], ["1024*768", "4:3"]];
 function adTime(ts) {
   if (!ts) return "";
@@ -4358,7 +4422,7 @@ async function openAssetEditor(aid) {
     const gp = a.gen_params || {};
     const ms = state.models.models.filter((m) => m.type === "image");
     state.ad = {
-      aid, editDesc: false, editTags: false, picker: false, markMenu: false,
+      aid, editDesc: false, editTags: false, picker: false,
       refs: [...(a.refs || [])], prompt: a.raw_prompt || a.prompt || a.description || "",
       model: ms.some((m) => m.id === a.model) ? a.model : state.models.defaults.image,
       size: gp.size || "1024*1024",
@@ -4876,9 +4940,7 @@ function renderAssetDetail() {
   $("#preview-download").classList.remove("hidden");
   const url = `/api/assets/${a.id}/file`;
   const spec = (state.sb && state.sb.spec) || {};
-  const isChar = (a.tags || []).includes("角色");
-  const isAnchor = (a.tags || []).includes("锚点") || (spec.anchors || []).includes(a.id);
-  const markLabel = isChar ? "✓ 已设为角色卡" : isAnchor ? "✓ 已设为场景锚点" : "设为…";
+  const isChar = (a.tags || []).includes("角色");   // 带「角色」标签的角色卡：左栏开放角色语音区块
   const ms = state.models.models.filter((m) => m.type === "image");
   const cur = ms.find((m) => m.id === st.model) || ms[0];
   if (cur && st.model !== cur.id) st.model = cur.id;
@@ -4914,11 +4976,6 @@ function renderAssetDetail() {
         <div class="ad-media"><img src="${url}" />
           ${st.gen ? `<div class="ad-genmask"><span id="ad-gen-stage">${esc(st.gen.stage)}</span></div>` : ""}
           <div class="ad-media-ops">
-            <div class="ad-markwrap"><button class="gbtn" id="ad-mark-btn">${markLabel}</button>
-              ${st.markMenu ? `<div class="ad-menu">
-                <button data-role="character">设为角色卡</button>
-                <button data-role="anchor">设为场景锚点</button>
-                <button data-role="none">取消标记</button></div>` : ""}</div>
             <button class="icobtn" id="ad-dl" title="下载">⬇</button>
           </div>
         </div>
@@ -5023,16 +5080,6 @@ function bindAssetDetail(a) {
   });
   $("#preview-body").querySelectorAll(".ad-refx").forEach((el) => {
     el.onclick = () => { st.refs = st.refs.filter((x) => x !== el.dataset.x); rerender(); };
-  });
-  $("#ad-mark-btn").onclick = () => { st.markMenu = !st.markMenu; rerender(); };
-  $("#preview-body").querySelectorAll(".ad-menu [data-role]").forEach((el) => {
-    el.onclick = async () => {
-      try {
-        await jpost(`/api/assets/${a.id}/mark`, { role: el.dataset.role });
-        st.markMenu = false; toast("标记已更新", "ok");
-        await refreshWorkspace(); rerender();
-      } catch (err) { toast(err.message, "err"); }
-    };
   });
   $("#ad-dl").onclick = () => $("#preview-download").click();
   const goVer = (dir) => {   // 版本切换：留在工作台，切到同一张图的上一版 / 下一版

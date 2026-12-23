@@ -361,7 +361,7 @@ registry.register(
     "每条 prompt 是可直接提交视频模型的生成提示词（一次写成，无需再优化）："
     "单镜条按 HappyWan 官方公式写成一段（主体+场景+动作或事件+参考素材如有，按需补美学/风格化与景别运镜），"
     "多镜条按【主体】【动作事件】【镜头控制】【声音】四要素分段、条内按剧本镜头逐个写（镜号与时间段/景别运镜/动作声音/换镜方式）；"
-    "不是生成指令，不含时长核算算式；另含时长/分辨率/模式/参考素材。"
+    "不是生成指令，不含时长核算算式；另含时长/分辨率/模式/参考素材；引用素材在 prompt 里一律带 @（@图N / @视频N / @音频N，不写不带 @ 的「图1」）。"
     "角色已绑定音色时，系统落库时自动在提示词末尾写入「音色参考」句，不用自己写。"
     "style/characters 为全局连续性块（逐字注入每镜提示词，防身份/风格漂移，每镜不重复外观）；"
     "anchors 为定妆图/场景图（自动绑定每镜参考）。镜头多时分批落库：首批本工具，后续批次传 append_to 续写。",
@@ -384,9 +384,9 @@ registry.register(
             "resolution": {"type": "string", "enum": ["480P", "720P", "1080P"]},
             "mode": {"type": "string", "enum": ["t2v", "i2v", "r2v"]},
             "model": {"type": "string"},
-            "refs": {"type": "array", "items": {"type": "string"}, "description": "参考素材 asset_id"},
+            "refs": {"type": "array", "items": {"type": "string"}, "description": "参考素材 asset_id（数组顺序即提示词里的 @图1、@图2…，分镜 anchors 排在其后继续编号）"},
             "audio_refs": {"type": "array", "items": {"type": "string"},
-                           "description": "音频参考 asset_id（配音/BGM/音效，须本项目音频素材）"},
+                           "description": "音频参考 asset_id（配音/BGM/音效，须本项目音频素材；数组顺序即提示词里的 @音频1、@音频2…）"},
             "beat_idx": {"type": "integer", "description": "本条覆盖的首个剧本镜头序号（script beats 的下标，从 0 起）"},
             "beat_idx_end": {"type": "integer", "description": "本条覆盖的末个剧本镜头序号（一条装了多个剧本镜头时必填；只覆盖一镜可不填）"},
             "shot_size": {"type": "string", "description": "景别：远/全/中/近/特（多镜条填条内首镜，条内各镜的景别运镜写在 prompt 里）"},

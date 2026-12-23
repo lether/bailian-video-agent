@@ -11,7 +11,7 @@ C 是直达接力（story-writer 落库小说 → screenwriter 改编 → storyb
 | 原包规则 | 产线落点 |
 |---|---|
 | 角色唯一稳定（姓名→CHAR_xxx 映射） | canon 本名全链路唯一；manifest.characters 外观逐字块 → 定妆照 → asset_tag 角色卡 → storyboard.characters 逐字注入每镜 |
-| 场景/镜头编号连续（S01_01…） | beat_idx 关联剧本节拍；镜头 idx 由 storyboard_create 自动顺序编号，改稿只动指定 idx |
+| 场景/镜头编号连续（S01_01…） | beat_idx / beat_idx_end 记录每条分镜覆盖的剧本镜头区间（一条可覆盖多镜）；镜头 idx 由 storyboard_create 自动顺序编号，改稿只动指定 idx |
 | 画风前缀全片只填一次 | style 全局块只声明一次，系统逐字注入每镜；禁止逐镜各写一套画风 |
 | 提示词分工（静态画面/运动不重复外貌） | prompt 即生成提示词；i2v/r2v 运动部分不重复外貌（首帧/参考图定身份） |
 
@@ -21,8 +21,8 @@ C 是直达接力（story-writer 落库小说 → screenwriter 改编 → storyb
 |---|---|---|
 | art_style_prefix | storyboard_create.style | 全局风格/光线/色调 |
 | character_index / CHAR_xxx | characters 逐字块 + asset_tag | 本名+外观，不用编号 |
-| shots[].shot_id / scene_id | idx + beat_idx | 镜号自动编号，节拍关联显式填 |
-| shots[].duration | shots[].duration | 2-30s 整数 |
+| shots[].shot_id / scene_id | idx + beat_idx + beat_idx_end | 镜号自动编号，覆盖的剧本镜头区间显式填 |
+| shots[].duration | shots[].duration | 2-45s 整数（一条 = 一次生成，条内各镜头时长之和，连续镜头尽量组织到 45 秒一条） |
 | shots[].description_cn | shots[].prompt | 中文生成提示词（按 HappyWan 官方公式/四要素一次写成，落库即可生成） |
 | shots[].image_prompt / video_prompt | shots[].prompt（一次写成） | 分镜阶段直接写生成提示词，无单独优化阶段 |
 | shots[].characters | anchors/refs 绑定 + characters 注入 | 参考图 asset_id |

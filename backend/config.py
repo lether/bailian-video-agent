@@ -97,7 +97,7 @@ def default_model(role: str) -> str:
 
 
 def max_video_duration(role: str = "video") -> int:
-    """默认视频模型单次生成的最长时长（秒）：剧本一场的总时长上限与它对齐，超长场需拆。"""
+    """默认视频模型单次生成的最长时长（秒）：分镜一条（一次生成）的时长上限，提示词师尽量把镜头组织到这个长度。"""
     return int(get_model(default_model(role)).get("durations", [2, 30])[1])
 
 

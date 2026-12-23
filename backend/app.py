@@ -31,7 +31,9 @@ from .models import (
     Task, jdump, jload,
 )
 from .tools.assets import bind_preset_sample, design_voice_sample, fetch_preset_sample, save_voice_sample, set_voice
-from .tools.generation import audio_ref_error, auto_voice_refs, voice_ref_note
+from .tools.generation import (
+    audio_ref_error, auto_voice_refs, strip_voice_note, voice_ref_note, with_voice_note,
+)
 
 log = logging.getLogger("bv.api")
 
@@ -992,6 +994,22 @@ def cancel_task(tid: str):
                         if submitted else "任务尚未提交，已取消，不产生费用"}
 
 
+def _shot_audio_view(prj, s, used_audio=()) -> tuple:
+    """提示词页「引用音频」与生成实际提交同源。返回 (引用列, 将附带的音色样本, 音色参考句, 展示用提示词)。
+    引用列 = 本镜显式音频引用 + 上次生成实际用到的音频；音色样本按当前绑定与本镜提示词正文判定（与生成同一判定，
+    不看系统写入的旧「音色参考」句），编号 = 生成时音频数组里的位置（本镜显式引用在前）；
+    展示用提示词按当前绑定补齐末尾的「音色参考」句：换绑/解绑后不必等改稿，看到的就是生成时提交的。"""
+    own = list(dict.fromkeys(jload(s.audio_refs_json, [])))
+    body = strip_voice_note(s.prompt)
+    voice_of = auto_voice_refs(prj, body, own)
+    order = own + list(voice_of)
+    note = voice_ref_note(voice_of, order)
+    listed = list(dict.fromkeys(own + list(used_audio)))
+    refs = [{"asset_id": aid, "character": name, "num": order.index(aid) + 1}
+            for aid, name in voice_of.items() if aid not in listed]
+    return listed, refs, note, (f"{body}\n{note}" if note else body)
+
+
 @app.get("/api/projects/{pid}/storyboards")
 def list_storyboards(pid: str):
     with session_scope() as db:
@@ -1034,19 +1052,17 @@ def list_storyboards(pid: str):
                         params.get("duration", 5), params.get("resolution", "720P"))
                 except Exception:
                     pass  # 模型下线等历史数据不阻断展示
-                audio_refs = list(dict.fromkeys(jload(s.audio_refs_json, []) + latest_audio.get(s.id, [])))
-                # 角色固定音色是项目级绑定、不写回逐镜（换样本后重新生成即生效）：按当前绑定与本镜提示词，
-                # 用生成时同一判定算出将自动附带的样本，让提示词页的「引用音频」与实际提交给模型的一致
-                voice_of = auto_voice_refs(prj, s.prompt, audio_refs)
-                all_audio = audio_refs + list(voice_of)
-                shot_out.append({"shot_id": s.id, "idx": s.idx, "prompt": s.prompt,
+                # 角色固定音色是项目级绑定、不写回逐镜（换样本后重新生成即生效）：引用列 / 音色样本 / 音色参考句 /
+                # 展示的提示词按当前绑定与本镜提示词现算，让提示词页看到的与实际提交给模型的一致
+                audio_refs, voice_refs, voice_note, shown_prompt = _shot_audio_view(
+                    prj, s, latest_audio.get(s.id, []))
+                shot_out.append({"shot_id": s.id, "idx": s.idx, "prompt": shown_prompt,
                                  "params": params, "status": s.status,
                                  "chosen_asset_id": s.chosen_asset_id,
                                  "refs": list(dict.fromkeys(jload(s.refs_json, []) + latest_refs.get(s.id, []))),
                                  "audio_refs": audio_refs,
-                                 "voice_refs": [{"asset_id": aid, "character": name, "num": all_audio.index(aid) + 1}
-                                                for aid, name in voice_of.items()],
-                                 "voice_note": voice_ref_note(voice_of, all_audio),   # 生成时追加到提示词末尾的原句
+                                 "voice_refs": voice_refs,
+                                 "voice_note": voice_note,   # 写在提示词末尾的音色参考句（生成时提交的原句）
                                  "attempts": s.attempts,
                                  "last_review": jload(s.last_review_json, {})})
             out.append({"storyboard_id": sb.id, "version": sb.version, "status": sb.status,
@@ -1486,11 +1502,18 @@ def save_shot_prompt(shot_id: str, body: ShotPromptIn):
             raise HTTPException(404, "镜头不存在")
         if shot.status == "generating":
             raise HTTPException(409, "该镜正在生成，完成后再改提示词")
+        # 落库前按当前角色音色绑定重写提示词末尾的「音色参考」句（用户带回的旧句或删掉的句子都以当前绑定为准）
+        sb = db.get(Storyboard, shot.storyboard_id)
+        prj = db.get(Project, sb.project_id) if sb is not None else None
+        text = with_voice_note(prj, text, jload(shot.audio_refs_json, []))
         changed = text != shot.prompt
         if changed:
             shot.prompt = text
             shot.last_review_json = jdump({})
-        return {"shot_id": shot.id, "changed": changed, "status": shot.status}
+        _, voice_refs, voice_note, shown = _shot_audio_view(prj, shot)
+        return {"shot_id": shot.id, "changed": changed, "status": shot.status,
+                "prompt": shown, "audio_refs": jload(shot.audio_refs_json, []),
+                "voice_refs": voice_refs, "voice_note": voice_note}
 
 
 class UiSelectIn(BaseModel):

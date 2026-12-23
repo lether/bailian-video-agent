@@ -5,6 +5,8 @@
 - 只借用音色：绑定句由系统追加，台词仍按分镜所写
 - 显式 audio_refs 在前（分镜已按数组顺序写好 @音频N），自动附带的音色样本排在其后
 - 提示词页「引用音频」与生成实际提交同源：分镜接口按当前绑定与本镜提示词给出将附带的样本和追加句（voice_refs / voice_note）
+- 「音色参考」句由系统写进分镜提示词末尾（落库/改稿/界面直改时按当前绑定重写，生成前再对齐一次）：
+  提示词师不用逐镜挂音频，提示词页看到的就是提交给模型的
 - 官方接口规定首帧与参考音频互斥：普通首帧镜头改参考模式，首尾帧咬合镜头保持严格首帧、不附带音频
 """
 from __future__ import annotations
@@ -22,7 +24,7 @@ from backend import config
 from backend.app import app
 from backend.harness import workers
 from backend.media import ffmpeg
-from backend.models import Asset, Event, Project, Shot, Task, jdump, jload
+from backend.models import Asset, Event, Project, Shot, Storyboard, Task, jdump, jload
 from backend.providers import llm, upload, voice
 from backend.providers.errors import ProviderError
 from backend.tools import registry
@@ -194,7 +196,69 @@ async def test_storyboard_view_exposes_voice_refs(db, project, session, monkeypa
     # 换样本后提示词页跟着变：新样本列为「将附带」，旧样本仍留在引用列（上次生成确实用过）
     v3 = _mk_asset(db, project, "/tmp/liniao-new.mp3")
     assert (await _bind(db, session, "林小满", v3.id, "v3"))["ok"]
-    assert view()[0]["voice_refs"] == [{"asset_id": v3.id, "character": "林小满", "num": 4}]
+    # 编号 = 生成时音频数组里的位置：本镜显式引用（bgm=音频1）在前，新样本接着排（旧样本不在数组里）
+    assert view()[0]["voice_refs"] == [{"asset_id": v3.id, "character": "林小满", "num": 2}]
+    _, p = await _gen(db, session, shots[0]["shot_id"], "g2")
+    assert "林小满的说话音色参考@音频2" in p["input"]["prompt"]       # 展示的编号与实际提交一致
+
+
+async def test_voice_note_written_into_shot_prompt(db, project, session, monkeypatch):
+    """「音色参考」句写进分镜提示词（提示词师不用逐镜挂音频）：已绑定音色的角色出镜的镜头，落库时系统就在提示词末尾写好这一句
+    （没出镜的镜头不带；逐镜 audio_refs 不变，仍是项目级绑定）；改稿带回旧句不重复；换绑后改稿/界面直改/生成前都按当前绑定重写，
+    编号跟着音频数组走；提示词页展示的提示词就是提交给模型的正文加这一句。"""
+    await _fake_resolve(monkeypatch)
+    v1 = _mk_asset(db, project, "/tmp/liniao.mp3")
+    assert (await _bind(db, session, "林小满", v1.id, "v1"))["ok"]
+    body0 = "林小满轻声说：「我不饿。」"
+    r = await registry.dispatch(db, session, _call("storyboard_create", {"shots": [
+        {"prompt": body0, "beat_idx": 0},
+        {"prompt": "空镜：雨点打在窗玻璃上。", "beat_idx": 1},
+    ]}))
+    assert "storyboard_id" in r, r
+    s0, s1 = db.get(Shot, r["shots"][0]["shot_id"]), db.get(Shot, r["shots"][1]["shot_id"])
+    line = "[声音参考] 林小满的说话音色参考@音频1，只借用音色，不使用@音频1 的原台词、背景音乐或其他声音；台词按本镜所写。"
+    assert s0.prompt == f"{body0}\n{line}"                     # 落库即带上：提示词页与提交给模型的都有这一句
+    assert s1.prompt == "空镜：雨点打在窗玻璃上。"              # 没有已绑定音色的角色出镜：不带
+    assert jload(s0.audio_refs_json) == []                       # 仍是项目级绑定，不写回逐镜音频引用
+
+    # 换样本 + 改稿带回落库时的旧句（旧样本 @音频1）+ 新增逐镜音频引用：不重复、按当前绑定重写，编号跟着音频数组走
+    v3 = _mk_asset(db, project, "/tmp/liniao-new.mp3")
+    bgm = _mk_asset(db, project, "/tmp/bgm.mp3")
+    assert (await _bind(db, session, "林小满", v3.id, "v2"))["ok"]
+    r = await registry.dispatch(db, session, _call("storyboard_update", {"storyboard_id": r["storyboard_id"], "shots": [
+        {"idx": 0, "prompt": s0.prompt, "audio_refs": [bgm.id]},
+    ]}, "c2"))
+    assert "storyboard_id" in r and r["version"] == 2, r
+    s0 = db.get(Shot, [x for x in r["shots"] if x["idx"] == 0][0]["shot_id"])
+    line2 = line.replace("@音频1", "@音频2")
+    assert s0.prompt == f"{body0}\n{line2}" and s0.prompt.count("[声音参考]") == 1
+    assert jload(s0.audio_refs_json) == [bgm.id]
+
+    # 界面直改（生成前）：用户把音色参考句删了再保存，系统按当前绑定补回并回填
+    client = TestClient(app)
+    db.commit()                                   # REST 另开连接，先提交可见
+    new_body = "林小满抬头：「那就走吧。」"
+    resp = client.post(f"/api/shots/{s0.id}/prompt", json={"prompt": new_body})
+    assert resp.status_code == 200, resp.text
+    d = resp.json()
+    assert d["changed"] and d["prompt"] == f"{new_body}\n{line2}" and d["audio_refs"] == [bgm.id]
+    row = {s["idx"]: s for s in client.get(f"/api/projects/{project.id}/storyboards").json()[0]["shots"]}[0]
+    assert row["prompt"] == d["prompt"] and row["voice_note"] == line2   # 提示词页展示的 = 落库的 = 提交的
+    db.expire_all()                              # 直改走的是另一个连接：丢掉本会话里的旧镜头对象
+
+    # 生成：提交给模型的提示词末尾就是展示的这一句，音频数组顺序与编号一致（显式引用在前，新样本在后，旧样本不残留）
+    await registry.dispatch(db, session, _call("storyboard_confirm", {"storyboard_id": r["storyboard_id"]}, "c3"))
+    _, p = await _gen(db, session, s0.id, "g1")
+    assert p["input"]["prompt"].endswith(f"{new_body}\n{line2}") and p["input"]["prompt"].count("[声音参考]") == 1
+    assert [u.rsplit("/", 1)[-1] for u in p["input"]["ref_audios_url"]] == ["bgm.mp3", "liniao-new.mp3"]
+
+    # 解绑：已落库的旧句不再起作用——提示词页立即不显示这一句，生成也不附带音频
+    assert (await registry.dispatch(db, session, _call("voice_bind", {"character": "林小满"}, "v3")))["ok"]   # 解绑
+    db.commit()
+    row = {s["idx"]: s for s in client.get(f"/api/projects/{project.id}/storyboards").json()[0]["shots"]}[0]
+    assert row["prompt"] == new_body and row["voice_note"] == "" and row["voice_refs"] == []
+    _, p = await _gen(db, session, s0.id, "g2")
+    assert "[声音参考]" not in p["input"]["prompt"] and "liniao" not in " ".join(p["input"]["ref_audios_url"])
 
 
 async def test_first_frame_shot_with_voice_switches_to_reference(db, project, session, monkeypatch):

@@ -63,6 +63,32 @@ def test_storyboard_get_exposes_transitions(db, project):
         {"scene": "A", "end_beat_idx": 0, "after_shot_idx": 0, "transition": "fadewhite", "effect": "fadewhite"}]
 
 
+def test_scene_transitions_inside_multi_beat_shot(db, project):
+    """多镜条（一条分镜覆盖多个剧本镜头，连续镜头组织进同一次生成）：场界落在条内部时转场由这条视频自己完成，不落剪辑缝；
+    条末恰是场末（场末写了叠化/黑场）才落在这一条之后。"""
+    beats = [{"scene": "A", "action": "a0"}, {"scene": "A", "action": "a1", "transition": "dissolve"},
+             {"scene": "B", "action": "a2"}, {"scene": "B", "action": "a3", "transition": "fadeblack"}]
+    _mk(db, project, beats, shots=())
+    sb = db.query(Storyboard).filter(Storyboard.project_id == project.id).first()
+
+    def put(pairs):
+        # 测试库跨用例共用：只动本项目这一份分镜的镜头
+        db.query(Shot).filter(Shot.storyboard_id == sb.id).delete()
+        db.flush()
+        for idx, (b0, b1) in enumerate(pairs):
+            db.add(Shot(storyboard_id=sb.id, idx=idx, prompt=f"p{idx}",
+                        params_json=jdump({"duration": 4, "beat_idx": b0, "beat_idx_end": b1})))
+        db.flush()
+        return db.query(Shot).filter(Shot.storyboard_id == sb.id).order_by(Shot.idx).all()
+
+    # 场 A 末（拍 1）在条 0 内部：不落缝；场 B 末（拍 3）是条 1 的末拍：落在条 1 之后
+    assert storyboard._scene_transitions(_ctx(db, project), put(((0, 2), (3, 3)))) == [
+        {"scene": "B", "end_beat_idx": 3, "after_shot_idx": 1, "transition": "fadeblack", "effect": "fadeblack"}]
+    # 场末恰是多镜条的末拍：缝落在这条之后（两条各覆盖一个场的全部剧本镜头）
+    out = storyboard._scene_transitions(_ctx(db, project), put(((0, 1), (2, 3))))
+    assert [(x["transition"], x["after_shot_idx"]) for x in out] == [("dissolve", 0), ("fadeblack", 1)]
+
+
 def test_bad_transition_validator():
     assert pipeline._bad_transition([{"action": "a"}, {"action": "b", "transition": "cut"}]) == ""
     err = pipeline._bad_transition([{"action": "a", "transition": "star"}])

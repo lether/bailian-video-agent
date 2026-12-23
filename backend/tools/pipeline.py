@@ -9,7 +9,6 @@ import re
 
 from sqlalchemy import select
 
-from .. import config
 from ..harness import canon, pipeline
 from ..media import ffmpeg
 from ..models import Asset, Brief, EditPlan, Script, Shot, Storyboard, jdump, jload
@@ -101,38 +100,26 @@ def _density_warning(beats) -> dict:
 SCENE_MIN_BEATS = 3   # 一场至少 3 镜（起—变—结果），一场只有一句话即过薄
 
 
-def _scene_cap() -> int:
-    """场时长上限 = 默认视频模型单次生成的最长时长（HappyWan 45 秒）：场与生成时长对齐，超长场必须拆。"""
-    return config.max_video_duration()
-
-
 def _scene_stats(beats) -> list:
-    """按场景标题相同的连续镜归场（与自检清单同口径），返回 [scene, 镜数, 秒数] 序列。"""
+    """按场景标题相同的连续镜归场（与自检清单同口径），返回 [scene, 镜数] 序列。"""
     stats: list = []
     for b in beats if isinstance(beats, list) else []:
         if not isinstance(b, dict):
             continue
         name = str(b.get("scene") or "").strip()
-        sec = b.get("duration_sec") or 0
         if name and stats and stats[-1][0] == name:
             stats[-1][1] += 1
-            stats[-1][2] += sec
         else:
-            stats.append([name, 1, sec])
+            stats.append([name, 1])
     return stats
 
 
 def _scene_warning(beats) -> dict:
-    """场次结构检查：一场过薄（不足 3 镜）或过长（超过单次生成时长上限）都在工具结果里确定性提示。"""
-    cap = _scene_cap()
+    """场次结构检查：一场过薄（不足 3 镜）在工具结果里确定性提示。
+    一场多长由戏决定：不设场次时长上限，也不为对齐视频模型单次生成时长拆场（把镜头组织进一次生成是提示词师的工作）。"""
     stats = _scene_stats(beats)
-    long_scenes = [f"「{n}」{sec} 秒" for n, cnt, sec in stats if n and sec > cap]
-    thin_scenes = [f"「{n}」只有 {cnt} 镜" for n, cnt, sec in stats if n and cnt < SCENE_MIN_BEATS]
+    thin_scenes = [f"「{n}」只有 {cnt} 镜" for n, cnt in stats if n and cnt < SCENE_MIN_BEATS]
     issues = []
-    if long_scenes:
-        issues.append(f"超长场 {len(long_scenes)} 个：{'、'.join(long_scenes[:5])}"
-                      f"（一场总时长不得超过 {cap} 秒 = 默认视频模型单次生成的最长时长）；"
-                      "把超长场拆成多个场：地点、时间或人物目标任一变化即另起一场，新场写清场景标题")
     if thin_scenes:
         issues.append(f"过薄场 {len(thin_scenes)} 个：{'、'.join(thin_scenes[:5])}"
                       f"（一场至少 {SCENE_MIN_BEATS} 镜，走完起—变—结果）；"
@@ -143,7 +130,7 @@ def _scene_warning(beats) -> dict:
 
 
 def _quality_warning(beats) -> dict:
-    """密度（每镜秒数）与场次结构（一场多镜、场总时长不超过单次生成上限）两类问题合并成一条提示。"""
+    """密度（每镜秒数）与场次结构（一场多镜）两类问题合并成一条提示。"""
     msgs = [w["warning"] for w in (_density_warning(beats), _scene_warning(beats)) if w]
     return {"warning": " ".join(msgs)} if msgs else {}
 
@@ -609,7 +596,7 @@ registry.register(
     "剧本只写戏，不写来源章节等出处标注。"
     "剧本密度：每镜 3-5 秒（上限 6 秒）、一镜只做一件事（一个动作或一句台词）、一场多镜（至少 3 镜）；"
     "每场最后一镜可写 transition 转场意图（cut 硬切缺省 / dissolve 叠化 / fadeblack 黑场 / fadewhite 白场），页面场末显示「切至：/叠化至：」等据此；"
-    f"一场总时长 ≤{config.max_video_duration()} 秒（默认视频模型单次生成的最长时长），超长场拆成多个场；"
+    "一场多长由戏决定：不设场次时长上限，不为对齐生成时长凑时长、压时长或拆场（地点、时间或人物目标变化即另起一场）；"
     "预计超过 30 镜时分批写（首批用本工具，后续 script_update mode=append）。草稿需用户确认。"
     "synopsis 直达模式（简报 synopsis=true）下可据概要简报直接产剧本，与概要一并确认。",
     {"type": "object", "properties": {

@@ -89,6 +89,35 @@ def voice_ref_note(voice_of: dict[str, str], audio_ids: list[str]) -> str:
         f"台词按本镜所写。" for aid, name in voice_of.items())
 
 
+# 系统写入的音色参考句（voice_ref_note 的逐行形态）：改稿/换绑/生成前据此认出并还原成正文
+_AUTO_VOICE_LINE_RE = re.compile(
+    r"^(?:\[声音参考\] )?.{1,40}?的说话音色参考@音频\d+，只借用音色，"
+    r"不使用@音频\d+ 的原台词、背景音乐或其他声音；台词按本镜所写。$")
+
+
+def strip_voice_note(prompt: str) -> str:
+    """去掉提示词末尾由系统写入的音色参考块，还原成正文；没有这一块时原样返回。
+    落库/改稿/界面直改/生成前都先还原，再按当前音色绑定重写：换绑、解绑后不会残留旧样本的编号，
+    也不会把一句没有对应音频的「音色参考」提交给模型。"""
+    text = str(prompt or "")
+    lines = text.split("\n")
+    n = len(lines)
+    while lines and _AUTO_VOICE_LINE_RE.match(lines[-1].strip()):
+        lines.pop()
+    return text if len(lines) == n else "\n".join(lines).rstrip()
+
+
+def with_voice_note(project, prompt: str, audio_ids: list[str] | None = None) -> str:
+    """按项目当前的角色音色绑定，把「音色参考」块写进提示词末尾（分镜落库/改稿/界面直改/提示词页展示共用）。
+    正文中出现的已绑定音色的角色各带一句（只借音色）；没有出镜的已绑定角色就不带这一块。
+    逐镜显式音频引用排在前面，编号与生成时提交的音频数组一致。"""
+    audio_ids = list(audio_ids or [])
+    base = strip_voice_note(prompt)
+    voice_of = auto_voice_refs(project, base, audio_ids)
+    note = voice_ref_note(voice_of, audio_ids + list(voice_of))
+    return f"{base}\n{note}" if note else base
+
+
 def _create_task(ctx, kind: str, model_id: str, params: dict, est: int,
                  key: str, shot_id: str | None, description: str) -> Task:
     params = {**params, "description": description}
@@ -237,7 +266,8 @@ async def generate_video(ctx, args):
         if sb.project_id != ctx.project.id:
             return {"error": "分镜不属于本项目"}
         sp = jload(shot.params_json)
-        prompt = args.get("prompt") or shot.prompt
+        # 落库的提示词末尾带系统写入的音色参考句：先还原成正文，再按当前音色绑定在末尾重写（见下方 voice_ref_note）
+        prompt = strip_voice_note(args.get("prompt") or shot.prompt)
         base_prompt = prompt   # 本镜提示词原文（未拼全局块）：角色固定音色按它匹配出镜的角色
         mode = args.get("mode") or sp.get("mode", "t2v")
         duration = args.get("duration") or sp.get("duration", 5)
@@ -262,6 +292,7 @@ async def generate_video(ctx, args):
         prompt = args.get("prompt")
         if not prompt:
             return {"error": "无 shot_id 时必须提供 prompt"}
+        prompt = strip_voice_note(prompt)   # 直接生成也可能拿的是一条带音色参考句的分镜提示词
         base_prompt = prompt
         mode = args.get("mode", "t2v")
         duration = args.get("duration", 5)
@@ -357,6 +388,8 @@ async def generate_video(ctx, args):
     audio_urls = await _resolve_audio_refs(ctx, audio_ids, model)
     if voice_of:   # 逐角色写明只借音色：提示词页展示的「音色参考」与这里追加的是同一段文字
         prompt += "\n" + voice_ref_note(voice_of, audio_ids)
+    else:
+        prompt = prompt.rstrip()   # 没有附带音色（未绑定/首尾帧咬合）时不留正文末尾的空行
     if mode == "i2v" and ref_ids and is_sheet(ctx.db.get(Asset, ref_ids[0])):
         # 首帧图是角色设定图（多视图排版）：不能作首帧（否则成片第一帧就是设定图），改走参考模式
         if "r2v" not in m.get("capabilities", []):

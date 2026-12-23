@@ -2303,10 +2303,11 @@ function renderPrompts() {
     state.promptEdit = null;
     $("#prompt-toc").classList.add("hidden");
     box.innerHTML = `<div class="view-empty"><span class="circ">✦</span><span class="t">暂无分镜提示词</span>
-      <span>确认剧本后，提示词师据剧本设计每一镜的景别、运镜与时长，写成符合 HappyWan 标准、可直接生成的镜头提示词；<br>逐镜在这里审阅、直接修改，确认整份分镜后进入生成。单镜直接生成的提示词在对话中确认即可。</span></div>`;
+      <span>确认剧本后，提示词师把连续的剧本镜头组织成一段段可直接生成的分镜（尽量组织到 45 秒一条，条内写清每个镜头的景别、运镜与时长），已绑定音色的角色随提示词带上音色参考；<br>逐条在这里审阅、直接修改，确认整份分镜后进入生成。单镜直接生成的提示词在对话中确认即可。</span></div>`;
     return;
   }
   if (state.promptEdit !== null) return;   // 提示词编辑中：跳过重渲染，避免 SSE 刷新覆盖输入
+  mcPopHide();   // 重绘后文字位置变了：先收起参考图悬停浮层
   const done = sb.shots.filter((s) => s.status === "done").length;
   // 陈旧角标：分镜已确认但上游故事/剧本又回到草稿 → 提示重走确认链；剧本改稿后分镜被标记 stale 并回草稿
   const staleUp = sb.status !== "draft" && ((state.brief && state.brief.status !== "confirmed") || (state.script && state.script.status !== "confirmed"));
@@ -2331,14 +2332,17 @@ function renderPrompts() {
         `<span class="rc-img"><img loading="lazy" src="/api/assets/${id}/file?thumb=true" alt=""><i class="rc-b">${rc.icon}</i></span>` +
         `<span>${esc(assetName(id).slice(0, 10))}</span></button>`;
     }).join("");
-    // 引用音频 = 手写 / 上次生成实际用到的音频 + 项目角色固定音色（角色名出现在本镜提示词，生成时自动附带，只借音色）
+    // 引用音频 = 手写 / 上次生成实际用到的音频 + 项目角色固定音色（角色名出现在本镜提示词，音色参考句已写在提示词末尾，生成时附带声音样本）
     const arefs = (s.audio_refs || []).map((id) =>
       `<button class="achip" data-aid="${id}" title="${esc(assetName(id))}">♪<span>${esc(audioChipName(id))}</span></button>`).join("")
       + (s.voice_refs || []).map((v) =>
-        `<button class="achip" data-aid="${v.asset_id}" title="${esc(`${v.character}的固定音色 · 生成时自动附带为 @音频${v.num}，只借用音色；点击试听`)}">♪<span>${esc(v.character)}</span></button>`).join("");
-    // 提示词框里不用手写音频引用（编号由生成时的音频数组决定）：在框下说明生成时会自动追加的音色参考
+        `<button class="achip" data-aid="${v.asset_id}" title="${esc(`${v.character}的固定音色 · 提示词末尾音色参考句里的 @音频${v.num}，只借用音色；点击试听`)}">♪<span>${esc(v.character)}</span></button>`).join("")
+      // 提示词里出现了、却还没绑定音色的剧本角色：点明缺什么（绑定后提示词自动带上 TA 的音色参考）
+      + manifestNames("characters").filter((n) => (s.prompt || "").includes(n) && !(state.voices || {})[n])
+        .map((n) => `<span class="achip novoice" title="${esc(`${n} 还没有绑定音色：在素材面板的角色卡里生成或上传一段音色样本并绑定后，这条提示词会自动带上 TA 的音色参考`)}">♪<span>${esc(n)} · 未绑定音色</span></span>`).join("");
+    // 框下说明：音色参考句是系统按角色音色绑定写进提示词末尾的，换音色后提示词随之更新
     const vnote = (s.voice_refs || []).length
-      ? `<span class="vnote" title="${esc("生成时自动追加到提示词末尾：\n" + (s.voice_note || ""))}">音色参考：${s.voice_refs.map((v) => `${esc(v.character)} @音频${v.num}`).join("、")} · 生成时自动附带</span>` : "";
+      ? `<span class="vnote" title="${esc("已写在提示词末尾：\n" + (s.voice_note || ""))}">音色参考：${s.voice_refs.map((v) => `${esc(v.character)} @音频${v.num}`).join("、")} · 已写入提示词，生成时附带声音样本</span>` : "";
     const pv = s.chosen_asset_id
       ? `<img loading="lazy" src="/api/assets/${s.chosen_asset_id}/file?thumb=true" />`
       : (s.status === "generating" ? "⏳" : "🎬");
@@ -2347,15 +2351,17 @@ function renderPrompts() {
       ? state.tasks.find((t2) => t2.shot_id === s.shot_id && t2.error_code) : null;
     const errBadge = failedTask
       ? `<button class="errbadge" data-tid="${failedTask.task_id}" title="查看失败详情">⚠ ${esc(failedTask.error_code)}</button>` : "";
-    // 文字框下的小字 = 本镜所属的场名（对不上剧本镜头时如实提示）
+    // 文字框下的小字 = 本镜所属的场名（对不上剧本镜头时如实提示）；一条覆盖多个剧本镜头时标出区间
     const g = sceneOf[i];
-    const meta = g && g.si !== null ? (g.name || `场景 ${g.si + 1}`) : "未关联场次";
+    const b0 = s.params ? s.params.beat_idx : null, b1 = s.params ? s.params.beat_idx_end : null;
+    const span = Number.isInteger(b0) && Number.isInteger(b1) && b1 > b0 ? ` · 覆盖剧本镜头 ${b0 + 1}–${b1 + 1}` : "";
+    const meta = (g && g.si !== null ? (g.name || `场景 ${g.si + 1}`) : "未关联场次") + span;
     // 束状行：左束（片段 + 时间）| 提示词束 | 右束（引用素材 / 引用音频 / 预览），提示词框占满余宽
     return `<div class="sb-row pw-row" id="pw-row-${i}">
       <span class="bd pw-left"><span class="bd-h">片段 · 时间</span>
         <span class="idx"><span class="num">${String(s.idx + 1).padStart(2, "0")}</span><span class="dur">${t.dur || "?"} 秒</span>
           <span class="tm"><span>${t.start}</span><span class="sep">▼</span><span>${t.end}</span></span></span></span>
-      <div class="desc"><span class="bd-h">提示词（可直接生成）</span><div class="desc-edit rich" contenteditable="true" data-i="${i}" data-ph="提示词：直接输入修改">${richPrompt(s.prompt, mentions)}</div>
+      <div class="desc"><span class="bd-h">提示词（可直接生成）</span><div class="desc-edit rich" contenteditable="true" data-i="${i}" data-ph="提示词：直接输入修改">${richPrompt(s.prompt, mentions, s.refs || [])}</div>
         <span class="meta">${esc(meta)}${errBadge}${vnote}</span></div>
       <span class="pw-right">
         <span class="bd"><span class="bd-h">引用素材</span><span class="refs">${refs || '<span class="noref">—</span>'}</span></span>
@@ -2380,6 +2386,7 @@ function renderPrompts() {
   box.querySelectorAll("[data-aid]").forEach((el) => {
     el.onclick = (e) => { e.stopPropagation(); if (el.dataset.aid) openPreview(el.dataset.aid); };
   });
+  bindMcPop(box);   // 提示词里带参考图的提及：悬停显示对应参考图、点击打开预览
   box.querySelectorAll(".errbadge").forEach((el) => {
     el.onclick = (e) => { e.stopPropagation(); openTaskError(el.dataset.tid); };
   });
@@ -2395,7 +2402,8 @@ function renderPrompts() {
       if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); el.blur(); }
       else if (e.key === "Escape") {
         e.preventDefault();
-        el.innerHTML = richPrompt(state.sb.shots[i].prompt, mentions);
+        el.innerHTML = richPrompt(state.sb.shots[i].prompt, mentions, state.sb.shots[i].refs || []);
+        bindMcPop(el);
         el.blur();
       }
     });
@@ -2428,8 +2436,10 @@ async function savePromptDesc(i, el) {
   if (val === s.prompt) { renderPrompts(); return; }
   if (s.status === "generating") { toast("该镜正在生成，完成后再改提示词", "err"); renderPrompts(); return; }
   try {
-    await jpost(`/api/shots/${s.shot_id}/prompt`, { prompt: val });
-    s.prompt = val; s.last_review = {};
+    const d = await jpost(`/api/shots/${s.shot_id}/prompt`, { prompt: val });
+    // 回填服务端落库的提示词（末尾的音色参考句按当前角色音色绑定重写）与随之更新的引用音频
+    s.prompt = d.prompt; s.last_review = {};
+    s.audio_refs = d.audio_refs || []; s.voice_refs = d.voice_refs || []; s.voice_note = d.voice_note || "";
     toast("提示词已保存，可直接生成", "ok");
   } catch (err) { toast(err.message, "err"); }
   renderPrompts();
@@ -2624,33 +2634,90 @@ function refClass(id) {
   const [, cls, icon] = tagClass(a && a.tags);
   return { cls, icon };
 }
-/* 描述内提及候选：剧本资产清单名 + 图像素材名；长名优先，单遍正则替换防嵌套芯片 */
+/* 描述内提及候选：剧本资产清单名 + 图像素材名；长名优先，单遍正则替换防嵌套芯片。
+   每个候选带上对应的参考图素材 aids：清单名按素材的角色字段/素材名认领（类别与清单一致的排前），
+   素材名直接对应自身——提示词里这处文字有参考图时，richPrompt 给它挂上悬停预览 */
 function boardMentions() {
   const list = [];
-  const push = (name, cls) => {
+  const push = (name, cls, aids) => {
     name = String(name || "").trim();
-    if (name.length >= 2 && name.length <= 24) list.push({ name, cls });
+    if (name.length < 2 || name.length > 24) return;
+    const ids = [...new Set(aids || [])];   // 清单名与素材名同名时会推两次同一张图，去重
+    const hit = list.find((m) => m.name === name);
+    if (hit) { ids.forEach((id) => { if (!hit.aids.includes(id)) hit.aids.push(id); }); return; }
+    list.push({ name, cls, aids: ids });
   };
   const mf = (state.script && state.script.content && state.script.content.manifest) || {};
   const names = (arr) => (arr || []).map((x) => typeof x === "string" ? x : (x.name || x.title || ""));
-  names(mf.characters).forEach((n) => push(n, "mc-char"));
-  names(mf.scenes).forEach((n) => push(n, "mc-scene"));
-  names(mf.props).forEach((n) => push(n, "mc-prop"));
-  for (const a of state.assets) {
-    if (a.kind !== "image") continue;
-    push(a.description, tagClass(a.tags)[0]);
+  const imgs = state.assets.filter((a) => a.kind === "image");
+  // 清单名 → 认领它的图片素材：素材名就是这个名字 > 角色字段登记 > 素材名里包含；与清单类别一致（角色/场景/道具）的排前
+  const rank = (a, name, kind) => ((tagClass(a.tags)[0] === kind ? 0 : 1) * 4)
+    + (a.description === name ? 0 : a.character === name ? 1 : 2);
+  const claim = (name, kind) => imgs
+    .filter((a) => a.character === name || (a.description || "").includes(name))
+    .sort((x, y) => rank(x, name, kind) - rank(y, name, kind) || y.created_at - x.created_at)
+    .map((a) => a.id);
+  names(mf.characters).forEach((n) => push(n, "mc-char", claim(n, "mc-char")));
+  names(mf.scenes).forEach((n) => push(n, "mc-scene", claim(n, "mc-scene")));
+  names(mf.props).forEach((n) => push(n, "mc-prop", claim(n, "mc-prop")));
+  for (const a of imgs) {
+    push(a.description, tagClass(a.tags)[0], [a.id]);
   }
   const seen = new Set();
   return list.filter((m) => !seen.has(m.name) && seen.add(m.name))
     .sort((a, b) => b.name.length - a.name.length);
 }
 const escRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-function richPrompt(text, mentions) {
+function richPrompt(text, mentions, refs) {
   const h = esc(text || "");
   if (!mentions.length) return h;
-  const cls = new Map(mentions.map((m) => [esc(m.name), m.cls]));
+  const meta = new Map(mentions.map((m) => [esc(m.name), m]));
   const re = new RegExp(mentions.map((m) => escRe(esc(m.name))).join("|"), "g");
-  return h.replace(re, (hit) => `<span class="mc ${cls.get(hit)}" contenteditable="false">${hit}</span>`);
+  return h.replace(re, (hit) => {
+    const m = meta.get(hit);
+    const aids = [...new Set(m.aids || [])];
+    // 优先取本镜实际引用的那张参考图，其次是项目里对应的素材；没有对应参考图的提及只着色
+    const aid = aids.find((id) => (refs || []).includes(id)) || aids[0] || "";
+    return aid
+      ? `<span class="mc ${m.cls} mc-ref" data-maid="${esc(aid)}" contenteditable="false">${hit}</span>`
+      : `<span class="mc ${m.cls}" contenteditable="false">${hit}</span>`;
+  });
+}
+/* 参考图悬停预览：提示词里带参考图的提及（.mc-ref），鼠标移上去在文字旁浮出对应参考图，点击打开预览 */
+function mcPopShow(el) {
+  const a = assetById(el.dataset.maid);
+  if (!a) return;
+  let pop = $("#mc-pop");
+  if (!pop) {
+    pop = document.createElement("div");
+    pop.id = "mc-pop";
+    pop.className = "mc-pop";
+    document.body.appendChild(pop);
+  }
+  pop.innerHTML = `<img src="/api/assets/${a.id}/file?thumb=true" alt=""><b>${esc(a.description || shortId(a.id))}</b>`;
+  pop.classList.add("on");
+  const r = el.getBoundingClientRect();
+  let left = Math.min(Math.max(8, r.left), Math.max(8, window.innerWidth - pop.offsetWidth - 8));
+  let top = r.bottom + 6;   // 默认浮在文字下方，下方放不下时翻到上方
+  if (top + pop.offsetHeight > window.innerHeight - 8) top = Math.max(8, r.top - pop.offsetHeight - 6);
+  pop.style.left = Math.round(left) + "px";
+  pop.style.top = Math.round(top) + "px";
+}
+function mcPopHide() {
+  const pop = $("#mc-pop");
+  if (pop) pop.classList.remove("on");
+}
+let mcPopScrollBound = false;
+function bindMcPop(scope) {
+  scope.querySelectorAll(".mc-ref").forEach((el) => {
+    el.addEventListener("mouseenter", () => mcPopShow(el));
+    el.addEventListener("mouseleave", mcPopHide);
+    el.addEventListener("click", (e) => { e.stopPropagation(); mcPopHide(); openPreview(el.dataset.maid); });
+  });
+  if (!mcPopScrollBound) {   // 页面滚动后浮层与文字错位：直接收起（只绑定一次）
+    mcPopScrollBound = true;
+    document.addEventListener("scroll", mcPopHide, true);
+  }
 }
 /* 表格整体横拉条（提示词表）：常驻可见（不溢出置灰），拖动/点槽同步横滚；macOS 原生滚动条不溢出不显示故自绘 */
 function syncHBar() {

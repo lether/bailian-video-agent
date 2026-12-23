@@ -139,13 +139,15 @@ async def design_and_bind(db, project, character: str | None, voice_prompt: str,
 
 
 async def voice_bind(ctx, args):
-    """角色固定音色：角色名 → 声音样本。之后该角色出镜的镜头生成时自动附带样本（只借音色，台词仍按提示词所写）。"""
+    """角色固定音色：角色名 → 声音样本。之后该角色出镜的镜头生成时自动附带样本（只借音色，台词仍按提示词所写），
+    系统会把音色参考句写进 TA 出镜的分镜提示词末尾。"""
     r = set_voice(ctx.db, ctx.project, args.get("character"), args.get("asset_id"))
     if "error" in r:
         return r
     if r["asset_id"]:
         r["note"] = (f"已绑定。之后「{r['character']}」出镜的镜头在生成时自动附带这段声音样本，只借用音色、台词仍按分镜所写；"
-                      "不需要在分镜里逐镜挂音频，也不要在提示词里为它写 @音频N（编号由系统排定）。")
+                      "系统会把音色参考句写进 TA 出镜的分镜提示词末尾，不需要在分镜里逐镜挂音频，"
+                      "也不要在提示词里为它写 @音频N（编号由系统排定）。")
     else:
         r["note"] = f"已解除「{r['character']}」的音色绑定，之后生成的镜头不再附带这段声音样本。"
     return r

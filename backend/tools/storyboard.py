@@ -10,6 +10,7 @@ from ..harness import canon
 from ..media import ffmpeg
 from ..models import Asset, Script, Shot, Storyboard, jdump, jload
 from . import registry
+from .generation import with_voice_note
 
 # 分镜 prompt 就是提交给视频模型的生成提示词：指令式/参数式写法硬拦截，逼 LLM 按公式改写
 _INSTRUCTION_RE = re.compile(r"(生成|制作|帮我|请|给我).{0,20}(视频|短片|片子)|视频\s*\d+\s*s|\d+\s*s\s*视频")
@@ -55,8 +56,22 @@ def _shot_brief(s: Shot) -> dict:
     return {"shot_id": s.id, "idx": s.idx, "status": s.status,
             "prompt": s.prompt[:30] + ("…" if len(s.prompt) > 30 else ""),
             "duration": jload(s.params_json).get("duration"),
+            "beat_span": list(_beat_span(s)),
             "refs": jload(s.refs_json, []), "audio_refs": jload(s.audio_refs_json, []),
             "chosen_asset_id": s.chosen_asset_id}
+
+
+def _beat_span(sh) -> tuple:
+    """分镜条覆盖的剧本镜头区间 (首拍, 末拍)：一条分镜 = 一次生成，条内可以连续装多个剧本镜头
+    （提示词师把镜头组织到一次生成里）；只覆盖一镜时 beat_idx_end 可不填（末拍 = 首拍）。
+    没填或填了非法值返回 (None, None)，与不带 beat_idx 的分镜（直接模式/旧数据）同样处理。"""
+    p = jload(sh.params_json)
+    b0, b1 = p.get("beat_idx"), p.get("beat_idx_end")
+    if not isinstance(b0, int) or isinstance(b0, bool):
+        return None, None
+    if not isinstance(b1, int) or isinstance(b1, bool) or b1 < b0:
+        b1 = b0
+    return b0, b1
 
 
 def _audio_refs_error(ctx, arefs: list, where: str = "") -> dict | None:
@@ -121,12 +136,15 @@ async def storyboard_create(ctx, args):
             "mode": shot.get("mode", "t2v"),
             "model": shot.get("model") or config.default_model("video"),
         }
-        # 产线字段透传：剧本节拍关联 / 景别 / 运镜 / 接缝预设
-        for k in ("beat_idx", "shot_size", "camera", "seam_to_next"):
+        # 产线字段透传：剧本镜头区间（一条可覆盖多镜）/ 景别 / 运镜 / 接缝预设
+        for k in ("beat_idx", "beat_idx_end", "shot_size", "camera", "seam_to_next"):
             if k in shot:
                 params[k] = shot[k]
         arefs = shot.get("audio_refs") or []
-        s = Shot(storyboard_id=sb.id, idx=start + i, prompt=shot["prompt"],
+        s = Shot(storyboard_id=sb.id, idx=start + i,
+                 # 提示词末尾按当前角色音色绑定写入「音色参考」句：正文中出现的已绑定音色的角色各带一句，
+                 # 生成时附带其声音样本（只借音色）；之后换绑、改稿或界面直改时由系统重写，不靠提示词师手写
+                 prompt=with_voice_note(ctx.project, shot["prompt"], arefs),
                  # 锚点确定性绑定每镜 refs（显式 refs 优先）：生成时有参考图自动升级 r2v，前端引用列可见
                  refs_json=jdump(list(dict.fromkeys(list(shot.get("refs") or []) + anchors))),
                  audio_refs_json=jdump(arefs),
@@ -141,7 +159,7 @@ async def storyboard_create(ctx, args):
     out = {"storyboard_id": sb.id, "version": sb.version, "status": sb.status,
            "shots": [_shot_brief(s) for s in shots],
            "est_total_cents": est_total,
-           "note": "每镜提示词已可直接用于生成；分镜为草稿，向用户展示并确认后（storyboard_confirm）才能执行生成。"
+           "note": "每条提示词已可直接用于生成（一条分镜 = 一次生成，末尾的「音色参考」句由系统按角色音色绑定写入）；分镜为草稿，向用户展示并确认后（storyboard_confirm）才能执行生成。"
                    "shots 为摘要（提示词只留开头），全文已落库，用 storyboard_get 查看。"}
     warn = _coverage_note(ctx, shots)
     if warn:
@@ -150,18 +168,29 @@ async def storyboard_create(ctx, args):
 
 
 async def storyboard_update(ctx, args):
-    """局部改稿：复制当前版本为新版本，仅更新指定镜头，产物选择保留。"""
+    """局部改稿：复制当前版本为新版本，仅更新指定镜头，产物选择保留；remove 删除镜头（组织生成时合并分镜条用）。"""
     old = ctx.db.get(Storyboard, args["storyboard_id"])
     if old is None or old.project_id != ctx.project.id:
         return {"error": f"分镜不存在: {args['storyboard_id']}"}
     old_shots = ctx.db.scalars(select(Shot).where(Shot.storyboard_id == old.id).order_by(Shot.idx)).all()
     anchors = jload(old.spec_json).get("anchors") or []
-    updates = {u["idx"]: u for u in args["shots"]}
-    err = _prompt_error((u["idx"], u.get("prompt")) for u in args["shots"] if u.get("prompt"))
+    updates = {u["idx"]: u for u in (args.get("shots") or [])}
+    if not updates and not args.get("remove"):
+        return {"error": "没有要改的镜头：请在 shots 里给出要修改的 idx，或用 remove 删除镜头"}
+    # 删除镜头：把几条并成一条（连续镜头组织进同一次生成）时，改写保留的那条并删掉被并入的；
+    # idx 按当前版本填，新版本里删除后自动重排
+    remove = {x for x in (args.get("remove") or []) if isinstance(x, int)}
+    bad = sorted(remove - {s.idx for s in old_shots})
+    if bad:
+        return {"error": f"remove 含不存在的镜头 idx: {bad}（按当前版本的分镜 idx 填）"}
+    kept = [s for s in old_shots if s.idx not in remove]
+    if not kept:
+        return {"error": "不能删除全部分镜：至少保留一条镜头"}
+    err = _prompt_error((u["idx"], u.get("prompt")) for u in updates.values() if u.get("prompt"))
     if err:
         return err
     # 质量门前置：全部校验通过才落库，避免中途报错留下半成品新版本
-    for u in args["shots"]:
+    for u in updates.values():
         err = _audio_refs_error(ctx, u.get("audio_refs") or [], f"镜{u['idx']} ")
         if err:
             return err
@@ -169,21 +198,25 @@ async def storyboard_update(ctx, args):
                     spec_json=old.spec_json, status="draft")
     ctx.db.add(sb)
     ctx.db.flush()
-    for s in old_shots:
+    for n, s in enumerate(kept):
         u = updates.get(s.idx, {})
         params = jload(s.params_json)
         for k in ("duration", "resolution", "mode", "model"):
             if k in u:
                 params[k] = u[k]
         changed = bool(u)
-        for k in ("beat_idx", "shot_size", "camera", "seam_to_next"):
+        for k in ("beat_idx", "beat_idx_end", "shot_size", "camera", "seam_to_next"):
             if k in u:
                 params[k] = u[k]
+        arefs = list(u.get("audio_refs", jload(s.audio_refs_json, [])))
+        # 改了提示词或逐镜音频引用：音色参考句按当前绑定重写（编号跟着音频数组走）；未改动的镜头原样保留
+        prompt = (with_voice_note(ctx.project, u.get("prompt") or s.prompt, arefs)
+                  if (u.get("prompt") or "audio_refs" in u) else s.prompt)
         ns = Shot(
-            storyboard_id=sb.id, idx=s.idx,
-            prompt=u.get("prompt", s.prompt),
+            storyboard_id=sb.id, idx=n,
+            prompt=prompt,
             refs_json=jdump(list(dict.fromkeys(list(u.get("refs", jload(s.refs_json, []))) + anchors))),
-            audio_refs_json=jdump(u.get("audio_refs", jload(s.audio_refs_json, []))),
+            audio_refs_json=jdump(arefs),
             params_json=jdump(params),
             # 未改动的镜头保留已选产物，改稿只重生成受影响镜头
             chosen_asset_id=None if changed else s.chosen_asset_id,
@@ -195,6 +228,7 @@ async def storyboard_update(ctx, args):
     shots = ctx.db.scalars(select(Shot).where(Shot.storyboard_id == sb.id).order_by(Shot.idx)).all()
     return {"storyboard_id": sb.id, "version": sb.version,
             "shots": [_shot_brief(s) for s in shots],
+            **({"removed": len(remove)} if remove else {}),
             "note": "新版本为草稿；未改动镜头已保留产物，确认后只需生成改动镜头。"
                     "shots 为摘要（提示词只留开头），全文用 storyboard_get 查看。"}
 
@@ -263,7 +297,9 @@ async def storyboard_get(ctx, args):
 
 def _scene_transitions(ctx, shots) -> list:
     """从最新剧本取场末拍 transition 意图，映射成剪辑 seams 口径（cut 硬切为缺省不列）。
-    end_beat_idx 供按 params.beat_idx 找到场末镜头；after_shot_idx 为该场最后一镜的 idx（缝位=其后）。"""
+    按分镜条覆盖的剧本镜头区间（beat_idx–beat_idx_end）找场末拍所在的分镜条：条末恰是场末才落剪辑缝
+    （after_shot_idx 为该条的 idx，缝位=其后）；场界落在多镜条内部（跨场硬切并进同一次生成）时
+    转场由这条视频自己完成，不落缝。"""
     s = ctx.db.scalars(select(Script).where(Script.project_id == ctx.project.id)
                        .order_by(Script.created_at.desc()).limit(1)).first()
     if s is None:
@@ -278,10 +314,15 @@ def _scene_transitions(ctx, shots) -> list:
         if t == "cut":
             continue
         last_shot = None
+        inside = False
         for sh in shots:
-            bi = jload(sh.params_json).get("beat_idx")
-            if isinstance(bi, int) and bi <= i:
-                last_shot = sh
+            b0, b1 = _beat_span(sh)
+            if b0 is not None and b0 <= i:
+                # 剧本一镜拆成多条分镜时取最后一条；场界在条内（b1 > i）则转场由这条视频自己完成
+                inside = b1 > i
+                last_shot = None if inside else sh
+        if inside:
+            continue                                    # 场界落在多镜条内部：不落剪辑缝
         out.append({"scene": (b.get("scene") or "").strip(), "end_beat_idx": i,
                     "after_shot_idx": last_shot.idx if last_shot is not None else None,
                     "transition": t, "effect": ffmpeg.SCRIPT_TRANSITION_EFFECT.get(t, "fade")})
@@ -289,13 +330,14 @@ def _scene_transitions(ctx, shots) -> list:
 
 
 def _coverage_note(ctx, shots) -> str:
-    """分批落库的完成度（确定性检查，防首批写完就交接）：带 beat_idx 的分镜，最后一个已覆盖的剧本镜头之后
-    还有剧本镜头没有分镜 = 还有批次没写。不带 beat_idx 的分镜（直接模式/旧数据）不判。"""
+    """分批落库的完成度（确定性检查，防首批写完就交接）：带剧本镜头区间的分镜，最后一条已覆盖的剧本镜头之后
+    还有剧本镜头没有分镜 = 还有批次没写（一条分镜可覆盖多个剧本镜头，按区间末拍算）。
+    不带 beat_idx 的分镜（直接模式/旧数据）不判。"""
     covered = []
     for sh in shots:
-        bi = jload(sh.params_json).get("beat_idx")
-        if isinstance(bi, int):
-            covered.append(bi)
+        b0, b1 = _beat_span(sh)
+        if b0 is not None:
+            covered.append(b1)
     if not covered:
         return ""
     s = ctx.db.scalars(select(Script).where(Script.project_id == ctx.project.id)
@@ -311,9 +353,16 @@ def _coverage_note(ctx, shots) -> str:
 
 
 registry.register(
-    "storyboard_create", "把创作需求拆解为结构化分镜脚本（草稿）。每镜 prompt 是可直接提交视频模型的生成提示词（一次写成，无需再优化）："
-    "简单镜按 HappyWan 官方公式写成一段（主体+场景+动作或事件+参考素材如有，按需补美学/风格化与景别运镜），多主体/声画同步/镜内变化镜按"
-    "【主体】【动作事件】【镜头控制】【声音】四要素分段；不是生成指令，不含时长核算算式；另含时长/分辨率/模式/参考素材。"
+    "storyboard_create",
+    "把创作需求拆解为结构化分镜脚本（草稿）。一条分镜 = 一次 HappyWan 生成（一段连续视频）："
+    f"单次生成最长 {config.max_video_duration()} 秒，一次生成里可以连续参考多个场景、人物与道具并多次切镜，"
+    f"所以尽量把连续的剧本镜头组织到 {config.max_video_duration()} 秒一条（duration = 条内各镜头时长之和；"
+    "只有要单独重做、单独换参考或首尾帧咬合的才单独成条，不要一个剧本镜头一条）。"
+    "每条 prompt 是可直接提交视频模型的生成提示词（一次写成，无需再优化）："
+    "单镜条按 HappyWan 官方公式写成一段（主体+场景+动作或事件+参考素材如有，按需补美学/风格化与景别运镜），"
+    "多镜条按【主体】【动作事件】【镜头控制】【声音】四要素分段、条内按剧本镜头逐个写（镜号与时间段/景别运镜/动作声音/换镜方式）；"
+    "不是生成指令，不含时长核算算式；另含时长/分辨率/模式/参考素材。"
+    "角色已绑定音色时，系统落库时自动在提示词末尾写入「音色参考」句，不用自己写。"
     "style/characters 为全局连续性块（逐字注入每镜提示词，防身份/风格漂移，每镜不重复外观）；"
     "anchors 为定妆图/场景图（自动绑定每镜参考）。镜头多时分批落库：首批本工具，后续批次传 append_to 续写。",
     {"type": "object", "properties": {
@@ -326,20 +375,22 @@ registry.register(
                                    "系统自动绑定每镜 refs，生成时自动升级 r2v 参考模式"},
         "total_duration": {"type": "integer"},
         "shots": {"type": "array", "items": {"type": "object", "properties": {
-            "prompt": {"type": "string", "description": "本镜生成提示词（可直接提交视频模型）：简单镜按 HappyWan 官方公式写成一段"
+            "prompt": {"type": "string", "description": "本条生成提示词（可直接提交视频模型）：单镜条按 HappyWan 官方公式写成一段"
                        "（主体+场景+动作或事件+参考素材如有，按需补美学/风格化+景别运镜，如『橘猫从窗台跃上屋顶，尾巴轻扫，中景缓慢推近』）；"
-                       "多主体/声画同步/镜内变化镜按【主体】【动作事件】【镜头控制】【声音】四要素分段；"
+                       "多镜条按【主体】【动作事件】【镜头控制】【声音】四要素分段、条内按剧本镜头逐个写（镜头一｜0–8 秒…）；"
                        "禁止『生成一个…视频』『视频Ns』等指令/参数式写法与时长核算算式（会被拦截）"},
-            "duration": {"type": "integer", "description": "秒，2-30"},
+            "duration": {"type": "integer",
+                         "description": f"秒，2–{config.max_video_duration()}（一条 = 一次生成；多镜条 = 条内各镜头时长之和，尽量组织到上限）"},
             "resolution": {"type": "string", "enum": ["480P", "720P", "1080P"]},
             "mode": {"type": "string", "enum": ["t2v", "i2v", "r2v"]},
             "model": {"type": "string"},
             "refs": {"type": "array", "items": {"type": "string"}, "description": "参考素材 asset_id"},
             "audio_refs": {"type": "array", "items": {"type": "string"},
                            "description": "音频参考 asset_id（配音/BGM/音效，须本项目音频素材）"},
-            "beat_idx": {"type": "integer", "description": "对应的剧本镜头序号（script beats 的下标，从 0 起；剧本一镜拆成多个分镜时填同一个）"},
-            "shot_size": {"type": "string", "description": "景别：远/全/中/近/特"},
-            "camera": {"type": "string", "description": "运镜：固定/推/拉/摇/移/跟"},
+            "beat_idx": {"type": "integer", "description": "本条覆盖的首个剧本镜头序号（script beats 的下标，从 0 起）"},
+            "beat_idx_end": {"type": "integer", "description": "本条覆盖的末个剧本镜头序号（一条装了多个剧本镜头时必填；只覆盖一镜可不填）"},
+            "shot_size": {"type": "string", "description": "景别：远/全/中/近/特（多镜条填条内首镜，条内各镜的景别运镜写在 prompt 里）"},
+            "camera": {"type": "string", "description": "运镜：固定/推/拉/摇/移/跟（多镜条填条内首镜）"},
             "seam_to_next": {"type": "string", "enum": ["cut", "chain", "bridge", "match"],
                              "description": "与下镜接缝预设"},
         }, "required": ["prompt"]}},
@@ -347,9 +398,14 @@ registry.register(
     storyboard_create,
 )
 registry.register(
-    "storyboard_update", "局部改稿：基于现有分镜出新版本，只更新指定 idx 的镜头，其余保留产物。",
+    "storyboard_update",
+    "局部改稿：基于现有分镜出新版本，只更新指定 idx 的镜头（提示词/时长/参考/覆盖的剧本镜头区间），其余保留产物；"
+    "remove 删除镜头——把几条并成一条（连续镜头组织进同一次生成）时：改写保留的那条，再把被并入的 idx 放进 remove，新版本里 idx 自动重排。"
+    "提示词末尾的「音色参考」句由系统按角色音色绑定重写，改稿时带回或删掉都可以。",
     {"type": "object", "properties": {
         "storyboard_id": {"type": "string"},
+        "remove": {"type": "array", "items": {"type": "integer"},
+                   "description": "要删除的镜头 idx（按当前版本填；删除后新版本里 idx 自动重排）"},
         "shots": {"type": "array", "items": {"type": "object", "properties": {
             "idx": {"type": "integer"},
             "prompt": {"type": "string", "description": "改稿后的生成提示词（可直接提交视频模型，非生成指令、不含核算算式）"},
@@ -357,8 +413,10 @@ registry.register(
             "mode": {"type": "string"}, "model": {"type": "string"},
             "refs": {"type": "array", "items": {"type": "string"}},
             "audio_refs": {"type": "array", "items": {"type": "string"}},
+            "beat_idx": {"type": "integer", "description": "本条覆盖的首个剧本镜头序号"},
+            "beat_idx_end": {"type": "integer", "description": "本条覆盖的末个剧本镜头序号"},
         }, "required": ["idx"]}},
-    }, "required": ["storyboard_id", "shots"]},
+    }, "required": ["storyboard_id"]},
     storyboard_update,
 )
 registry.register(

@@ -90,6 +90,8 @@ svg { display: block }
 .sb-row .achip { display: flex; align-items: center; gap: 4px; max-width: 110px; background: var(--gray-bg2); border: 1px solid var(--line2); border-radius: 6px; padding: 3px 7px; color: var(--lime-ink); font-size: 10.5px; font-weight: 700; cursor: pointer }
 .sb-row .achip span { color: var(--sub); font-weight: 400; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
 .sb-row .achip:hover { border-color: var(--lime-ink) }
+/* 提示词里出镜、说话，但项目里还没有绑定音色的角色：虚线芯片提示去补音色样本（绑定后提示词自动带上音色参考） */
+.sb-row .achip.novoice { border-style: dashed; border-color: var(--line); color: var(--sub); cursor: help; max-width: 136px }
 
 .sb-row .meta .gbtn { padding: 3px 9px; font-size: 11px }
 
@@ -300,6 +302,14 @@ textarea.sp-in { display: block; resize: none; overflow: hidden; min-height: 1.8
 .mc-scene { background: #dcfce7; color: #15803d }
 .mc-prop { background: #fee2e2; color: #b91c1c }
 .mc-other { background: #fef3c7; color: #b45309 }
+/* 带参考图的提及：虚线下划线标出可点，悬停浮出对应参考图（.mc-pop），点击打开预览 */
+.mc-ref { text-decoration: underline dotted; text-underline-offset: 3px; cursor: pointer }
+.mc-ref:hover { box-shadow: 0 0 0 2px rgba(0,0,0,.07); border-radius: 4px }
+/* 参考图悬停浮层：挂在 body 下 fixed 定位，不被提示词框的滚动区裁切；层级低于弹窗与时间线浮层 */
+.mc-pop { position: fixed; z-index: 45; display: none; width: 220px; padding: 8px; background: #fff; border: 1px solid var(--line2); border-radius: 10px; box-shadow: 0 8px 24px rgba(0,0,0,.16); pointer-events: none }
+.mc-pop.on { display: block }
+.mc-pop img { display: block; width: 100%; max-height: 170px; object-fit: contain; background: var(--gray-bg2); border-radius: 6px }
+.mc-pop b { display: block; margin-top: 6px; font-size: 12px; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
 /* 提示词常驻编辑框：富文本直改（芯片原子不可拆），失焦自动保存。
    尺寸与同行元素对齐：最小高度 = 一行引用缩略图（46 图 + 名称），高度随内容生长到上限，超出则框内滚动，
    并撑满整行 —— 底边与右侧竖排的引用/音频/预览对齐 */
@@ -317,7 +327,7 @@ textarea.sp-in { display: block; resize: none; overflow: hidden; min-height: 1.8
 .desc-edit:empty:before { content: attr(data-ph); color: var(--faint) }
 .desc-edit .mc { user-select: none }
 .sb-row .desc .meta { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 6px; color: var(--dim); font-size: 11px }
-/* 音色参考提示：角色固定音色由系统在生成时自动附带（只借音色），不是提示词里手写的引用 */
+/* 音色参考提示：「音色参考」句由系统按角色音色绑定写进提示词末尾、生成时附带声音样本（只借音色），不是手写的引用 */
 .sb-row .desc .meta .vnote { color: var(--lime-ink); cursor: help }
 .sb-row .refs { display: flex; gap: 8px; flex-wrap: wrap }
 /* 引用素材按行换排：一行三张，多出的往下排（右束内宽 184 = 3×56 + 2×8），不横滚不挤占提示词 */

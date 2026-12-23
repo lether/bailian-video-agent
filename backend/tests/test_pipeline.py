@@ -139,6 +139,57 @@ async def test_append_to_continues_draft(db, session, project):
     assert "storyboard_id" in r and "warning" not in r                 # 不带 beat_idx 不判完成度
 
 
+async def test_multi_beat_shot_organizes_generation(db, session, project):
+    """组织生成（用户裁定）：一条分镜 = 一次 HappyWan 生成，可连续覆盖多个剧本镜头——
+    beat_idx / beat_idx_end 记录覆盖区间，完成度按区间末拍算（不是按分镜条数）；多镜条时长 = 条内各镜之和（可到 45 秒）。"""
+    bid = await _brief(db, session)
+    await _script(db, session, bid)                               # 3 个剧本镜头
+    multi = ("【主体】雨夜的灯塔下，守望者立在礁石上。【动作事件】镜头一｜0–4 秒：他抬头看向塔顶；"
+             "镜头二｜4–8 秒：硬切，塔灯扫过他的脸。【镜头控制】镜头一中景固定机位，镜头二近景缓推。"
+             "【声音】只有海浪声与塔灯转动的机械声。")
+    r = await registry.dispatch(db, session, _call("storyboard_create", {"shots": [
+        {"prompt": multi, "duration": 8, "beat_idx": 0, "beat_idx_end": 1},
+        {"prompt": "守望者转身走回塔门", "duration": 4, "beat_idx": 2},
+    ]}))
+    assert "storyboard_id" in r and "warning" not in r, r          # 两条覆盖全部 3 镜：不用续写
+    assert [s["beat_span"] for s in r["shots"]] == [[0, 1], [2, 2]]
+    p = jload(db.get(Shot, r["shots"][0]["shot_id"]).params_json)
+    assert (p["beat_idx"], p["beat_idx_end"], p["duration"]) == (0, 1, 8)
+    # 只覆盖前两镜：仍按区间末拍判「尚未写完」，提示续写
+    r = await registry.dispatch(db, session, _call("storyboard_create", {"shots": [
+        {"prompt": "雨夜灯塔守望者", "duration": 40, "beat_idx": 0, "beat_idx_end": 1}]}))
+    assert "尚未写完" in r["warning"] and "覆盖到剧本第 1 镜" in r["warning"]
+
+
+async def test_storyboard_update_remove_reindexes(db, session, project):
+    """改稿删镜头（把几条并成一条时用）：remove 按当前版本的 idx 填，新版本 idx 自动重排；
+    未改动的镜头保留产物与状态，被并入的镜头删除；空操作 / 删不存在的 idx / 删光都报错且不留半成品版本。"""
+    bid = await _brief(db, session)
+    await _script(db, session, bid)
+    sb = await _sb(db, session)
+    ids = {s["idx"]: s["shot_id"] for s in sb["shots"]}
+    clip = Asset(project_id=project.id, kind="video", source="generated", path="/tmp/clip.mp4")
+    db.add(clip)
+    db.flush()
+    tail = db.get(Shot, ids[2])
+    tail.chosen_asset_id, tail.status = clip.id, "done"
+    db.flush()
+    r = await registry.dispatch(db, session, _call("storyboard_update", {
+        "storyboard_id": sb["storyboard_id"], "remove": [1],
+        "shots": [{"idx": 0, "prompt": "合并后的一条", "duration": 8, "beat_idx": 0, "beat_idx_end": 1}]}))
+    assert r.get("removed") == 1 and r["version"] == 2, r
+    assert [s["idx"] for s in r["shots"]] == [0, 1]
+    assert [s["beat_span"] for s in r["shots"]] == [[0, 1], [2, 2]]
+    merged, moved = db.get(Shot, r["shots"][0]["shot_id"]), db.get(Shot, r["shots"][1]["shot_id"])
+    assert merged.prompt == "合并后的一条" and merged.status == "pending" and merged.chosen_asset_id is None
+    assert moved.idx == 1 and moved.status == "done" and moved.chosen_asset_id == clip.id   # 未改动镜头保留产物
+    n = len(db.scalars(select(Storyboard).where(Storyboard.project_id == project.id)).all())
+    for bad, kw in (({"remove": [9]}, "不存在"), ({"remove": [0, 1, 2]}, "至少保留"), ({}, "没有要改")):
+        r = await registry.dispatch(db, session, _call("storyboard_update", {"storyboard_id": sb["storyboard_id"], **bad}))
+        assert kw in r.get("error", ""), (bad, r)
+    assert len(db.scalars(select(Storyboard).where(Storyboard.project_id == project.id)).all()) == n   # 报错不留半成品
+
+
 # ---- 剪辑计划校验与 compose v2 ----
 
 async def _reviewed_shots(db, sb):
@@ -1382,26 +1433,22 @@ async def test_script_density_floor_and_patch(db, session, project):
 
 
 async def test_script_scene_structure_gate(db, session, project):
-    """场次结构闸：一场总时长 ≤ 默认视频模型单次生成上限（HappyWan 45 秒），超长提示拆场；
-    一场不足 3 镜提示写细；只警告不拦截落库，拆场写细后不再提示。"""
+    """场次结构闸（用户裁定）：剧本只管戏——一场多长由戏决定，不再按视频模型单次生成时长（HappyWan 45 秒）
+    对齐或拆场，超长场不提示（把镜头组织进一次生成是提示词师 S4 的工作）；
+    一场不足 3 镜仍提示写细；只警告不拦截落库，写细后不再提示。"""
     bid = await _brief(db, session)
-    assert config.max_video_duration() == 45                  # 与注册表对齐：换模型只改 models.yaml
+    assert config.max_video_duration() == 45                  # 与注册表对齐：换模型只改 models.yaml（S4 据此组织生成）
     r = await registry.dispatch(db, session, _call("script_create", {"brief_id": bid, "beats":
-        [{"idx": i, "scene": "内 日 客厅", "action": "一个动作", "duration_sec": 5} for i in range(10)]   # 50 秒超长
-        + [{"idx": 10, "scene": "外 夜 天台", "action": "一个动作", "duration_sec": 4}]}))             # 只有 1 镜
-    assert "超长场 1 个" in r["warning"] and "「内 日 客厅」50 秒" in r["warning"] and "45 秒" in r["warning"]
+        [{"idx": i, "scene": "内 日 客厅", "action": "一个动作", "duration_sec": 5} for i in range(12)]   # 60 秒的一场：照常落库
+        + [{"idx": 12, "scene": "外 夜 天台", "action": "一个动作", "duration_sec": 4}]}))             # 只有 1 镜
+    assert "超长场" not in r.get("warning", "") and "拆场" not in r.get("warning", "")
     assert "过薄场 1 个" in r["warning"] and "「外 夜 天台」只有 1 镜" in r["warning"]
     assert "script_id" in r                                    # 只警告不拦截：草稿照常落库，自检轮按提示修订
-    # 拆场写细后达标：两场各 5 镜 × 5 秒 = 25 秒，一场 3 镜 × 4 秒 = 12 秒 → 不再提示
-    ok = ([{"scene": "内 日 客厅", "action": "一个动作", "duration_sec": 5}] * 5
-          + [{"scene": "内 日 厨房", "action": "一个动作", "duration_sec": 5}] * 5
+    # 过薄场写细后达标：60 秒的一场原样保留，不需要为对齐生成时长拆场
+    ok = ([{"scene": "内 日 客厅", "action": "一个动作", "duration_sec": 5}] * 12
           + [{"scene": "外 夜 天台", "action": "一个动作", "duration_sec": 4}] * 3)
     r = await registry.dispatch(db, session, _call("script_update", {"script_id": r["script_id"], "beats": ok}))
-    assert "warning" not in r and r["beats"] == 13 and r["total_duration_sec"] == 62
-    # 上限边界：一场恰好 45 秒（9 镜 × 5 秒）不提示
-    r = await registry.dispatch(db, session, _call("script_update", {"script_id": r["script_id"],
-        "beats": [{"scene": "内 日 客厅", "action": "一个动作", "duration_sec": 5}] * 9}))
-    assert "warning" not in r
+    assert "warning" not in r and r["beats"] == 15 and r["total_duration_sec"] == 72
 
 
 def test_screenwriting_visual_craft_contract():
@@ -1420,9 +1467,10 @@ def test_screenwriting_visual_craft_contract():
 
 
 def test_script_density_contract():
-    """剧本密度口径多层一致：每镜 3-5 秒（上限 6 秒）、一场多镜（不是一场一句话）、一场总时长不超过
-    视频模型单次生成上限，写进工具描述 / 编剧提示词 / 自检轮 / Skill；工具层另有确定性检测兜底（不靠模型自觉）。"""
-    from backend.harness import skills, workers
+    """剧本密度口径多层一致：每镜 3-5 秒（上限 6 秒）、一场多镜（不是一场一句话）、一场多长由戏决定
+    （不按视频模型单次生成时长拆场——把镜头组织进一次生成是提示词师的工作），写进工具描述 / 编剧提示词 / 自检轮 /
+    Supervisor 口径 / Skill；工具层另有确定性检测兜底（不靠模型自觉）。"""
+    from backend.harness import context, skills, workers
     from backend.tools import pipeline as pl
     registry._ensure_loaded()
     for text in (registry._TOOLS["script_create"]["description"],
@@ -1435,10 +1483,11 @@ def test_script_density_contract():
     assert "mode=patch" in registry._TOOLS["script_update"]["description"]
     assert "mode=patch" in workers.SCRIPT_CRITIQUE_PROMPT
     assert pl.BEAT_MAX_AVG_SEC == 6
-    assert pl.SCENE_MIN_BEATS == 3 and pl._scene_cap() == 45   # 场上限随注册表（HappyWan 45 秒）
+    assert pl.SCENE_MIN_BEATS == 3 and not hasattr(pl, "_scene_cap")   # 场次不再设时长上限
     for text in (registry._TOOLS["script_create"]["description"], workers.WORKERS["screenwriter"]["system"],
-                 workers.SCRIPT_CRITIQUE_PROMPT, skills.load("screenwriting-craft")):
-        assert "一场" in text and "45" in text                 # 场时长上限写进每一层
+                 workers.SCRIPT_CRITIQUE_PROMPT, context.SYSTEM_PROMPT, skills.load("screenwriting-craft")):
+        assert "一场多长由戏决定" in text                 # 场次时长随内容：每一层都不再按生成时长拆场
+    assert "一场总时长 ≤45 秒" not in skills.load("screenwriting-craft")
     props = registry.openai_schemas(["script_update"])[0]["function"]["parameters"]["properties"]
     assert "patch" in props["mode"]["enum"] and {"idx", "remove"} <= set(props)
 
@@ -1572,6 +1621,32 @@ def test_storyboard_prompt_formula_contract():
     assert "完整示例" in skill and "交接摘要" in skill   # 对齐官方：要有输入→落库→交接摘要的完整走样，不只片段示例
     tpl = skills.load("wan-video-prompting", ref="templates/storyboard-template.md")
     assert "动作或事件" in tpl and "三态" in tpl
+
+
+def test_storyboard_generation_organization_contract():
+    """组织生成口径多层一致（用户裁定）：HappyWan 一次生成可连续参考多个场景并多次切镜，提示词师尽量把连续的剧本镜头
+    组织到单次上限（45 秒）一条——写进工具描述 / 提示词师提示词 / 自检轮 / Supervisor 口径 / Skill 与模板；
+    工具 schema 提供 beat_idx_end 与 remove；旧口径「一镜剧本对应一镜分镜」「产线单镜 2–30s」退役。
+    音色：提示词师不逐镜挂音频，由系统把「音色参考」句写进提示词（提示词师提示词 / Skill / Supervisor 口径同口径）。"""
+    from backend.harness import context, skills, workers
+    registry._ensure_loaded()
+    limit = str(config.max_video_duration())
+    skill = skills.load("wan-video-prompting")
+    for text in (registry._TOOLS["storyboard_create"]["description"],
+                 workers.WORKERS["storyboarder"]["system"], workers.STORYBOARD_CRITIQUE_PROMPT,
+                 context.SYSTEM_PROMPT, skill):
+        assert "组织" in text and limit in text
+    for text in (skill, skills.load("wan-video-prompting", ref="references/shot-grammar.md"),
+                 skills.load("wan-video-prompting", ref="templates/storyboard-template.md")):
+        assert "beat_idx_end" in text and "一条分镜" in text
+        assert "2–30" not in text and "2-30" not in text
+    assert "一镜剧本对应一镜分镜" not in skill
+    for text in (workers.WORKERS["storyboarder"]["system"], skill, context.SYSTEM_PROMPT):
+        assert "音色参考" in text
+    props = registry.openai_schemas(["storyboard_create"])[0]["function"]["parameters"]["properties"]["shots"]["items"]["properties"]
+    assert "beat_idx_end" in props
+    uprops = registry.openai_schemas(["storyboard_update"])[0]["function"]["parameters"]["properties"]
+    assert "remove" in uprops and "beat_idx_end" in uprops["shots"]["items"]["properties"]
 
 
 async def test_script_batch_progress_note(db, session, project):

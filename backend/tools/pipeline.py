@@ -272,11 +272,32 @@ def _bad_transition(beats) -> str:
     return ""
 
 
+# 台词不单独成段，写在画面里人物开口的那个动作节点上（一行「角色名（语气）：台词」，与前端 spDialLine 是同一条规则）：
+# 落库时从画面认出这一行，同步三个台词字段——音色试听、改稿摘录、提示词声音段都从字段取台词原话
+_DIALOGUE_LINE = re.compile(r"^(?![-\[{\"'])([^：:（(）)\s]{1,10})\s*(?:[（(]([^）)]*)[）)])?\s*[:：]\s*(.*)$")
+
+
+def sync_beat_dialogue(b) -> None:
+    """以画面里的第一句台词行为准同步 speaker/emotion/dialogue_or_narration（编剧漏填字段也不丢台词）；
+    画面里没有台词行的镜，字段原样保留（旧稿的台词只存在字段里，页面显示时接在画面末尾）。"""
+    if not isinstance(b, dict):
+        return
+    for line in str(b.get("action") or "").splitlines():
+        m = _DIALOGUE_LINE.match(line.strip())
+        if m and m.group(3).strip():
+            b["speaker"] = m.group(1)
+            b["emotion"] = (m.group(2) or "").strip()
+            b["dialogue_or_narration"] = m.group(3).strip()
+            return
+
+
 async def script_create(ctx, args):
     brief = ctx.db.get(Brief, args["brief_id"])
     if brief is None or brief.project_id != ctx.project.id:
         return {"error": f"简报不存在: {args['brief_id']}"}
     beats = args["beats"]
+    for b in beats if isinstance(beats, list) else []:
+        sync_beat_dialogue(b)                                      # 台词字段以画面里的台词行为准
     err = _bad_transition(beats)
     if err:
         return {"error": err}
@@ -299,6 +320,8 @@ async def script_update(ctx, args):
     beats = args.get("beats") or []
     if not beats:
         return {"error": "beats 不能为空"}
+    for b in beats if isinstance(beats, list) else []:
+        sync_beat_dialogue(b)                                      # 只同步本次传入的镜；append/patch 时库内保留的旧镜不动
     err = _bad_transition(beats)
     if err:
         return {"error": err}
@@ -571,14 +594,18 @@ registry.register(
 )
 registry.register(
     "script_create", "S2 剧本生成：把故事（或用户直接给出的想法）写成制作台本——逐镜四行：标题行（镜头 N — X秒）/"
-    "机位行（景别 / 角度 / 叙事功能 / 运镜，全中文）/ 画面（制作级详细描述）/ 声音（独立音轨：环境/音效/台词）；"
+    "机位行（景别 / 角度 / 叙事功能 / 运镜，全中文）/ 画面（制作级详细描述，台词写在画面里）/ 声音（环境/音效）；"
     "提示词师再据它细化成可直接生成的提示词。"
     "每镜 {scene, shot_size, angle, shot_function, camera_move, action, speaker, emotion, dialogue_or_narration, ambience, sfx, duration_sec, transition}："
     "scene=地点名（分场依据，同场各镜相同，时间光线写进画面）；"
     "机位四段中文：shot_size 景别（远景/全景/中全景/中景/近景/特写/大特写）、angle 角度（平视/仰角/俯角/鸟瞰）、"
     "shot_function 叙事功能（建立镜头/插入镜头/过肩/反应镜头，可空）、camera_move 运镜（固定/推近/拉远/左摇/右摇/跟移/手持/环绕/升降…，词库见 camera-hints）；"
     "action=画面：制作级详细画面描述——机位高度/距离/运动速度、光线方向与色温、环境材质细节，量化到厘米/秒级，只写看得见的内容，不写心理与抒情；"
-    "声音独立轨：ambience=[环境] 环境底噪、sfx=[音效] 音效，台词填 speaker/emotion/dialogue_or_narration（[台词] 角色名（语气）：台词；旁白标「旁白」，内心独白 emotion 标「内心」），没有就留空；"
+    "台词不单独成段，写进画面里人物开口的那个动作节点上：动作写到哪一步开口，就在哪一行之后另起一行写"
+        "「角色名（语气）：台词」（整句台词独占一行），读的人看得出这句话是什么时候说的；"
+        "再把这句台词填进 speaker/emotion/dialogue_or_narration（角色名/语气/台词原话，与画面里那一行逐字一致；"
+        "旁白标「旁白」，内心独白 emotion 标「内心」），没有台词就留空；"
+        "声音：ambience=[环境] 环境底噪、sfx=[音效] 音效，没有就留空；"
     "剧本只写戏，不写来源章节等出处标注。"
     "剧本密度：每镜 3-5 秒（上限 6 秒）、一镜只做一件事（一个动作或一句台词）、一场多镜（至少 3 镜）；"
     "每场最后一镜可写 transition 转场意图（cut 硬切缺省 / dissolve 叠化 / fadeblack 黑场 / fadewhite 白场），页面场末显示「切至：/叠化至：」等据此；"
@@ -591,8 +618,8 @@ registry.register(
                   "description": "镜头数组（beats 的一拍 = 一镜）：每镜 {scene, shot_size, angle, shot_function, camera_move, action, "
                                 "speaker, emotion, dialogue_or_narration, ambience, sfx, duration_sec, transition}。"
                                 "scene=地点名（同场各镜相同）；机位四段中文：shot_size=景别、angle=角度、shot_function=叙事功能（可空）、camera_move=运镜；"
-                                "action=画面（制作级详细描述：机位/光线/环境细节，量化到厘米/秒级）；"
-                                "ambience=[环境]、sfx=[音效]、台词=speaker/emotion/dialogue_or_narration；"
+                                "action=画面（制作级详细描述：机位/光线/环境细节，量化到厘米/秒级；台词写在画面里人物开口的动作节点处，另起一行「角色名（语气）：台词」）；"
+                                "ambience=[环境]、sfx=[音效]；这句台词同时填 speaker/emotion/dialogue_or_narration（与画面里那一行一致）；"
                                 "单镜 3-5 秒（上限 6 秒），一镜只做一件事"},
         "manifest": {"type": "object", "description": "S3 资产清单（随剧本一并产出，定妆照/场景/道具准备依据）：键名用英文 "
                     "characters/scenes/props，条目为字符串或 {name, appearance/description} 对象；"

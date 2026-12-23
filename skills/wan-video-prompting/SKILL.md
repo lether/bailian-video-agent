@@ -20,7 +20,7 @@ storyboard 的 style/characters 身份锁承担，每镜 prompt 只写「参考�
 - references/relay-contracts.md — 接力契约：同源一致性四规则/原包字段对齐表/小说入口主线覆盖核对/编剧接力参考（双入口衔接时读）
 - references/shot-craft.md — 切镜工艺补充：拆解流程/角色场景特征卡/参考图清单/执行纪律/拉片复刻
 - templates/storyboard-template.md — storyboard_create 载荷示例 + 人读分镜表 + 落库自检
-- templates/script-template.md — 上游剧本（制作台本）载荷示例：读懂每镜的标题行/机位行/画面/声音独立轨/时长，据此设计镜头
+- templates/script-template.md — 上游剧本（制作台本）载荷示例：读懂每镜的标题行/机位行/画面（含台词行「角色名（语气）：台词」，标的是开口时机）/声音（环境/音效）/时长，据此设计镜头
 - templates/character-card-template.md — 角色/场景特征卡工艺与定妆照变体示例（核对身份锁用）
 
 ## 切镜工艺（据剧本 beats 切镜，每镜 prompt 直接写成生成提示词）

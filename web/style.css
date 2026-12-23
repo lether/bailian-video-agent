@@ -100,47 +100,27 @@ svg { display: block }
 .script-toolbar .chip.ok { background: var(--lime-tint); color: var(--lime-ink) }
 .script-toolbar .chip.warn { background: #fdf0dc; color: #b7791f }
 .script-scroll { flex: 1; overflow-y: auto; padding: 44px 24px 80px }
-/* 制作台本：逐镜四行（标题行/机位行/画面/声音独立音轨）+ 场末转场，地点名分场；
-   无衬线台本排版（对齐纯文本制作台本的观感）：标题行加粗，机位行小字，音频标签行带标签块 */
+/* 制作台本：逐镜一段纯文本（标题行 + 机位 / 画面（台词写在人物开口的动作节点上）/ 环境 / 音效逐条成段）+ 场末转场，地点名分场；
+   无衬线台本排版（纯文本排列，对齐 Pixo 剧本页）：标题行加粗，机位 / 画面 / 环境 / 音效一条一段、空行分隔 */
 .screenplay { max-width: 760px; margin: 0 auto; color: #3f3f46; font-family: "PingFang SC", "Noto Sans SC", "Geist", system-ui, sans-serif; font-size: 15px; line-height: 1.8 }
-/* 可编辑剧本：输入控件透明化，保持台本排版；聚焦时虚线下划线提示可改 */
+/* 可编辑剧本：文本域透明化，与正文同字体同行高，看上去就是一段文字；聚焦时虚线下划线提示可改 */
 .sp-in { border: none; outline: none; background: transparent; font-family: inherit; font-size: inherit; color: inherit; line-height: inherit; letter-spacing: inherit; width: 100%; border-bottom: 1px dashed transparent; padding: 0 }
 .sp-in:focus { border-bottom-color: var(--dim) }
 .sp-in::placeholder { color: var(--faint); font-weight: 400; font-style: normal }
-textarea.sp-in { display: block; resize: none; overflow: hidden; min-height: 1.8em }
+/* 文本域高度随内容撑开（field-sizing: content，此模式下 rows 不生效）：样张页不写脚本（服务端 CSP 只放行同源脚本），
+   工作台在切页前也量不到高度，都靠这一条显示完整；不支持该属性的旧浏览器由 app.js 的按内容定高兜底 */
+textarea.sp-in { display: block; resize: none; overflow: hidden; min-height: 1.8em; field-sizing: content }
 .scene-meta { font-size: 11px; color: var(--dim); letter-spacing: .04em; margin-bottom: 4px; font-family: "Geist", "PingFang SC", "Noto Sans SC", system-ui, sans-serif }
 .sp-scene { font-weight: 700; font-size: 16px; letter-spacing: .04em; color: var(--ink); margin-bottom: 14px }
-/* 一镜一块：块间留白，对齐台本的空行分镜 */
-.script-beat { position: relative; margin-bottom: 14px }
-/* 标题行：镜头 N — X秒（全片镜序，时长只读） */
-.sp-title { font-weight: 700; color: var(--ink); margin-bottom: 4px; letter-spacing: .02em }
-/* 机位行：景别 / 角度 / 叙事功能 / 运镜 四段横排，斜杠分隔（可编辑态是输入框，直播态是纯文本） */
-.sp-cam { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 6px; margin-bottom: 8px; color: var(--sub); font-size: 13.5px }
-.sp-cam .sp-in { width: auto; flex: 1 1 0; min-width: 56px }
-.sp-lb { color: var(--dim); font-size: 12.5px; flex: none }
-.sp-sep { color: var(--faint); flex: none }
-.sp-ro.sp-cam { display: block; color: var(--sub); font-size: 13.5px }
-.sp-action { margin-bottom: 8px }
-/* 声音独立轨：[环境]/[音效]/[台词] 标签 + 内容；台词轨的角色名/语气/台词横排 */
-.sp-track { display: flex; align-items: flex-start; gap: 8px; margin-bottom: 6px }
-.sp-tag { flex: none; margin-top: 4px; padding: 1px 6px; border-radius: 4px; background: var(--gray-bg); color: var(--dim); font-size: 11.5px; font-weight: 700; letter-spacing: .04em; white-space: nowrap }
-.sp-track .sp-in { width: auto; flex: 1 1 0; min-width: 0 }
-.sp-track .sp-char { flex: 0 1 110px }
-.sp-track .sp-paren { flex: 0 1 150px }
-.sp-track .sp-dial { flex: 1 1 160px }
-.sp-track .sp-sound { color: var(--sub) }
-.sp-ro.sp-amb, .sp-ro.sp-sfx, .sp-ro.sp-sound { color: var(--sub); font-size: 14px }
-/* 剧本创作直播：制作台本只读上屏（落库后换回可编辑全文）；空段落不占版面，光标挂在正在写的段 */
+/* 一镜一段：标题行 + 一块纯文本（机位 / 画面（台词写在人物开口的动作节点上）/ 环境 / 音效，一条一段、空行分隔）；镜与镜之间空出近两行，对齐台本的分镜留白 */
+.script-beat { margin-bottom: 46px }
+/* 标题行：镜头 N — X秒（全片镜序，时长只读）；标题与正文之间空一行 */
+.sp-title { font-weight: 700; color: var(--ink); margin-bottom: 26px; letter-spacing: .02em }
+/* 剧本创作直播：制作台本只读上屏（落库后换回可编辑全文）；还没有写出条目的镜只显示标题行，光标挂在正在写的镜末尾 */
 .sp-ro { white-space: pre-wrap; word-break: break-word }
-.sp-ro:empty { display: none }
-.sp-ro.live-cur { display: block }
+.sp-ro.sp-empty { display: none }
 .sp-ro.live-cur::after { content: "▍"; color: var(--ink); animation: wblink 1s steps(2) infinite }
 .sp-live-head { margin: 0 auto 26px; font-size: 12.5px; color: var(--dim); display: flex; align-items: center; gap: 8px; font-family: "Geist", "PingFang SC", "Noto Sans SC", system-ui, sans-serif }
-/* 补写入口：悬停该镜才显现；预留一行高度避免悬停时版面抖动，没有环境/音效/台词的镜头平时不占版面 */
-.sp-add { display: flex; justify-content: flex-end; gap: 14px; height: 18px; visibility: hidden }
-.script-beat:hover .sp-add, .script-beat:focus-within .sp-add { visibility: visible }
-.sp-addbtn { border: none; background: none; padding: 0; font-size: 11px; color: var(--dim); font-family: "Geist", "PingFang SC", "Noto Sans SC", system-ui, sans-serif }
-.sp-addbtn:hover { color: var(--ink) }
 .screenplay .trans { text-align: right; margin: 20px 0 6px; color: var(--dim); font-size: 13px; letter-spacing: .08em; cursor: pointer; position: relative; width: fit-content; margin-left: auto; border-bottom: 1px dashed transparent }
 .screenplay .trans:hover { color: var(--ink); border-bottom-color: var(--dim) }
 /* 转场方式菜单：硬切/叠化/黑场/白场，与剪辑 seams 口径同源 */

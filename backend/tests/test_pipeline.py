@@ -1457,7 +1457,7 @@ def test_script_no_source_annotation_contract():
 def test_script_production_script_format_contract():
     """剧本 = 制作台本（用户裁定对齐 Pixo 式台本，机位/音频术语一律中文）：逐镜四行——标题行/机位行
     （shot_size 景别 / angle 角度 / shot_function 叙事功能 / camera_move 运镜，全中文，取值查 camera-hints 词库）/
-    画面（制作级详细描述）/ 声音（独立音轨 ambience 环境 / sfx 音效 / 台词）；scene 为地点名分场，场末转场保留；
+    画面（制作级详细描述，台词写进画面里人物开口的动作节点上）/ 声音（ambience 环境 / sfx 音效）；scene 为地点名分场，场末转场保留；
     shot_hints 退役、sound 仅作旧稿兼容；工具描述 / 编剧提示词 / Skill / 内联白名单 / 改稿提示词 / 自检轮 /
     审查量规同口径；提示词师默认采纳机位行并细化。"""
     from backend import app as appmod
@@ -1498,6 +1498,61 @@ def test_script_production_script_format_contract():
     cam = skills.load("screenwriting-craft", ref="references/camera-hints.md")
     for kw in ("shot_size", "angle", "shot_function", "camera_move", "远景", "平视", "建立镜头", "跟移"):
         assert kw in cam
+
+
+def test_script_dialogue_in_action_contract():
+    """台词融入画面（用户裁定）：台词不单独成段，写在画面里人物开口的动作节点上（另起一行「角色名（语气）：台词」），
+    读剧本的人看得出这句话是什么时候说的；工具描述 / 编剧提示词 / 自检轮 / 改稿规则 / Supervisor 口径 / 提示词师 /
+    Skill / 审查量规同口径，旧的「画面与台词分离」与「台词只填字段」说法退役。"""
+    from backend import app as appmod
+    from backend.harness import context, skills, workers
+    registry._ensure_loaded()
+    for name, text in (
+            ("工具描述", registry._TOOLS["script_create"]["description"]),
+            ("编剧提示词", workers.WORKERS["screenwriter"]["system"]),
+            ("自检轮", workers.SCRIPT_CRITIQUE_PROMPT),
+            ("改稿规则", appmod._SCRIPT_FORMAT_RULE),
+            ("单镜改稿", appmod._BEAT_REVISE_SYS),
+            ("整场改稿", appmod._SCENE_REVISE_SYS),
+            ("Supervisor 口径", context.SYSTEM_PROMPT),
+            ("编剧 Skill", skills.load("screenwriting-craft")),
+            ("审核清单", skills.load("screenwriting-craft", ref="references/review-checklist.md")),
+            ("审查量规", skills.load("review-craft")),
+            ("提示词师模板", skills.load("wan-video-prompting", ref="templates/script-template.md"))):
+        assert "另起一行" in text and "角色名（语气）：台词" in text, name
+        assert "台词分离" not in text, name
+    assert "台词填 speaker" not in registry._TOOLS["script_create"]["description"]   # 旧口径：台词只填字段
+    assert "speaker/emotion/dialogue_or_narration 与画面里那一行一致" in workers.SCRIPT_CRITIQUE_PROMPT
+    sb = workers.WORKERS["storyboarder"]["system"]
+    assert "开口" in sb and "这一行不抄进画面描述" in sb   # 台词行只标开口时机，提示词画面段不抄它
+
+
+async def test_script_dialogue_synced_from_action(db, session, project):
+    """台词字段以画面里的台词行为准（音色试听、改稿摘录、提示词声音段都从字段取台词原话）：
+    编剧漏填字段时落库自动补齐；画面里没有台词行的镜字段原样保留（旧稿）；patch 时库内保留的旧镜不受影响。"""
+    from backend.tools import pipeline
+    bid = await _brief(db, session)
+    r = await registry.dispatch(db, session, _call("script_create", {"brief_id": bid, "beats": [
+        {"idx": 0, "scene": "旧书店门口", "duration_sec": 4,
+         "action": "陈伯放下搪瓷缸，扶着扶手要起身。\n陈伯（沙哑，带笑）：小拾，回来啦。\n膝盖到一半，他又坐了回去。"},
+        {"idx": 1, "scene": "旧书店内", "duration_sec": 3, "action": "她拿起纸条，指腹压出一道折痕。",
+         "speaker": "林拾", "emotion": "内心", "dialogue_or_narration": "爷爷……"},
+    ]}))
+    sid = r["script_id"]
+    b0, b1 = jload(db.get(Script, sid).content_json)["beats"]
+    assert (b0["speaker"], b0["emotion"], b0["dialogue_or_narration"]) == ("陈伯", "沙哑，带笑", "小拾，回来啦。")  # 漏填字段：从画面补齐
+    assert "陈伯（沙哑，带笑）：小拾，回来啦。" in b0["action"]   # 画面原文不动，台词行留在开口的动作节点上
+    assert (b1["speaker"], b1["dialogue_or_narration"]) == ("林拾", "爷爷……")                      # 画面里没有台词行：字段原样保留
+    r = await registry.dispatch(db, session, _call("script_update", {
+        "script_id": sid, "mode": "patch", "idx": 1, "remove": 1,
+        "beats": [{"idx": 1, "scene": "旧书店内", "duration_sec": 3,
+                   "action": "  她的手停在半空。\n林拾(声音发干): 陈伯，我不一定会开店。"}]}))     # 半角括号与冒号
+    beats = jload(db.get(Script, sid).content_json)["beats"]
+    assert (beats[1]["speaker"], beats[1]["emotion"], beats[1]["dialogue_or_narration"]) == ("林拾", "声音发干", "陈伯，我不一定会开店。")
+    assert beats[0] == b0                                                               # 未涉及镜头逐字保留
+    b = {"action": "旁白：\n林拾：先说这句。\n陈伯：后说那句。", "speaker": "旧", "dialogue_or_narration": "旧"}
+    pipeline.sync_beat_dialogue(b)
+    assert (b["speaker"], b["dialogue_or_narration"]) == ("林拾", "先说这句。")   # 冒号后没有台词的不算；多句取第一句
 
 
 def test_storyboard_prompt_formula_contract():

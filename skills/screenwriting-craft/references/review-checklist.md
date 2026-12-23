@@ -4,7 +4,7 @@
 口径适配本项目：原包审核对象是红果文本格式剧本，这里转译为对 script_create 落库的
 beats/manifest 结构化数据审核；格式红线按字段校验，评级供自检修订与 reviewer Worker 参考。
 审核对象是制作台本：逐镜四行——标题行（镜头 N — X秒）/机位行（景别 shot_size / 角度 angle / 叙事功能 shot_function / 运镜 camera_move，全中文）/
-画面 action（制作级详细描述）/声音（独立音轨：环境 ambience / 音效 sfx / 台词 speaker+emotion+dialogue_or_narration）；scene 地点名分场，场末转场 transition。
+画面 action（制作级详细描述，台词写在画面里人物开口的动作节点上）/声音（环境 ambience / 音效 sfx；台词另填 speaker+emotion+dialogue_or_narration）；scene 地点名分场，场末转场 transition。
 审核原则：基于标准打分不带偏好；指出具体镜头位置给可执行修改方向；先肯定亮点再指问题。
 
 ## 一、格式红线（任一不合格即硬伤，必须修订）
@@ -13,7 +13,7 @@ beats/manifest 结构化数据审核；格式红线按字段校验，评级供�
 |---|---|
 | 分场一致 | 每镜 scene 必填地点名（如「别墅客厅」），同场各镜相同；时间光线写进画面，不写场头行话 |
 | 机位行完整 | shot_size/angle/camera_move 必填且全中文，取值来自 camera-hints.md 词库（不写 wide/eye_level/Dolly In）；shot_function 可空；跟移镜在画面里声明几何模式，无「镜头跟着跑」式模糊表述 |
-| 画面台词分离 | action 只写看得见的动作与细节，不写情绪；台词在 speaker/emotion/dialogue_or_narration，环境底噪在 ambience、音效在 sfx，都不混写进画面 |
+| 台词写进画面 | 每句台词在 action 里人物开口的动作之后另起一行「角色名（语气）：台词」，读得出什么时候开口；speaker/emotion/dialogue_or_narration 与这一行一致；action 其余部分只写看得见的动作与细节，不写情绪；环境底噪在 ambience、音效在 sfx，不混写进画面 |
 | 说话人明确 | 每句台词有说话人；旁白标"旁白"且每秒 ≤4 字 |
 | 时长闭合 | 各镜 duration_sec 之和 = brief.total_duration（用户明确指定时；未指定时由故事内容自然展开） |
 | 剧本密度 | 平均每镜 ≤6 秒（常规 3-5 秒）；一场（场景名相同的连续镜）≥3 镜且总时长 ≤45 秒（默认视频模型单次生成上限，超长拆场）；一镜最多一句台词、一个说话人 |
@@ -38,7 +38,7 @@ beats/manifest 结构化数据审核；格式红线按字段校验，评级供�
 ## 三、平台适配
 
 - 台词占比 ≤50%，其余用动作/表情/声音表达。
-- 声音独立轨：台词与 ambience/sfx 分开；环境底噪同场连贯，音效写具体细节，安静的戏留空，不写配乐。
+- 声音：台词写在画面里（台词行），与 ambience/sfx 分开；环境底噪同场连贯，音效写具体细节，安静的戏留空，不写配乐。
 - AI 痕迹：无"不由得/顿时/心中暗道"式模板表达与大段心理描写。
 - 内容安全：无低俗色情擦边、敏感内容（红线，一票否决）。
 - 字数不设硬限（用户裁定）：密度与时长达标即可，不按原包 300-2500 字卡字数。

@@ -101,47 +101,27 @@ svg { display: block }
 .script-toolbar .chip.ok { background: var(--lime-tint); color: var(--lime-ink) }
 .script-toolbar .chip.warn { background: #fdf0dc; color: #b7791f }
 .script-scroll { flex: 1; overflow-y: auto; padding: 44px 24px 80px }
-/* 制作台本：逐镜四行（标题行/机位行/画面/声音独立音轨）+ 场末转场，地点名分场；
-   无衬线台本排版（对齐纯文本制作台本的观感）：标题行加粗，机位行小字，音频标签行带标签块 */
+/* 制作台本：逐镜一段纯文本（标题行 + 机位 / 画面（台词写在人物开口的动作节点上）/ 环境 / 音效逐条成段）+ 场末转场，地点名分场；
+   无衬线台本排版（纯文本排列，对齐 Pixo 剧本页）：标题行加粗，机位 / 画面 / 环境 / 音效一条一段、空行分隔 */
 .screenplay { max-width: 760px; margin: 0 auto; color: #3f3f46; font-family: "PingFang SC", "Noto Sans SC", "Geist", system-ui, sans-serif; font-size: 15px; line-height: 1.8 }
-/* 可编辑剧本：输入控件透明化，保持台本排版；聚焦时虚线下划线提示可改 */
+/* 可编辑剧本：文本域透明化，与正文同字体同行高，看上去就是一段文字；聚焦时虚线下划线提示可改 */
 .sp-in { border: none; outline: none; background: transparent; font-family: inherit; font-size: inherit; color: inherit; line-height: inherit; letter-spacing: inherit; width: 100%; border-bottom: 1px dashed transparent; padding: 0 }
 .sp-in:focus { border-bottom-color: var(--dim) }
 .sp-in::placeholder { color: var(--faint); font-weight: 400; font-style: normal }
-textarea.sp-in { display: block; resize: none; overflow: hidden; min-height: 1.8em }
+/* 文本域高度随内容撑开（field-sizing: content，此模式下 rows 不生效）：样张页不写脚本（服务端 CSP 只放行同源脚本），
+   工作台在切页前也量不到高度，都靠这一条显示完整；不支持该属性的旧浏览器由 app.js 的按内容定高兜底 */
+textarea.sp-in { display: block; resize: none; overflow: hidden; min-height: 1.8em; field-sizing: content }
 .scene-meta { font-size: 11px; color: var(--dim); letter-spacing: .04em; margin-bottom: 4px; font-family: "Geist", "PingFang SC", "Noto Sans SC", system-ui, sans-serif }
 .sp-scene { font-weight: 700; font-size: 16px; letter-spacing: .04em; color: var(--ink); margin-bottom: 14px }
-/* 一镜一块：块间留白，对齐台本的空行分镜 */
-.script-beat { position: relative; margin-bottom: 14px }
-/* 标题行：镜头 N — X秒（全片镜序，时长只读） */
-.sp-title { font-weight: 700; color: var(--ink); margin-bottom: 4px; letter-spacing: .02em }
-/* 机位行：景别 / 角度 / 叙事功能 / 运镜 四段横排，斜杠分隔（可编辑态是输入框，直播态是纯文本） */
-.sp-cam { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 6px; margin-bottom: 8px; color: var(--sub); font-size: 13.5px }
-.sp-cam .sp-in { width: auto; flex: 1 1 0; min-width: 56px }
-.sp-lb { color: var(--dim); font-size: 12.5px; flex: none }
-.sp-sep { color: var(--faint); flex: none }
-.sp-ro.sp-cam { display: block; color: var(--sub); font-size: 13.5px }
-.sp-action { margin-bottom: 8px }
-/* 声音独立轨：[环境]/[音效]/[台词] 标签 + 内容；台词轨的角色名/语气/台词横排 */
-.sp-track { display: flex; align-items: flex-start; gap: 8px; margin-bottom: 6px }
-.sp-tag { flex: none; margin-top: 4px; padding: 1px 6px; border-radius: 4px; background: var(--gray-bg); color: var(--dim); font-size: 11.5px; font-weight: 700; letter-spacing: .04em; white-space: nowrap }
-.sp-track .sp-in { width: auto; flex: 1 1 0; min-width: 0 }
-.sp-track .sp-char { flex: 0 1 110px }
-.sp-track .sp-paren { flex: 0 1 150px }
-.sp-track .sp-dial { flex: 1 1 160px }
-.sp-track .sp-sound { color: var(--sub) }
-.sp-ro.sp-amb, .sp-ro.sp-sfx, .sp-ro.sp-sound { color: var(--sub); font-size: 14px }
-/* 剧本创作直播：制作台本只读上屏（落库后换回可编辑全文）；空段落不占版面，光标挂在正在写的段 */
+/* 一镜一段：标题行 + 一块纯文本（机位 / 画面（台词写在人物开口的动作节点上）/ 环境 / 音效，一条一段、空行分隔）；镜与镜之间空出近两行，对齐台本的分镜留白 */
+.script-beat { margin-bottom: 46px }
+/* 标题行：镜头 N — X秒（全片镜序，时长只读）；标题与正文之间空一行 */
+.sp-title { font-weight: 700; color: var(--ink); margin-bottom: 26px; letter-spacing: .02em }
+/* 剧本创作直播：制作台本只读上屏（落库后换回可编辑全文）；还没有写出条目的镜只显示标题行，光标挂在正在写的镜末尾 */
 .sp-ro { white-space: pre-wrap; word-break: break-word }
-.sp-ro:empty { display: none }
-.sp-ro.live-cur { display: block }
+.sp-ro.sp-empty { display: none }
 .sp-ro.live-cur::after { content: "▍"; color: var(--ink); animation: wblink 1s steps(2) infinite }
 .sp-live-head { margin: 0 auto 26px; font-size: 12.5px; color: var(--dim); display: flex; align-items: center; gap: 8px; font-family: "Geist", "PingFang SC", "Noto Sans SC", system-ui, sans-serif }
-/* 补写入口：悬停该镜才显现；预留一行高度避免悬停时版面抖动，没有环境/音效/台词的镜头平时不占版面 */
-.sp-add { display: flex; justify-content: flex-end; gap: 14px; height: 18px; visibility: hidden }
-.script-beat:hover .sp-add, .script-beat:focus-within .sp-add { visibility: visible }
-.sp-addbtn { border: none; background: none; padding: 0; font-size: 11px; color: var(--dim); font-family: "Geist", "PingFang SC", "Noto Sans SC", system-ui, sans-serif }
-.sp-addbtn:hover { color: var(--ink) }
 .screenplay .trans { text-align: right; margin: 20px 0 6px; color: var(--dim); font-size: 13px; letter-spacing: .08em; cursor: pointer; position: relative; width: fit-content; margin-left: auto; border-bottom: 1px dashed transparent }
 .screenplay .trans:hover { color: var(--ink); border-bottom-color: var(--dim) }
 /* 转场方式菜单：硬切/叠化/黑场/白场，与剪辑 seams 口径同源 */
@@ -901,121 +881,67 @@ textarea.sp-in { display: block; resize: none; overflow: hidden; min-height: 1.8
 </style>
 <style>html,body{height:auto;overflow:auto}body{background:#f4f4f2;margin:0}.mock-wrap{max-width:860px;margin:32px auto;background:#fff;border:1px solid #e4e4e0;border-radius:14px;padding:56px 64px}@media (max-width:720px){.mock-wrap{margin:0;padding:32px 20px;border:none;border-radius:0}}
 .mock-note{max-width:860px;margin:16px auto 0;font:12px/1.7 "PingFang SC",sans-serif;color:#8a8a92}@media (max-width:720px){.mock-note{margin:12px 20px 0}}</style></head>
-<body><div class="mock-note">mock 样张 · 数据为虚构「拾光旧书店」两场戏 10 镜 · 渲染函数与样式即真实剧本页 · 制作台本逐镜四行：标题行 / 机位行（景别 / 角度 / 叙事功能 / 运镜，全中文）/ 画面 / 声音独立轨（[环境] [音效] [台词]）· 一镜一个说话人，两人对话由相邻镜头轮流承接 · 场末转场靠右</div>
+<body><div class="mock-note">mock 样张 · 数据为虚构「拾光旧书店」两场戏 10 镜 · 渲染函数与样式即真实剧本页 · 制作台本逐镜一段纯文本：标题行 + 机位 / 画面 / 环境 / 音效，一条一段、空行分隔（机位行景别 / 角度 / 叙事功能 / 运镜全中文）· 台词写进画面里人物开口的动作节点上，不单独成段 · 一镜一个说话人，两人对话由相邻镜头轮流承接 · 场末转场靠右</div>
 <div class="mock-wrap"><div class="screenplay" id="screenplay"><section class="manifest" id="script-manifest"><div class="mf-title">角色 · 场景 · 道具（制作设定图的依据）</div><div><b>角色</b>：<span class="ref">林拾（detail: 二十八岁，齐肩短发，米色风衣，右肩帆布包）</span> <span class="ref">陈伯（detail: 六十多岁，藏青开衫，店门旁的藤椅，手边一只搪瓷缸）</span></div><div><b>场景</b>：<span class="ref">旧书店门口（detail: 傍晚，雨后，暖橙霓虹）</span> <span class="ref">旧书店内（detail: 傍晚，绿罩台灯，松木书架）</span></div><div><b>道具</b>：<span class="ref">黄铜钥匙（detail: 表面一道旧划痕）</span> <span class="ref">搪瓷缸（detail: 缸口有热气）</span> <span class="ref">泛黄纸条（detail: 手写钢笔字）</span></div></section><section class="script-scene" id="scene-0" data-scene="0" data-talk="0">
       <div class="scene-meta">场景 1 · 6 镜 · 0–20 秒</div>
       <input class="sp-in sp-scene" value="旧书店门口" placeholder="地点名（如：老屋客厅），同场各镜相同">
       <div class="script-beat" data-bi="0">
     <div class="sp-title" title="第 1 镜 · 0s 起">镜头 1 — 4秒</div>
-    <div class="sp-cam"><span class="sp-lb">机位：</span>
-      <input class="sp-in sp-size" value="远景" placeholder="景别（如：中景）">
-      <span class="sp-sep">/</span>
-      <input class="sp-in sp-angle" value="平视" placeholder="角度（如：平视）">
-      <span class="sp-sep">/</span>
-      <input class="sp-in sp-func" value="建立镜头" placeholder="叙事功能（可空）">
-      <span class="sp-sep">/</span><span class="sp-lb">运镜：</span>
-      <input class="sp-in sp-move" value="固定" placeholder="运镜（如：固定）">
-    </div>
-    <textarea class="sp-in sp-action" rows="1" placeholder="画面：制作级详细描述（机位/光线/材质细节，量化到厘米/秒级）">傍晚雨后的窄巷，摄影机架在巷口、高 2 米，约 30 米长的巷子尽头是旧书店的木框玻璃门。湿石板路把暖橙色霓虹（约 3000K）拉成一条反光带，屋檐每隔两秒滴下一滴水；画面右侧，一位老人坐在店门旁的藤椅上。</textarea>
-    <div class="sp-track"><span class="sp-tag">[环境]</span><textarea class="sp-in sp-amb" rows="1" placeholder="环境底噪（雨声/车流/空气音底）">雨后巷子的滴水声，远处车流的低鸣</textarea></div>
-    <div class="sp-track"><span class="sp-tag">[音效]</span><textarea class="sp-in sp-sfx" rows="1" placeholder="动作音效（门吱呀/水花/脚步）">霓虹灯管通电的轻微嗡响</textarea></div>
-    
-    
-    <div class="sp-add"><button class="sp-addbtn" data-add="dial">＋ 台词</button></div>
+    <textarea class="sp-in sp-body" rows="2" spellcheck="false" placeholder="机位：景别 / 角度 / 叙事功能 / 运镜：固定&#10;&#10;画面：制作级详细描述（机位高度与距离、光线、材质细节，量化到厘米/秒级）；人物开口时，在对应的动作后面另起一行写台词&#10;角色名（语气）：台词&#10;&#10;环境：这一镜所在空间里的底噪&#10;&#10;音效：画面里动作发出的声音">机位：远景 / 平视 / 建立镜头 / 运镜：固定
+
+画面：傍晚雨后的窄巷，摄影机架在巷口、高 2 米，约 30 米长的巷子尽头是旧书店的木框玻璃门。湿石板路把暖橙色霓虹（约 3000K）拉成一条反光带，屋檐每隔两秒滴下一滴水；画面右侧，一位老人坐在店门旁的藤椅上。
+
+环境：雨后巷子的滴水声，远处车流的低鸣
+
+音效：霓虹灯管通电的轻微嗡响</textarea>
   </div><div class="script-beat" data-bi="1">
     <div class="sp-title" title="第 2 镜 · 4s 起">镜头 2 — 3秒</div>
-    <div class="sp-cam"><span class="sp-lb">机位：</span>
-      <input class="sp-in sp-size" value="中景" placeholder="景别（如：中景）">
-      <span class="sp-sep">/</span>
-      <input class="sp-in sp-angle" value="平视" placeholder="角度（如：平视）">
-      <span class="sp-sep">/</span>
-      <input class="sp-in sp-func" value="" placeholder="叙事功能（可空）">
-      <span class="sp-sep">/</span><span class="sp-lb">运镜：</span>
-      <input class="sp-in sp-move" value="跟移" placeholder="运镜（如：固定）">
-    </div>
-    <textarea class="sp-in sp-action" rows="1" placeholder="画面：制作级详细描述（机位/光线/材质细节，量化到厘米/秒级）">摄影机在人物右后方 1.5 米、高 1.4 米，随林拾（齐肩短发，米色风衣，右肩帆布包）以每秒约 1.2 米的步速横移。她在藤椅前三步处停下，藤椅上的陈伯（六十多岁，藏青开衫，手边一只搪瓷缸）抬起头。</textarea>
-    <div class="sp-track"><span class="sp-tag">[环境]</span><textarea class="sp-in sp-amb" rows="1" placeholder="环境底噪（雨声/车流/空气音底）">雨后巷子的滴水声</textarea></div>
-    <div class="sp-track"><span class="sp-tag">[音效]</span><textarea class="sp-in sp-sfx" rows="1" placeholder="动作音效（门吱呀/水花/脚步）">脚步踩过浅水洼的溅水声</textarea></div>
-    
-    
-    <div class="sp-add"><button class="sp-addbtn" data-add="dial">＋ 台词</button></div>
+    <textarea class="sp-in sp-body" rows="2" spellcheck="false" placeholder="机位：景别 / 角度 / 叙事功能 / 运镜：固定&#10;&#10;画面：制作级详细描述（机位高度与距离、光线、材质细节，量化到厘米/秒级）；人物开口时，在对应的动作后面另起一行写台词&#10;角色名（语气）：台词&#10;&#10;环境：这一镜所在空间里的底噪&#10;&#10;音效：画面里动作发出的声音">机位：中景 / 平视 / 运镜：跟移
+
+画面：摄影机在人物右后方 1.5 米、高 1.4 米，随林拾（齐肩短发，米色风衣，右肩帆布包）以每秒约 1.2 米的步速横移。她在藤椅前三步处停下，藤椅上的陈伯（六十多岁，藏青开衫，手边一只搪瓷缸）抬起头。
+
+环境：雨后巷子的滴水声
+
+音效：脚步踩过浅水洼的溅水声</textarea>
   </div><div class="script-beat" data-bi="2">
     <div class="sp-title" title="第 3 镜 · 7s 起">镜头 3 — 4秒</div>
-    <div class="sp-cam"><span class="sp-lb">机位：</span>
-      <input class="sp-in sp-size" value="中景" placeholder="景别（如：中景）">
-      <span class="sp-sep">/</span>
-      <input class="sp-in sp-angle" value="平视" placeholder="角度（如：平视）">
-      <span class="sp-sep">/</span>
-      <input class="sp-in sp-func" value="" placeholder="叙事功能（可空）">
-      <span class="sp-sep">/</span><span class="sp-lb">运镜：</span>
-      <input class="sp-in sp-move" value="固定" placeholder="运镜（如：固定）">
-    </div>
-    <textarea class="sp-in sp-action" rows="1" placeholder="画面：制作级详细描述（机位/光线/材质细节，量化到厘米/秒级）">双人镜头，摄影机在两人侧前方 2 米、高 1.5 米，两人分居画面左右三分之一处。陈伯放下搪瓷缸，扶着扶手要起身，膝盖直到一半又坐了回去。</textarea>
-    <div class="sp-track"><span class="sp-tag">[环境]</span><textarea class="sp-in sp-amb" rows="1" placeholder="环境底噪（雨声/车流/空气音底）">雨后巷子的滴水声</textarea></div>
-    <div class="sp-track"><span class="sp-tag">[音效]</span><textarea class="sp-in sp-sfx" rows="1" placeholder="动作音效（门吱呀/水花/脚步）">藤椅受力的吱呀声</textarea></div>
-    <div class="sp-track"><span class="sp-tag">[台词]</span>
-      <input class="sp-in sp-char" value="陈伯" placeholder="角色 / 旁白">
-      <input class="sp-in sp-paren" value="沙哑，带笑" placeholder="语气（可空，内心独白标「内心」）">
-      <textarea class="sp-in sp-dial" rows="1" placeholder="台词 / 旁白">小拾，回来啦。钥匙我替你留了三年。</textarea></div>
-    
-    
+    <textarea class="sp-in sp-body" rows="2" spellcheck="false" placeholder="机位：景别 / 角度 / 叙事功能 / 运镜：固定&#10;&#10;画面：制作级详细描述（机位高度与距离、光线、材质细节，量化到厘米/秒级）；人物开口时，在对应的动作后面另起一行写台词&#10;角色名（语气）：台词&#10;&#10;环境：这一镜所在空间里的底噪&#10;&#10;音效：画面里动作发出的声音">机位：中景 / 平视 / 运镜：固定
+
+画面：双人镜头，摄影机在两人侧前方 2 米、高 1.5 米，两人分居画面左右三分之一处。陈伯放下搪瓷缸，扶着扶手要起身。
+陈伯（沙哑，带笑）：小拾，回来啦。钥匙我替你留了三年。
+膝盖直到一半，他又坐了回去。
+
+环境：雨后巷子的滴水声
+
+音效：藤椅受力的吱呀声</textarea>
   </div><div class="script-beat" data-bi="3">
     <div class="sp-title" title="第 4 镜 · 11s 起">镜头 4 — 3秒</div>
-    <div class="sp-cam"><span class="sp-lb">机位：</span>
-      <input class="sp-in sp-size" value="近景" placeholder="景别（如：中景）">
-      <span class="sp-sep">/</span>
-      <input class="sp-in sp-angle" value="平视" placeholder="角度（如：平视）">
-      <span class="sp-sep">/</span>
-      <input class="sp-in sp-func" value="反应镜头" placeholder="叙事功能（可空）">
-      <span class="sp-sep">/</span><span class="sp-lb">运镜：</span>
-      <input class="sp-in sp-move" value="固定" placeholder="运镜（如：固定）">
-    </div>
-    <textarea class="sp-in sp-action" rows="1" placeholder="画面：制作级详细描述（机位/光线/材质细节，量化到厘米/秒级）">林拾的近景。她没有看陈伯，视线落在门把手上；右手拇指在帆布包带上来回蹭了两下，包带被蹭出一道浅折痕。</textarea>
-    <div class="sp-track"><span class="sp-tag">[环境]</span><textarea class="sp-in sp-amb" rows="1" placeholder="环境底噪（雨声/车流/空气音底）">雨后巷子的滴水声</textarea></div>
-    
-    <div class="sp-track"><span class="sp-tag">[台词]</span>
-      <input class="sp-in sp-char" value="林拾" placeholder="角色 / 旁白">
-      <input class="sp-in sp-paren" value="声音发干" placeholder="语气（可空，内心独白标「内心」）">
-      <textarea class="sp-in sp-dial" rows="1" placeholder="台词 / 旁白">陈伯，我不一定会开店。</textarea></div>
-    
-    <div class="sp-add"><button class="sp-addbtn" data-add="sfx">＋ 音效</button></div>
+    <textarea class="sp-in sp-body" rows="2" spellcheck="false" placeholder="机位：景别 / 角度 / 叙事功能 / 运镜：固定&#10;&#10;画面：制作级详细描述（机位高度与距离、光线、材质细节，量化到厘米/秒级）；人物开口时，在对应的动作后面另起一行写台词&#10;角色名（语气）：台词&#10;&#10;环境：这一镜所在空间里的底噪&#10;&#10;音效：画面里动作发出的声音">机位：近景 / 平视 / 反应镜头 / 运镜：固定
+
+画面：林拾的近景。她没有看陈伯，视线落在门把手上；右手拇指在帆布包带上来回蹭了两下，包带被蹭出一道浅折痕。
+林拾（声音发干）：陈伯，我不一定会开店。
+话说完，她的视线才慢慢抬向陈伯。
+
+环境：雨后巷子的滴水声</textarea>
   </div><div class="script-beat" data-bi="4">
     <div class="sp-title" title="第 5 镜 · 14s 起">镜头 5 — 3秒</div>
-    <div class="sp-cam"><span class="sp-lb">机位：</span>
-      <input class="sp-in sp-size" value="近景" placeholder="景别（如：中景）">
-      <span class="sp-sep">/</span>
-      <input class="sp-in sp-angle" value="平视" placeholder="角度（如：平视）">
-      <span class="sp-sep">/</span>
-      <input class="sp-in sp-func" value="" placeholder="叙事功能（可空）">
-      <span class="sp-sep">/</span><span class="sp-lb">运镜：</span>
-      <input class="sp-in sp-move" value="固定" placeholder="运镜（如：固定）">
-    </div>
-    <textarea class="sp-in sp-action" rows="1" placeholder="画面：制作级详细描述（机位/光线/材质细节，量化到厘米/秒级）">陈伯的近景。他把搪瓷缸往前推了约 10 厘米，缸底在桌面上蹭出一圈水渍；他抬眼看向画面外的林拾，眼角的皱纹挤在一起。</textarea>
-    <div class="sp-track"><span class="sp-tag">[环境]</span><textarea class="sp-in sp-amb" rows="1" placeholder="环境底噪（雨声/车流/空气音底）">雨后巷子的滴水声</textarea></div>
-    <div class="sp-track"><span class="sp-tag">[音效]</span><textarea class="sp-in sp-sfx" rows="1" placeholder="动作音效（门吱呀/水花/脚步）">搪瓷缸底摩擦木桌面的声音</textarea></div>
-    <div class="sp-track"><span class="sp-tag">[台词]</span>
-      <input class="sp-in sp-char" value="陈伯" placeholder="角色 / 旁白">
-      <input class="sp-in sp-paren" value="笑" placeholder="语气（可空，内心独白标「内心」）">
-      <textarea class="sp-in sp-dial" rows="1" placeholder="台词 / 旁白">店开不开随你，钥匙得拿着。</textarea></div>
-    
-    
+    <textarea class="sp-in sp-body" rows="2" spellcheck="false" placeholder="机位：景别 / 角度 / 叙事功能 / 运镜：固定&#10;&#10;画面：制作级详细描述（机位高度与距离、光线、材质细节，量化到厘米/秒级）；人物开口时，在对应的动作后面另起一行写台词&#10;角色名（语气）：台词&#10;&#10;环境：这一镜所在空间里的底噪&#10;&#10;音效：画面里动作发出的声音">机位：近景 / 平视 / 运镜：固定
+
+画面：陈伯的近景。他把搪瓷缸往前推了约 10 厘米，缸底在桌面上蹭出一圈水渍；他抬眼看向画面外的林拾，眼角的皱纹挤在一起。
+陈伯（笑）：店开不开随你，钥匙得拿着。
+
+环境：雨后巷子的滴水声
+
+音效：搪瓷缸底摩擦木桌面的声音</textarea>
   </div><div class="script-beat" data-bi="5">
     <div class="sp-title" title="第 6 镜 · 17s 起">镜头 6 — 3秒</div>
-    <div class="sp-cam"><span class="sp-lb">机位：</span>
-      <input class="sp-in sp-size" value="特写" placeholder="景别（如：中景）">
-      <span class="sp-sep">/</span>
-      <input class="sp-in sp-angle" value="俯角" placeholder="角度（如：平视）">
-      <span class="sp-sep">/</span>
-      <input class="sp-in sp-func" value="插入镜头" placeholder="叙事功能（可空）">
-      <span class="sp-sep">/</span><span class="sp-lb">运镜：</span>
-      <input class="sp-in sp-move" value="固定" placeholder="运镜（如：固定）">
-    </div>
-    <textarea class="sp-in sp-action" rows="1" placeholder="画面：制作级详细描述（机位/光线/材质细节，量化到厘米/秒级）">俯拍小木桌。一只年轻的手伸进画面，拿起桌上的黄铜钥匙（表面一道旧划痕），顺手覆在老人的手背上握了一下。</textarea>
-    <div class="sp-track"><span class="sp-tag">[环境]</span><textarea class="sp-in sp-amb" rows="1" placeholder="环境底噪（雨声/车流/空气音底）">雨后巷子的滴水声，远处车流的低鸣</textarea></div>
-    <div class="sp-track"><span class="sp-tag">[音效]</span><textarea class="sp-in sp-sfx" rows="1" placeholder="动作音效（门吱呀/水花/脚步）">钥匙落进掌心的轻响</textarea></div>
-    
-    
-    <div class="sp-add"><button class="sp-addbtn" data-add="dial">＋ 台词</button></div>
+    <textarea class="sp-in sp-body" rows="2" spellcheck="false" placeholder="机位：景别 / 角度 / 叙事功能 / 运镜：固定&#10;&#10;画面：制作级详细描述（机位高度与距离、光线、材质细节，量化到厘米/秒级）；人物开口时，在对应的动作后面另起一行写台词&#10;角色名（语气）：台词&#10;&#10;环境：这一镜所在空间里的底噪&#10;&#10;音效：画面里动作发出的声音">机位：特写 / 俯角 / 插入镜头 / 运镜：固定
+
+画面：俯拍小木桌。一只年轻的手伸进画面，拿起桌上的黄铜钥匙（表面一道旧划痕），顺手覆在老人的手背上握了一下。
+
+环境：雨后巷子的滴水声，远处车流的低鸣
+
+音效：钥匙落进掌心的轻响</textarea>
   </div>
       <div class="trans" data-trans="0" title="点选转场方式（当前：叠化）">叠化至：</div>
       <div class="ch-talk">
@@ -1030,75 +956,37 @@ textarea.sp-in { display: block; resize: none; overflow: hidden; min-height: 1.8
       <input class="sp-in sp-scene" value="旧书店内" placeholder="地点名（如：老屋客厅），同场各镜相同">
       <div class="script-beat" data-bi="6">
     <div class="sp-title" title="第 7 镜 · 20s 起">镜头 7 — 4秒</div>
-    <div class="sp-cam"><span class="sp-lb">机位：</span>
-      <input class="sp-in sp-size" value="全景" placeholder="景别（如：中景）">
-      <span class="sp-sep">/</span>
-      <input class="sp-in sp-angle" value="平视" placeholder="角度（如：平视）">
-      <span class="sp-sep">/</span>
-      <input class="sp-in sp-func" value="建立镜头" placeholder="叙事功能（可空）">
-      <span class="sp-sep">/</span><span class="sp-lb">运镜：</span>
-      <input class="sp-in sp-move" value="右摇" placeholder="运镜（如：固定）">
-    </div>
-    <textarea class="sp-in sp-action" rows="1" placeholder="画面：制作级详细描述（机位/光线/材质细节，量化到厘米/秒级）">店内纵深约 8 米，摄影机架在入口处、高 1.6 米，从左墙书架（高 2.4 米，松木板，第三层缺了一格）向右摇 60 度扫到柜台。柜台上一盏绿罩台灯亮着（约 2700K），灯下压着一张泛黄纸条，浮尘在灯光里缓慢飘动。</textarea>
-    <div class="sp-track"><span class="sp-tag">[环境]</span><textarea class="sp-in sp-amb" rows="1" placeholder="环境底噪（雨声/车流/空气音底）">老式挂钟的滴答声，台灯灯管的轻微电流声</textarea></div>
-    
-    
-    
-    <div class="sp-add"><button class="sp-addbtn" data-add="sfx">＋ 音效</button><button class="sp-addbtn" data-add="dial">＋ 台词</button></div>
+    <textarea class="sp-in sp-body" rows="2" spellcheck="false" placeholder="机位：景别 / 角度 / 叙事功能 / 运镜：固定&#10;&#10;画面：制作级详细描述（机位高度与距离、光线、材质细节，量化到厘米/秒级）；人物开口时，在对应的动作后面另起一行写台词&#10;角色名（语气）：台词&#10;&#10;环境：这一镜所在空间里的底噪&#10;&#10;音效：画面里动作发出的声音">机位：全景 / 平视 / 建立镜头 / 运镜：右摇
+
+画面：店内纵深约 8 米，摄影机架在入口处、高 1.6 米，从左墙书架（高 2.4 米，松木板，第三层缺了一格）向右摇 60 度扫到柜台。柜台上一盏绿罩台灯亮着（约 2700K），灯下压着一张泛黄纸条，浮尘在灯光里缓慢飘动。
+
+环境：老式挂钟的滴答声，台灯灯管的轻微电流声</textarea>
   </div><div class="script-beat" data-bi="7">
     <div class="sp-title" title="第 8 镜 · 24s 起">镜头 8 — 3秒</div>
-    <div class="sp-cam"><span class="sp-lb">机位：</span>
-      <input class="sp-in sp-size" value="中景" placeholder="景别（如：中景）">
-      <span class="sp-sep">/</span>
-      <input class="sp-in sp-angle" value="平视" placeholder="角度（如：平视）">
-      <span class="sp-sep">/</span>
-      <input class="sp-in sp-func" value="过肩" placeholder="叙事功能（可空）">
-      <span class="sp-sep">/</span><span class="sp-lb">运镜：</span>
-      <input class="sp-in sp-move" value="固定" placeholder="运镜（如：固定）">
-    </div>
-    <textarea class="sp-in sp-action" rows="1" placeholder="画面：制作级详细描述（机位/光线/材质细节，量化到厘米/秒级）">从林拾右肩后 1 米处过肩拍柜台，柜台后的墙上挂着一幅褪色的合影。她伸出右手拿起纸条，指腹在纸面压出一道折痕，手停在半空约 1 秒。</textarea>
-    <div class="sp-track"><span class="sp-tag">[环境]</span><textarea class="sp-in sp-amb" rows="1" placeholder="环境底噪（雨声/车流/空气音底）">老式挂钟的滴答声</textarea></div>
-    <div class="sp-track"><span class="sp-tag">[音效]</span><textarea class="sp-in sp-sfx" rows="1" placeholder="动作音效（门吱呀/水花/脚步）">纸张被拿起的轻响</textarea></div>
-    
-    
-    <div class="sp-add"><button class="sp-addbtn" data-add="dial">＋ 台词</button></div>
+    <textarea class="sp-in sp-body" rows="2" spellcheck="false" placeholder="机位：景别 / 角度 / 叙事功能 / 运镜：固定&#10;&#10;画面：制作级详细描述（机位高度与距离、光线、材质细节，量化到厘米/秒级）；人物开口时，在对应的动作后面另起一行写台词&#10;角色名（语气）：台词&#10;&#10;环境：这一镜所在空间里的底噪&#10;&#10;音效：画面里动作发出的声音">机位：中景 / 平视 / 过肩 / 运镜：固定
+
+画面：从林拾右肩后 1 米处过肩拍柜台，柜台后的墙上挂着一幅褪色的合影。她伸出右手拿起纸条，指腹在纸面压出一道折痕，手停在半空约 1 秒。
+
+环境：老式挂钟的滴答声
+
+音效：纸张被拿起的轻响</textarea>
   </div><div class="script-beat" data-bi="8">
     <div class="sp-title" title="第 9 镜 · 27s 起">镜头 9 — 3秒</div>
-    <div class="sp-cam"><span class="sp-lb">机位：</span>
-      <input class="sp-in sp-size" value="特写" placeholder="景别（如：中景）">
-      <span class="sp-sep">/</span>
-      <input class="sp-in sp-angle" value="平视" placeholder="角度（如：平视）">
-      <span class="sp-sep">/</span>
-      <input class="sp-in sp-func" value="" placeholder="叙事功能（可空）">
-      <span class="sp-sep">/</span><span class="sp-lb">运镜：</span>
-      <input class="sp-in sp-move" value="固定" placeholder="运镜（如：固定）">
-    </div>
-    <textarea class="sp-in sp-action" rows="1" placeholder="画面：制作级详细描述（机位/光线/材质细节，量化到厘米/秒级）">纸条占满画面，手写钢笔字「钥匙留给你，店也留给你。」，墨迹在第九个字处洇开一小片，纸面边缘有约 3 厘米的毛边。</textarea>
-    <div class="sp-track"><span class="sp-tag">[环境]</span><textarea class="sp-in sp-amb" rows="1" placeholder="环境底噪（雨声/车流/空气音底）">老式挂钟的滴答声</textarea></div>
-    
-    <div class="sp-track"><span class="sp-tag">[台词]</span>
-      <input class="sp-in sp-char" value="林拾" placeholder="角色 / 旁白">
-      <input class="sp-in sp-paren" value="内心" placeholder="语气（可空，内心独白标「内心」）">
-      <textarea class="sp-in sp-dial" rows="1" placeholder="台词 / 旁白">爷爷……</textarea></div>
-    
-    <div class="sp-add"><button class="sp-addbtn" data-add="sfx">＋ 音效</button></div>
+    <textarea class="sp-in sp-body" rows="2" spellcheck="false" placeholder="机位：景别 / 角度 / 叙事功能 / 运镜：固定&#10;&#10;画面：制作级详细描述（机位高度与距离、光线、材质细节，量化到厘米/秒级）；人物开口时，在对应的动作后面另起一行写台词&#10;角色名（语气）：台词&#10;&#10;环境：这一镜所在空间里的底噪&#10;&#10;音效：画面里动作发出的声音">机位：特写 / 平视 / 运镜：固定
+
+画面：纸条占满画面，手写钢笔字「钥匙留给你，店也留给你。」，墨迹在第九个字处洇开一小片，纸面边缘有约 3 厘米的毛边。
+林拾（内心）：爷爷……
+
+环境：老式挂钟的滴答声</textarea>
   </div><div class="script-beat" data-bi="9">
     <div class="sp-title" title="第 10 镜 · 30s 起">镜头 10 — 3秒</div>
-    <div class="sp-cam"><span class="sp-lb">机位：</span>
-      <input class="sp-in sp-size" value="大特写" placeholder="景别（如：中景）">
-      <span class="sp-sep">/</span>
-      <input class="sp-in sp-angle" value="平视" placeholder="角度（如：平视）">
-      <span class="sp-sep">/</span>
-      <input class="sp-in sp-func" value="反应镜头" placeholder="叙事功能（可空）">
-      <span class="sp-sep">/</span><span class="sp-lb">运镜：</span>
-      <input class="sp-in sp-move" value="固定" placeholder="运镜（如：固定）">
-    </div>
-    <textarea class="sp-in sp-action" rows="1" placeholder="画面：制作级详细描述（机位/光线/材质细节，量化到厘米/秒级）">林拾的眼睛占满画面，右眼眼角积起一滴泪，在台灯的暖光里反射出一个绿色光点；泪珠滑下约 1 厘米后停在下眼睑。</textarea>
-    <div class="sp-track"><span class="sp-tag">[环境]</span><textarea class="sp-in sp-amb" rows="1" placeholder="环境底噪（雨声/车流/空气音底）">老式挂钟的滴答声</textarea></div>
-    <div class="sp-track"><span class="sp-tag">[音效]</span><textarea class="sp-in sp-sfx" rows="1" placeholder="动作音效（门吱呀/水花/脚步）">一声很轻的抽气</textarea></div>
-    
-    
-    <div class="sp-add"><button class="sp-addbtn" data-add="dial">＋ 台词</button></div>
+    <textarea class="sp-in sp-body" rows="2" spellcheck="false" placeholder="机位：景别 / 角度 / 叙事功能 / 运镜：固定&#10;&#10;画面：制作级详细描述（机位高度与距离、光线、材质细节，量化到厘米/秒级）；人物开口时，在对应的动作后面另起一行写台词&#10;角色名（语气）：台词&#10;&#10;环境：这一镜所在空间里的底噪&#10;&#10;音效：画面里动作发出的声音">机位：大特写 / 平视 / 反应镜头 / 运镜：固定
+
+画面：林拾的眼睛占满画面，右眼眼角积起一滴泪，在台灯的暖光里反射出一个绿色光点；泪珠滑下约 1 厘米后停在下眼睑。
+
+环境：老式挂钟的滴答声
+
+音效：一声很轻的抽气</textarea>
   </div>
       <div class="trans" data-trans="1" title="点选转场方式（当前：黑场）">淡出至黑：</div>
       <div class="ch-talk">
@@ -1108,4 +996,4 @@ textarea.sp-in { display: block; resize: none; overflow: hidden; min-height: 1.8
           <input class="ct-input" placeholder="告诉 AI 怎么改本场（整场一起改），如：台词更口语化、第 3 镜加一个沉默的动作" value="" >
         </div>
       </div>
-    </section></div></div><script>document.querySelectorAll("textarea").forEach(function(t){t.style.height="auto";t.style.height=t.scrollHeight+"px"});</script></body></html>
+    </section></div></div></body></html>

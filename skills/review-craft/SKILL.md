@@ -36,7 +36,7 @@ description: 独立审查官量规（审查一律在生成之前）：素材是�
 
 ### script（对照 screenwriting-craft）
 - [ ] 制作台本四行：机位行四段全中文且景别/角度/运镜必填、术语来自 camera-hints 词库？scene 是地点名、同场各镜相同？
-  画面是制作级详细描述（机位/光线/材质细节量化到厘米/秒级）且与台词分离？声音独立轨：有环境底噪填 ambience、有音效填 sfx？
+  画面是制作级详细描述（机位/光线/材质细节量化到厘米/秒级）？台词写进画面：每句台词在人物开口的动作之后另起一行「角色名（语气）：台词」，且 speaker/emotion/dialogue_or_narration 与之一致？声音：有环境底噪填 ambience、有音效填 sfx？
 - [ ] 单句台词 ≤15 字、连续 ≤3 行、占比 ≤50%？每 30 秒有冲突/转折？
 - [ ] beats 总时长 = brief.total_duration？镜头里没有来源章节等出处标注？
 - [ ] manifest 与 canon 逐字一致？伏笔道具进 props？情绪曲线有起伏？

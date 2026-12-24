@@ -314,6 +314,7 @@ async function renderHistory() {
         try {
           const r = JSON.parse(m.content);
           traceStep(tr, `👷 <b>${esc(workerName(r.role))}</b> ${r.steps || 0}步 <span>${esc((r.summary || "").slice(0, 110))}</span>`, "ok");
+          if (r.selfcheck) traceStep(tr, selfcheckLine(r.selfcheck), r.selfcheck.warning ? "warn" : "ok");
           continue;
         } catch {}
       }
@@ -469,6 +470,12 @@ function workerLive(role) {
   const el = state.workerEls[role];
   if (!el) return null;
   return el.querySelector(".wstream.live");
+}
+/* 自检结论行（编剧/提示词师交接）：如实显示 Worker 写下的自检结论；修订后系统检测仍有遗留时标出 */
+function selfcheckLine(sc) {
+  const head = `自检：${sc && sc.conclusion ? esc(sc.conclusion) : "交接摘要里没有写自检结论"}`;
+  const left = sc && sc.warning ? ` <span>修订后系统检测仍有：${esc(String(sc.warning).split("\n")[0].slice(0, 80))}</span>` : "";
+  return head + left;
 }
 function workerSeal(role) {
   const live = workerLive(role);
@@ -650,6 +657,7 @@ function connectSSE() {
     const note = d.stopped ? "⏹ 已停止" : d.paused ? "⏸ 用户暂停，已让位"
       : d.error ? "⚠ 模型调用失败" : d.repeated_failure ? "⚠ 重复失败，已停止重试"
       : d.steps_exhausted ? "⚠ 步数耗尽" : "✔ 交接";
+    if (d.selfcheck) workerStep(d.role, selfcheckLine(d.selfcheck), d.selfcheck.warning ? "warn" : "ok");
     // 流式正文已全量上屏时不重复拼摘要，只补交接状态行
     workerStep(d.role, `${note}（${d.steps} 步）${!streamed && d.summary ? "：" + esc(d.summary) : ""}`,
       d.stopped || d.paused || d.error || d.repeated_failure || d.steps_exhausted ? "err" : "ok");

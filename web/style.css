@@ -604,6 +604,7 @@ textarea.sp-in { display: block; resize: none; overflow: hidden; min-height: 1.8
 .trace .steps div { padding: 2px 0; word-break: break-all }
 .trace .ok { color: #3f9142 }
 .trace .err { color: #d64545 }
+.trace .warn { color: #b7791f }   /* 自检后系统检测仍有遗留的行 */
 .trace .worker { margin: 4px 0; border: 1px dashed var(--line); border-radius: 7px; background: #fafaf7 }
 .trace .worker summary { padding: 4px 8px; font-weight: 600; color: var(--sub) }
 .trace .worker .steps { padding: 2px 10px 6px; border-top: 1px dashed var(--line) }

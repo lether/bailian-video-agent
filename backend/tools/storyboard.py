@@ -10,7 +10,7 @@ from ..harness import canon
 from ..media import ffmpeg
 from ..models import Asset, Script, Shot, Storyboard, jdump, jload
 from . import registry
-from .generation import with_voice_note
+from .generation import strip_voice_note, with_voice_note
 
 # 分镜 prompt 就是提交给视频模型的生成提示词：指令式/参数式写法硬拦截，逼 LLM 按公式改写
 _INSTRUCTION_RE = re.compile(r"(生成|制作|帮我|请|给我).{0,20}(视频|短片|片子)|视频\s*\d+\s*s|\d+\s*s\s*视频")
@@ -156,27 +156,40 @@ async def storyboard_create(ctx, args):
     for s in shots:   # 续写后按整份分镜重算（含此前批次）
         p = jload(s.params_json)
         est_total += config.estimate_video_cost_cents(p["model"], p["duration"], p["resolution"])
-    out = {"storyboard_id": sb.id, "version": sb.version, "status": sb.status,
-           "shots": [_shot_brief(s) for s in shots],
-           "est_total_cents": est_total,
-           "note": "每条提示词已可直接用于生成（一条分镜 = 一次生成，末尾的「音色参考」句由系统按角色音色绑定写入）；分镜为草稿，向用户展示并确认后（storyboard_confirm）才能执行生成。"
-                   "shots 为摘要（提示词只留开头），全文已落库，用 storyboard_get 查看。"}
-    warn = _coverage_note(ctx, shots)
+    out = {"storyboard_id": sb.id, "version": sb.version, "status": sb.status}
+    # 确定性检测（分批未写完 / 场景锚点图漏绑 / 音色落空）随自检修订轮一并下达（workers._CRITIQUE_RULES）；
+    # warning 放在结果前部：长批次的结果超长被截断时，模型仍读得到
+    warn = "\n".join(n for n in [_coverage_note(ctx, shots), *_binding_notes(ctx, shots, anchors)] if n)
     if warn:
-        out["warning"] = warn   # 随自检修订轮一并下达（workers._CRITIQUE_RULES）
+        out["warning"] = warn
+    out.update({
+        "anchors": list(anchors),
+        "shots": [_shot_brief(s) for s in shots],
+        "est_total_cents": est_total,
+        "note": "每条提示词已可直接用于生成（一条分镜 = 一次生成，末尾的「音色参考」句由系统按角色音色绑定写入）；分镜为草稿，向用户展示并确认后（storyboard_confirm）才能执行生成。"
+                "shots 为摘要（提示词只留开头），全文已落库，用 storyboard_get 查看。"})
     return out
 
 
 async def storyboard_update(ctx, args):
-    """局部改稿：复制当前版本为新版本，仅更新指定镜头，产物选择保留；remove 删除镜头（组织生成时合并分镜条用）。"""
+    """局部改稿：复制当前版本为新版本，仅更新指定镜头，产物选择保留；remove 删除镜头（组织生成时合并分镜条用）；
+    anchors 整体重设全片设定图（落库后发现场景锚点图漏绑时补绑）。"""
     old = ctx.db.get(Storyboard, args["storyboard_id"])
     if old is None or old.project_id != ctx.project.id:
         return {"error": f"分镜不存在: {args['storyboard_id']}"}
     old_shots = ctx.db.scalars(select(Shot).where(Shot.storyboard_id == old.id).order_by(Shot.idx)).all()
-    anchors = jload(old.spec_json).get("anchors") or []
+    spec = jload(old.spec_json)
+    old_anchors = spec.get("anchors") or []
+    # 全片设定图整体重设（不传则沿用）：人物定妆照 + 场景锚点图 + 关键道具图——落库后才发现场景图漏绑时用它补绑
+    anchors = (old_anchors if args.get("anchors") is None
+               else list(dict.fromkeys(args["anchors"] or [])))
+    for aid in anchors:
+        a = ctx.db.get(Asset, aid)
+        if a is None or a.project_id != ctx.project.id or a.kind != "image":
+            return {"error": f"设定参考图不存在或不是本项目图片素材: {aid}"}
     updates = {u["idx"]: u for u in (args.get("shots") or [])}
-    if not updates and not args.get("remove"):
-        return {"error": "没有要改的镜头：请在 shots 里给出要修改的 idx，或用 remove 删除镜头"}
+    if not updates and not args.get("remove") and list(anchors) == list(old_anchors):
+        return {"error": "没有要改的镜头：请在 shots 里给出要修改的 idx，用 remove 删除镜头，或用 anchors 重设全片设定图"}
     # 删除镜头：把几条并成一条（连续镜头组织进同一次生成）时，改写保留的那条并删掉被并入的；
     # idx 按当前版本填，新版本里删除后自动重排
     remove = {x for x in (args.get("remove") or []) if isinstance(x, int)}
@@ -194,8 +207,9 @@ async def storyboard_update(ctx, args):
         err = _audio_refs_error(ctx, u.get("audio_refs") or [], f"镜{u['idx']} ")
         if err:
             return err
+    spec["anchors"] = anchors
     sb = Storyboard(project_id=ctx.project.id, version=old.version + 1,
-                    spec_json=old.spec_json, status="draft")
+                    spec_json=jdump(spec), status="draft")
     ctx.db.add(sb)
     ctx.db.flush()
     for n, s in enumerate(kept):
@@ -212,10 +226,13 @@ async def storyboard_update(ctx, args):
         # 改了提示词或逐镜音频引用：音色参考句按当前绑定重写（编号跟着音频数组走）；未改动的镜头原样保留
         prompt = (with_voice_note(ctx.project, u.get("prompt") or s.prompt, arefs)
                   if (u.get("prompt") or "audio_refs" in u) else s.prompt)
+        # 沿用的 refs 里先摘掉旧 anchors 再并入新 anchors（显式参考保留）：设定图整体重设后，被移出的不再绑在镜头上
+        refs = ((u.get("refs") or []) if "refs" in u
+                else [r for r in jload(s.refs_json, []) if r not in old_anchors])
         ns = Shot(
             storyboard_id=sb.id, idx=n,
             prompt=prompt,
-            refs_json=jdump(list(dict.fromkeys(list(u.get("refs", jload(s.refs_json, []))) + anchors))),
+            refs_json=jdump(list(dict.fromkeys(list(refs) + anchors))),
             audio_refs_json=jdump(arefs),
             params_json=jdump(params),
             # 未改动的镜头保留已选产物，改稿只重生成受影响镜头
@@ -226,11 +243,22 @@ async def storyboard_update(ctx, args):
         ctx.db.add(ns)
     ctx.db.flush()
     shots = ctx.db.scalars(select(Shot).where(Shot.storyboard_id == sb.id).order_by(Shot.idx)).all()
-    return {"storyboard_id": sb.id, "version": sb.version,
-            "shots": [_shot_brief(s) for s in shots],
-            **({"removed": len(remove)} if remove else {}),
-            "note": "新版本为草稿；未改动镜头已保留产物，确认后只需生成改动镜头。"
-                    "shots 为摘要（提示词只留开头），全文用 storyboard_get 查看。"}
+    out = {"storyboard_id": sb.id, "version": sb.version, "anchors": list(anchors)}
+    # 确定性检测同创建（分批未写完 / 场景锚点图漏绑 / 音色落空），按新版本整份重算：自检后只改稿没有续写时，
+    # 系统检测仍是「尚未写完」。warning 放在结果前部（长分镜的结果超长被截断时模型仍读得到）；
+    # 随自检修订轮一并下达（workers._CRITIQUE_RULES）
+    warn = "\n".join(n for n in [_coverage_note(ctx, shots), *_binding_notes(ctx, shots, anchors)] if n)
+    if warn:
+        out["warning"] = warn
+    out.update({
+        "shots": [_shot_brief(s) for s in shots],
+        **({"removed": len(remove)} if remove else {}),
+        "note": "新版本为草稿；未改动镜头已保留产物，确认后只需生成改动镜头。"
+                "shots 为摘要（提示词只留开头），全文用 storyboard_get 查看。"})
+    if list(anchors) != list(old_anchors):
+        out["note"] = (f"anchors 已重设为 {len(anchors)} 张设定图，每条分镜的参考素材按新 anchors 重新绑定："
+                       "之后生成的镜头生效，已生成的镜头保留原产物，是否重做由用户决定。") + out["note"]
+    return out
 
 
 async def select_shot_asset(ctx, args):
@@ -352,6 +380,56 @@ def _coverage_note(ctx, shots) -> str:
             f"请继续用 storyboard_create(append_to=\"{shots[0].storyboard_id}\") 续写后续镜头，覆盖全部剧本镜头后再交接。")
 
 
+def _binding_notes(ctx, shots, anchors) -> list[str]:
+    """设定图与音色的绑定检测（确定性检查，随自检修订轮下达）：
+    ① 场景锚点图漏绑：项目里打了「场景」标签的图片不在 anchors 里——引用素材只剩人物图的常见原因；
+    ② 音色落空：分镜覆盖的剧本镜头里有已绑定音色的角色说话，提示词正文里却没有出现这个角色名
+      （系统只给正文里出现角色名的分镜写「音色参考」并附带声音样本，用代称就没有这一句）；
+    ③ 音色样本被挂进逐镜 audio_refs：角色固定音色由系统按绑定自动附带，逐镜 audio_refs 只放台词复刻、音效与 BGM。"""
+    out: list[str] = []
+    bound = set(anchors or [])
+    missing = [a for a in ctx.db.scalars(select(Asset).where(
+        Asset.project_id == ctx.project.id, Asset.kind == "image").order_by(Asset.created_at)).all()
+        if a.id not in bound and not jload(a.meta_json).get("tone_card")
+        and any("场景" in str(t) for t in jload(a.tags_json, []))]
+    if missing:
+        picks = "；".join(f"{a.id} {str(a.description or '')[:12]}" for a in missing[:3])
+        out.append(f"场景锚点图未绑：项目里有 {len(missing)} 张场景图不在 anchors 里（{picks}"
+                   f"{'…' if len(missing) > 3 else ''}）；引用素材不能只有人物图，"
+                   "请用 storyboard_update 传 anchors 整体重设（现有 anchors 加上这些场景图）。")
+    voices = jload(ctx.project.voices_json) or {}
+    if not voices:
+        return out
+    script = ctx.db.scalars(select(Script).where(Script.project_id == ctx.project.id)
+                            .order_by(Script.created_at.desc()).limit(1)).first()
+    beats = ((jload(script.content_json) or {}).get("beats") or []) if script is not None else []
+    lost = []
+    for sh in shots:
+        b0, b1 = _beat_span(sh)
+        if b0 is None:
+            continue
+        body = strip_voice_note(sh.prompt)
+        speakers = set()
+        for b in beats[b0:b1 + 1]:
+            spk = str(b.get("speaker") or "").strip()
+            if spk and b.get("dialogue_or_narration") and spk in voices and spk not in body:
+                speakers.add(spk)
+        if speakers:
+            lost.append(f"分镜 {sh.idx}（{'、'.join(sorted(speakers))}）")
+    if lost:
+        out.append(f"音色落空：{len(lost)} 条分镜覆盖的剧本镜头里有已绑定音色的角色说话，但提示词正文里没有出现这个角色名"
+                   f"（{'；'.join(lost[:5])}{'…' if len(lost) > 5 else ''}）；"
+                   "系统只给正文里出现角色名（与绑定名逐字一致）的分镜写「音色参考」并附带声音样本，"
+                   "请改稿时用角色名称呼说话人。")
+    sample_ids = {v for v in voices.values() if v}
+    hung = [f"分镜 {sh.idx}" for sh in shots
+            if any(aid in sample_ids for aid in jload(sh.audio_refs_json, []))]
+    if hung:
+        out.append(f"音色样本被挂进了逐镜 audio_refs（{'、'.join(hung[:5])}{'…' if len(hung) > 5 else ''}）："
+                   "角色固定音色由系统按绑定自动附带，不用逐镜挂；逐镜 audio_refs 只放台词复刻、音效与 BGM。")
+    return out
+
+
 registry.register(
     "storyboard_create",
     "把创作需求拆解为结构化分镜脚本（草稿）。一条分镜 = 一次 HappyWan 生成（一段连续视频）："
@@ -362,16 +440,17 @@ registry.register(
     "单镜条按 HappyWan 官方公式写成一段（主体+场景+动作或事件+参考素材如有，按需补美学/风格化与景别运镜），"
     "多镜条按【主体】【动作事件】【镜头控制】【声音】四要素分段、条内按剧本镜头逐个写（镜号与时间段/景别运镜/动作声音/换镜方式）；"
     "不是生成指令，不含时长核算算式；另含时长/分辨率/模式/参考素材；引用素材在 prompt 里一律带 @（@图N / @视频N / @音频N，不写不带 @ 的「图1」）。"
-    "角色已绑定音色时，系统落库时自动在提示词末尾写入「音色参考」句，不用自己写。"
+    "角色已绑定音色时，系统落库时自动在提示词末尾写入「音色参考」句（只给正文里出现该角色名的条写），不用自己写。"
     "style/characters 为全局连续性块（逐字注入每镜提示词，防身份/风格漂移，每镜不重复外观）；"
-    "anchors 为定妆图/场景图（自动绑定每镜参考）。镜头多时分批落库：首批本工具，后续批次传 append_to 续写。",
+    "anchors 为全片设定图：人物定妆照 + 场景锚点图 + 关键道具图都要填（不只人物图；自动绑定每镜参考，漏绑时用 storyboard_update 传 anchors 补绑）。镜头多时分批落库：首批本工具，后续批次传 append_to 续写。",
     {"type": "object", "properties": {
         "title": {"type": "string"},
         "append_to": {"type": "string", "description": "续写：传入本草稿分镜的 storyboard_id，新镜头追加到其后（长视频分批落库用）"},
         "style": {"type": "string", "description": "全局风格/光线/色调，全片只声明一次"},
         "characters": {"type": "string", "description": "角色外观设定逐字块（发型/服装/体型），每镜原文复用"},
         "anchors": {"type": "array", "items": {"type": "string"},
-                    "description": "角色定妆照/场景锚点图 asset_id（从本项目图片素材填，见快照 assets）；"
+                    "description": "全片设定图 asset_id：人物定妆照 + 场景锚点图 + 关键道具图都要填，不只人物图"
+                                   "（从本项目图片素材填，见快照 assets；色调卡不用绑）；"
                                    "系统自动绑定每镜 refs，生成时自动升级 r2v 参考模式"},
         "total_duration": {"type": "integer"},
         "shots": {"type": "array", "items": {"type": "object", "properties": {
@@ -401,11 +480,15 @@ registry.register(
     "storyboard_update",
     "局部改稿：基于现有分镜出新版本，只更新指定 idx 的镜头（提示词/时长/参考/覆盖的剧本镜头区间），其余保留产物；"
     "remove 删除镜头——把几条并成一条（连续镜头组织进同一次生成）时：改写保留的那条，再把被并入的 idx 放进 remove，新版本里 idx 自动重排。"
+    "anchors 整体重设全片设定图（人物定妆照 + 场景锚点图 + 关键道具图；漏绑场景锚点图时用它补绑，不传则沿用）。"
     "提示词末尾的「音色参考」句由系统按角色音色绑定重写，改稿时带回或删掉都可以。",
     {"type": "object", "properties": {
         "storyboard_id": {"type": "string"},
         "remove": {"type": "array", "items": {"type": "integer"},
                    "description": "要删除的镜头 idx（按当前版本填；删除后新版本里 idx 自动重排）"},
+        "anchors": {"type": "array", "items": {"type": "string"},
+                    "description": "整体重设全片设定图（人物定妆照 + 场景锚点图 + 关键道具图的 asset_id；色调卡不用绑）："
+                                   "传入后每条分镜的参考素材按新 anchors 重新绑定；不传则沿用现有 anchors"},
         "shots": {"type": "array", "items": {"type": "object", "properties": {
             "idx": {"type": "integer"},
             "prompt": {"type": "string", "description": "改稿后的生成提示词（可直接提交视频模型，非生成指令、不含核算算式）"},

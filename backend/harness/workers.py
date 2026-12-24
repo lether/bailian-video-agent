@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 
 from sqlalchemy import select
 
@@ -64,15 +65,20 @@ WORKERS: dict[str, dict] = {
                   "机位行四段全中文——shot_size 景别（远景/全景/中全景/中景/近景/特写/大特写）/ angle 角度（平视/仰角/俯角/鸟瞰）/ "
                   "shot_function 叙事功能（建立镜头/插入镜头/过肩/反应镜头，可空）/ camera_move 运镜（固定/推近/拉远/左摇/右摇/跟移/手持/环绕/升降…，术语查 camera-hints 词库）；"
                   "scene 写地点名（分场依据，同场各镜相同，时间光线写进画面）；"
-                  "action=画面：制作级详细画面描述——机位高度/距离/运动速度、光线方向与色温、环境材质细节，量化到厘米/秒级，"
-                  "只写看得见的动作与细节，不写情绪与抒情；"
+                  "action=画面：制作级详细画面描述，每镜四层写全——①机位与空间关系（机位高度/距离/运动速度、人物在画面里的位置与朝向、前后景层次）、"
+                  "②环境与光线（光源方向与色温、环境与道具的材质细节、时间或天气留下的痕迹）、"
+                  "③动作链（起—过程—结果：身体怎么动、速度与幅度、与道具和环境的接触，量化到厘米/秒级）、④表情与反应；"
+                  "每镜画面 80–150 字，只写看得见的动作与细节，不写情绪与抒情；"
                   "声音：ambience=[环境] 环境底噪、sfx=[音效] 音效，没有就留空；"
                   "台词不单独成段，写进画面里人物开口的那个动作节点上：动作写到哪一步开口，就在哪一行之后另起一行写"
                   "「角色名（语气）：台词」（整句台词独占一行），读的人看得出这句话是什么时候说的；"
                   "再把这句台词填进 speaker/emotion/dialogue_or_narration（与画面里那一行逐字一致；"
                   "旁白 speaker 填「旁白」，内心独白 emotion 标「内心」），没有台词就留空；"
                   "场末转场 transition；剧本只写戏，不写来源章节等出处标注。"
-                  "每镜 3-5 秒（最长 6 秒），一镜只做一件事——一个动作或一句台词；"
+                  "每镜时长由内容决定，不设固定秒数：画面里的动作与台词实际需要多久，duration_sec 就填多久（台词约 4.5 字/秒），"
+                  "几秒的短镜和十几秒的长镜都可以，不为凑镜数把一段连贯的动作切碎，也不靠拉长时长空等；"
+                  f"单镜最长不超过 {config.max_video_duration()} 秒（一次视频生成的上限）；"
+                  "一镜围绕一个叙事目的（一段连续动作或一次开口），最多一句台词、一个说话人，对话来回拆成多镜；"
                   "一场多镜（至少 3 镜，不是一场只有一句话；一场多长由戏决定，不为对齐生成时长凑时长、压时长或拆场）；"
                   "写剧本不是写小说：只写看得见的画面和听得见的声音，不写抒情句、比喻和心理描写；"
                   "每场先过场景四问：谁驱动、矛盾是什么、价值有什么变化、多长，没有冲突与变化的场合并或删除；"
@@ -86,7 +92,7 @@ WORKERS: dict[str, dict] = {
         "tools": ["script_create", "script_update", "pipeline_get", "asset_list", "load_skill"],
         "skills": ["screenwriting-craft"],
         "model": "reasoning_strong",
-        "max_steps": 16,     # 长剧本分批落库（每批 ≤30 镜：20 分钟约 10 批）后再走一轮自检修订，8 步不够
+        "max_steps": 16,     # 长剧本分批落库（每批 ≤20 镜：画面写足后单批输出更长，再大批会被截断）后再走一轮自检修订，8 步不够
     },
     "asset-manager": {
         "title": "资产管理员（S3 全片色调卡/角色设定图/场景锚点 + 角色卡）",
@@ -101,8 +107,9 @@ WORKERS: dict[str, dict] = {
                   "③ 场景锚点图：必须等色调卡归档后才能提交——工具返回 waiting_tone_card 表示色调卡还在生成，"
                   "此时立即结束交接，系统会在色调卡归档后再派你续产；场景图提示词只写地点、时间与光线氛围，"
                   "不传 sheet、不传 tone_card，系统自动挂上色调卡作参考并注入色调说明，不用自己找它的 asset_id。"
-                  "产物归档后 asset_tag 打角色卡标签"
-                  "（tags 含『角色』，description 逐字复制角色设定；色调卡 tags 含『色调卡』）。"
+                  "产物归档后 asset_tag 打标签"
+                  "（角色设定图 tags 含『角色』，description 逐字复制角色设定；场景锚点图 tags 含『场景』，description 写场景地点名；"
+                  "道具图 tags 含『道具』；色调卡 tags 含『色调卡』）。"
                   "异步任务提交后查一次进度即可结束交接。"
                   "每步只调用一个工具：一轮里并行发多个调用时只有第一个会执行，其余会被顺延，请下一步逐个重发。"
                   "角色参考语音由系统在交接时按剧本 manifest 自动生成并绑定，你不用调用 voice_design。",
@@ -117,7 +124,8 @@ WORKERS: dict[str, dict] = {
         "system": "你是提示词师 Worker，负责据剧本设计镜头并组织生成：一条分镜就是一次 HappyWan 生成（一段连续视频），"
                   "条内每个镜头的景别、运镜、切镜与接缝由你定，再按 HappyWan 标准一次写成可直接生成的分镜提示词。两种入口：①剧本转分镜（主路径）：据剧本镜头切镜；"
                   "②小说转分镜（直达接力）：小说已经故事/剧本 Worker 改编为剧本，切镜时对照 canon 小说章节核对主线覆盖，漏名场面即交接补拍。"
-                  "剧本是切镜的依据：剧本的每一镜（beat，3-5 秒）是成片里的一个镜头——一镜一件事；画面里含多个动作节拍时可在条内再拆成两个镜头，"
+                  "剧本是切镜的依据：剧本的每一镜（beat）是一段连续的戏，时长由内容决定（几秒到十几秒不等）；"
+                  "一个动作节拍的剧本镜就是条内一个镜头，画面里含多个动作节拍时在条内按节拍拆成多个镜头，"
                   "节奏拖沓时可合并或调时长。剧本每镜的机位行（shot_size 景别/angle 角度/shot_function 叙事功能/camera_move 运镜，全中文）"
                   "是镜头设计的默认方案：默认采纳并细化成 HappyWan 运镜写法，确有不妥才调整并在交接摘要说明；"
                   "画面（action）与声音（台词 speaker/emotion/dialogue_or_narration、环境 ambience、音效 sfx）"
@@ -141,11 +149,15 @@ WORKERS: dict[str, dict] = {
                   "每条定稿前套用已注入上下文的 happywan-prompt-recipes（官方写法模式库）："
                   "有参考素材的镜头先写素材绑定句（引用一律带 @：@图N/@视频N/@音频N + 对象 + 采用属性 + 排除项，不写不带 @ 的「图1/图片1」）；运镜、光影、情绪表演按官方写法落到可见细节；"
                   "声音按官方特殊字符书写——台词用「」且说话人与语气写在前、音效用{ }、语气与非语言发声用< >，不要字幕写「无字幕」；"
-                  "style/characters 逐字复用 canon 身份锁、不在每镜重复外观；anchors 绑定设定图"
+                  "style/characters 逐字复用 canon 身份锁、不在每镜重复外观；anchors 绑定全片设定图且不只绑人物——人物定妆照、场景锚点图与关键道具图都要填进去"
+                  "（有场景图的条在提示词里写清场景参考@图N 对应哪个场景），漏绑时用 storyboard_update 传 anchors 整体重设补绑；"
                   "（全片色调卡除外：它的色调说明由系统逐镜注入提示词，不进 anchors）；"
-                  "角色固定音色（快照 voices）由系统写进提示词：哪条提示词里出现了已绑定音色的角色名，系统落库时就会在这条提示词末尾追加"
-                  "「[声音参考] 某某的说话音色参考@音频N，只借用音色…」并在生成时带上该角色的声音样本（改稿时这一句按当前绑定重新生成，带回旧句或删掉都可以）。"
-                  "你照常写说话人名字与台词原话，不要自己为固定音色写 @音频N；只有逐镜 audio_refs（台词复刻/音效/BGM）才按数组顺序在提示词里写 @音频N。"
+                  "角色固定音色（快照 voices）由系统写进提示词：说话的角色要用角色名称呼，且与快照 voices 里绑定的角色名逐字一致——"
+                  "哪条提示词正文里出现了已绑定音色的角色名，系统落库时就会在这条提示词末尾追加"
+                  "「[声音参考] 某某的说话音色参考@音频N，只借用音色…」并在生成时带上该角色的声音样本（改稿时这一句由系统按当前绑定重写，提示词里带回或省略它都可以）。"
+                  "你照常写说话人名字与台词原话：正文里没有这个名字，就不会有音色参考句、也不会附带样本；"
+                  "不要自己为固定音色写 @音频N，也不要把角色的音色样本挂进逐镜 audio_refs；"
+                  "只有逐镜 audio_refs（台词复刻/音效/BGM）才按数组顺序在提示词里写 @音频N。"
                   "镜头多时分批落库（每批不超过 20 镜）：首批 storyboard_create，后续传 append_to 续写到同一草稿；"
                   "剧本镜头全部覆盖后向用户展示并交接（确认由 Supervisor 负责）。",
         "tools": ["storyboard_create", "storyboard_update", "storyboard_get",
@@ -251,36 +263,51 @@ STORY_CRITIQUE_PROMPT = (
     "全部达标：直接输出交接摘要。只允许这一轮修订，不要循环自检。"
 )
 SCRIPT_CRITIQUE_PROMPT = (
-    "[自检修订轮] 剧本草稿已落库。现在对照 screenwriting-craft 的自检清单逐条检查刚产出的剧本："
-    "剧本密度（平均每镜≤6秒、一场至少3镜、一镜最多一句台词一个说话人，没有一场只有一镜一句话的空场；一场多长由戏决定，不按生成时长拆场）/"
-    "格式是否制作台本四行（标题行/机位行四段中文：景别/角度/叙事功能/运镜，术语来自 camera-hints 词库；"
+    "[自检修订轮] 剧本草稿已落库。按 screenwriting-craft 文末「自检流程」五步走：通读 → 对单 → 修订 → 复核 → 交接；对单按四组检查表逐项过。"
+    "A 丰满度与结构：剧本丰满度——每镜画面写足制作级细节：机位与空间关系/环境与光线/动作链/表情与反应四层齐，常规 80–150 字，没有一镜一句话的梗概镜；"
+    "每镜时长由内容决定、与内容相称——不设固定秒数，不为凑镜数切碎、不靠拉长时长空等；"
+    "一场至少3镜、一镜最多一句台词一个说话人，没有一场只有一镜一句话的空场；一场多长由戏决定，不按生成时长拆场/"
+    "每场是否有冲突与价值变化（场景四问：谁驱动、矛盾是什么、价值怎么变、多长；没有冲突与变化的场合并或删除）/"
+    "每 30 秒是否有冲突/转折、最后一镜是否有具体强钩子、情绪曲线是否有起伏/"
+    "B 格式与画面：格式是否制作台本四行（标题行/机位行四段中文：景别/角度/叙事功能/运镜，术语来自 camera-hints 词库；"
     "画面是制作级详细描述：机位/光线/环境细节量化到厘米/秒级；声音分环境与音效两段）/"
     "是否写成了小说（抒情句、比喻、心理描写代替画面动作的，改成看得见的动作与细节；用对白交代剧情的改成动作或删掉）/"
-    "每场是否有冲突与价值变化（场景四问：谁驱动、矛盾是什么、价值怎么变、多长；没有冲突与变化的场合并或删除）/"
-    "台词是否写进画面（每句台词在画面里另起一行「角色名（语气）：台词」，位置就在人物开口的动作节点上，读得出什么时候开口；"
+    "C 台词与身份锁：台词是否写进画面（每句台词在画面里另起一行「角色名（语气）：台词」，位置就在人物开口的动作节点上，读得出什么时候开口；"
     "speaker/emotion/dialogue_or_narration 与画面里那一行一致）/声音是否写全（有环境底噪的镜填了 ambience、有音效的镜填了 sfx）/"
     "单句台词≤15字/动作优先于台词/冲突密度与情绪曲线起伏/"
-    "manifest 与 canon 逐字一致/扩写时未涉及镜头是否逐字保留/无 AI 味表达（不由得/顿时/心中暗道）/无来源章节等出处标注（剧本只写戏）。"
+    "manifest 与 canon 逐字一致/无 AI 味表达（不由得/顿时/心中暗道）/无来源章节等出处标注（剧本只写戏，不写「来源第一章」之类）；"
+    "D 改稿纪律（扩写/改稿时）：未涉及镜头是否逐字保留。"
     "长剧本若还有未写的批次，先续写完再修订。"
     "有硬伤：用 script_update 修订一次——只涉及部分位置用 mode=patch（idx/remove/beats，只重写涉及的镜），"
     "整体重写才用 mode=replace（传全部镜头，未改动的逐字保留）；"
-    "全部达标：直接输出交接摘要。只允许这一轮修订，不要循环自检。"
+    "全部达标就不改。修订后读工具结果：[系统检测] 是否清零、镜数与镜头总时长是否仍与用户要求对齐；"
+    "本轮已修订过仍有问题的记入遗留，不再循环修订。"
+    "最后输出交接摘要，末尾单独一行写「自检结论：A/B/C/D 共 N 项，通过 X 项；已修订 …；遗留：无」，"
+    "一次通过写「自检结论：全部通过，未修订」。只允许这一轮修订，不要循环自检。"
 )
 STORYBOARD_CRITIQUE_PROMPT = (
-    "[自检修订轮] 分镜提示词已落库。现在对照 wan-video-prompting 的落库自检清单，以及 happywan-prompt-recipes 的"
-    "通用写法规则与常见问题 12 条（表情动作幅度、台词密度与语速、风格混杂、跨镜服装道具不一致、空间方位、动作衔接、群像难区分），"
-    "逐条检查刚产出的提示词："
-    "每条是否可直接提交视频模型（一镜条公式完整/多镜条四要素分段且逐镜写清/每个镜头一条运镜且有起落幅）/动作因果链与高难度动作是否降级/"
+    "[自检修订轮] 分镜提示词已落库。按 wan-video-prompting 文末「自检流程」五步走：通读 → 对单 → 修订 → 复核 → 交接；对照 wan-video-prompting 与 happywan-prompt-recipes 的"
+    "通用写法规则与常见问题 12 条（表情动作幅度、台词密度与语速、风格混杂、跨镜服装道具不一致、空间方位、动作衔接、群像难区分）；"
+    "对单按五组检查表逐项过："
+    "A 组织与覆盖：每条是否可直接提交视频模型（一镜条公式完整/多镜条四要素分段且条内逐镜写清镜号与时间段）/"
     f"连续的剧本镜头是否尽量组织进了同一次生成（单条尽量接近 {config.max_video_duration()} 秒上限，不是一个剧本镜头一条；只有要单独重做、单独换参考或首尾帧咬合的才单独成条）/"
-    "beat_idx 与 beat_idx_end 是否覆盖全部剧本镜头/"
-    "台词按约4.5字/秒是否装得进时长（核算只在交接摘要）/身份锁逐字不复述外观、参考素材绑定三态（沿用/调整/排除）简洁、"
-    "有参考素材的镜头是否写了素材绑定句、引用是否一律带 @（没有不带 @ 的「图1/图片1」）/排除项写清排除什么与保留什么/"
-    "美学与风格是否落到可见特征（光源光线、色彩、构图氛围），不堆空泛画质词/"
+    "beat_idx 与 beat_idx_end 是否覆盖全部剧本镜头/景别运镜与镜头内容类型是否匹配、相邻镜接缝状态是否连续（位置/视线/持物/道具）/"
+    "引用素材是否不只有人物图：项目里的人物定妆照、场景锚点图与关键道具图是否都绑进了 anchors，有场景图的条是否写清了场景参考@图N 对应哪个场景/"
+    "B 提示词写法：动作因果链与高难度动作是否降级/每个镜头一条运镜且有起落幅/美学与风格是否落到可见特征（光源光线、色彩、构图氛围），不堆空泛画质词/"
+    "正文时点不超本条 duration、规格与核算算式没有混进提示词/"
+    "C 声音与台词：台词按约4.5字/秒是否装得进时长（核算只在交接摘要）/说话人的角色名是否写进了提示词正文——"
+    "与快照 voices 里绑定的角色名逐字一致：正文里有这个名字，系统才会在提示词末尾写入「[声音参考] …」并附带 TA 的声音样本，"
+    "正文里没有这个名字就没有音色参考、也不会附带样本；没有把角色的音色样本挂进逐镜 audio_refs/"
     "声音写法是否规范：台词用「」且说话人与语气在前、音效用{ }，无字幕等排除项明确/"
-    "景别运镜与镜头内容类型匹配、相邻镜接缝状态连续（位置/视线/持物/道具）/规格与核算算式没有混进提示词。"
-    "工具结果带 warning（分批未写完）时先用 storyboard_create(append_to=…) 续写覆盖全部剧本镜头再自检。"
+    "D 素材绑定与身份锁：身份锁逐字不复述外观、参考素材绑定三态（沿用/调整/排除）简洁、"
+    "有参考素材的镜头是否写了素材绑定句、引用是否一律带 @（没有不带 @ 的「图1/图片1」）/排除项写清排除什么与保留什么/"
+    "E 改稿纪律：按审查意见或用户要求改稿时，修改是否落实到对应镜头的提示词、未涉及镜头是否逐字保留。"
+    "工具结果带 warning（分批未写完）时先用 storyboard_create(append_to=…) 续写覆盖全部剧本镜头再自检；"
+    "系统检测到设定图漏绑（场景锚点图不在 anchors 里）时，用 storyboard_update 传 anchors 整体重设补绑。"
     "有硬伤：用 storyboard_update 修订一次（只改有问题的镜头，未涉及的逐字保留；要把几条并成一条时，改写保留的那条，再把被并入的镜头 idx 放进 remove）；"
-    "全部达标：直接输出交接摘要（附总镜数与总预估）。只允许这一轮修订，不要循环自检。"
+    "修订后读工具结果：[系统检测] 是否清零；本轮已修订过仍有问题的记入遗留，不再循环修订。"
+    "最后直接输出交接摘要（附总镜数与总预估），末尾单独一行写「自检结论：A/B/C/D/E 共 N 项，通过 X 项；已修订 …；遗留：无」，一次通过写「自检结论：全部通过，未修订」。"
+    "只允许这一轮修订，不要循环自检。"
 )
 
 # 角色 → (触发自检的工具, 产物 ID 键, 自检提示词)
@@ -289,6 +316,73 @@ _CRITIQUE_RULES = {
     "screenwriter": (("script_create", "script_update"), "script_id", SCRIPT_CRITIQUE_PROMPT),
     "storyboarder": (("storyboard_create", "storyboard_update"), "storyboard_id", STORYBOARD_CRITIQUE_PROMPT),
 }
+
+# 交接摘要末尾要写「自检结论」的角色（Skill 文末「自检流程」第 5 步）；故事 Worker 的自检轮不要求结论行
+SELFCHECK_ROLES = ("screenwriter", "storyboarder")
+_SELFCHECK_RE = re.compile(r"自检结论[：:\s]*(.+)")
+
+
+def extract_selfcheck(text: str) -> str:
+    """从交接摘要里取出「自检结论：…」这一行的结论本身（整行引用符一并去掉）；没写返回空串。"""
+    m = _SELFCHECK_RE.search(str(text or ""))
+    return m.group(1).strip().strip("「」\"' ")[:300] if m else ""
+
+
+def _selfcheck_facts(role: str, messages: list[dict]) -> dict:
+    """自检修订轮的事实（从 messages 推导，不采信模型自述）：自检之后是否又有草稿落库（修订或续写）、
+    最后一次落库的工具结果里系统检测（warning）是否清零。没走过自检修订轮返回空字典。"""
+    rule = _CRITIQUE_RULES.get(role)
+    if not rule:
+        return {}
+    names = {tc["id"]: (tc.get("function") or {}).get("name")
+             for m in messages if m.get("role") == "assistant"
+             for tc in (m.get("tool_calls") or [])}
+    facts: dict = {}
+    for m in messages:
+        if m.get("role") == "user" and str(m.get("content", "")).startswith("[自检修订轮]"):
+            facts = {"revised": False, "warning": ""}   # 自检修订轮发生过，才有事实可言
+        elif facts and m.get("role") == "tool" and names.get(m.get("tool_call_id")) in rule[0]:
+            body = str(m.get("content", ""))
+            try:
+                r = json.loads(body)
+            except ValueError:
+                r = None   # 结果超长被截断时解析不出：只按开头判断成败
+            ok = (isinstance(r, dict) and bool(r.get(rule[1])) and not r.get("error")) if r is not None \
+                else not body.lstrip().startswith('{"error"')
+            if ok:
+                facts["revised"] = True
+                facts["warning"] = ((r.get("warning") or "") if isinstance(r, dict)
+                                    else _truncated_warning(body))
+    return facts
+
+
+def _truncated_warning(body: str) -> str:
+    """工具结果超长被截断、整段 JSON 解析不出时，从正文里取回 warning 字段（工具把 warning 放在结果前部）。"""
+    m = re.search(r'"warning":\s*"((?:[^"\\]|\\.)*)"', body)
+    if not m:
+        return ""
+    try:
+        return json.loads(f'"{m.group(1)}"')
+    except ValueError:
+        return ""
+
+
+# 快照素材：最近 15 个之外补齐全片设定图（扫描最近 N 张图片，最多补 M 张）
+SNAPSHOT_IMAGE_SCAN = 120
+SNAPSHOT_DESIGN_EXTRA = 45
+_DESIGN_TAG_MARKS = ("角色", "场景", "道具", "定妆照", "锚点", "色调卡", "设定图")
+# 描述兜底：标签没打上的定妆照，描述里仍写着「定妆照/定妆图」之类
+_DESIGN_DESC_MARKS = ("定妆照", "定妆图", "设定图", "场景锚点", "场景图", "道具图", "色调卡")
+
+
+def _is_design_asset(a: Asset) -> bool:
+    """全片设定图（人物定妆照/场景锚点图/道具图/色调卡）：按生成参数（角色设定图/色调卡）、资产标签或描述认定。"""
+    meta = jload(a.meta_json)
+    if meta.get("tone_card") or meta.get("sheet"):
+        return True
+    if any(k in str(t) for t in jload(a.tags_json, []) for k in _DESIGN_TAG_MARKS):
+        return True
+    return any(k in str(a.description or "") for k in _DESIGN_DESC_MARKS)
 
 
 def snapshot(db, project, full_story: bool = False) -> dict:
@@ -339,6 +433,13 @@ def snapshot(db, project, full_story: bool = False) -> dict:
         }
     assets = db.scalars(select(Asset).where(Asset.project_id == project.id)
                         .order_by(Asset.created_at.desc()).limit(15)).all()
+    # 最近 15 个之外补齐全片设定图：它们是全片参考基准（anchors 的来源），长项目里会被之后生成的
+    # 视频与语音样本挤出前 15——Worker 看不到场景锚点图就不会把它绑进 anchors
+    seen = {a.id for a in assets}
+    extra = [a for a in db.scalars(select(Asset).where(Asset.project_id == project.id, Asset.kind == "image")
+                                   .order_by(Asset.created_at.desc()).limit(SNAPSHOT_IMAGE_SCAN)).all()
+             if a.id not in seen and _is_design_asset(a)]
+    assets = assets + extra[:SNAPSHOT_DESIGN_EXTRA]
     out["assets"] = [{"asset_id": a.id, "kind": a.kind, "source": a.source,
                       "description": a.description[:80], "tags": jload(a.tags_json, [])} for a in assets]
     tasks = db.scalars(select(Task).where(Task.project_id == project.id,
@@ -493,6 +594,12 @@ async def run_worker(db, session, project, role: str, task: str,
                 resp["text"] = (resp["text"] or "") + (
                     "\n[系统提示] 以上内容因达到单次输出长度上限被截断，未写完，请拆小任务后重新派发续写。")
             out = {"role": role, "summary": resp["text"], "steps": steps}
+            if role in SELFCHECK_ROLES:
+                # 自检结论与事实随交接带出（worker_done 上屏、Supervisor 如实转达）：结论取自交接摘要，
+                # 是否修订过、修订后系统检测是否清零从 messages 推导，不采信模型自述；没走过自检修订轮不带
+                facts = _selfcheck_facts(role, messages)
+                if facts:
+                    out["selfcheck"] = {"conclusion": extract_selfcheck(resp["text"]), **facts}
             if role == "asset-manager":
                 # 角色参考语音随定妆照一并生成：剧本 manifest 里还没有音色绑定的角色，各设计一段声音样本并绑定
                 from ..tools import assets
@@ -505,7 +612,8 @@ async def run_worker(db, session, project, role: str, task: str,
                     out["voices_error"] = errors.error_text(e)
             out["artifacts"] = artifacts[-20:]
             events.emit(db, session.id, "worker_done", {
-                "role": role, "steps": steps, "summary": resp["text"][:300]})
+                "role": role, "steps": steps, "summary": resp["text"][:300],
+                **({"selfcheck": out["selfcheck"]} if out.get("selfcheck") else {})})
             return out
         calls = resp["tool_calls"]
         messages.append({
@@ -559,7 +667,7 @@ async def run_worker(db, session, project, role: str, task: str,
                 and not any(m.get("role") == "user"
                             and str(m.get("content", "")).startswith("[自检修订轮]")
                             for m in messages)):
-            # 工具层确定性检测到的问题（如剧本过稀）随自检一并下达：比静态清单更具体，模型不易忽略
+            # 工具层确定性检测到的问题（如画面过简、过薄场）随自检一并下达：比静态清单更具体，模型不易忽略
             messages.append({"role": "user", "content": rule[2]
                              + (f"\n\n[系统检测] {result['warning']}" if result.get("warning") else "")})
         failed = guardrails.call_failed(result)

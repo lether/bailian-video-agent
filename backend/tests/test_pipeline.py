@@ -190,6 +190,75 @@ async def test_storyboard_update_remove_reindexes(db, session, project):
     assert len(db.scalars(select(Storyboard).where(Storyboard.project_id == project.id)).all()) == n   # 报错不留半成品
 
 
+async def test_storyboard_update_anchors_and_binding_notes(db, session, project):
+    """全片设定图整体重设 + 绑定检测（确定性检查，随自检修订轮下达）：
+    ① 场景锚点图漏绑：打了「场景」标签的图片不在 anchors 里，创建/改稿结果都提示补绑（色调卡不算）；
+       storyboard_update 传 anchors 整体重设后每条分镜的参考素材跟着变——旧 anchors 摘得掉、显式参考保留、
+       未改动镜头保留产物，传回同一组 anchors 是空操作；
+    ② 音色落空：剧本镜头里有已绑定音色的角色说话，提示词正文却没有这个角色名；
+    ③ 音色样本被挂进逐镜 audio_refs。"""
+    bid = await _brief(db, session)
+    r = await registry.dispatch(db, session, _call("script_create", {
+        "brief_id": bid,
+        "beats": [{"idx": i, "scene": f"场{i}", "duration_sec": 4,
+                   "speaker": "林拾", "dialogue_or_narration": "爷爷。"} for i in range(3)],
+        "manifest": {"characters": ["林拾"], "scenes": ["窗台"], "props": []}}))
+    await registry.dispatch(db, session, _call("script_confirm", {"script_id": r["script_id"]}))
+    sheet = Asset(project_id=project.id, kind="image", source="generated", path="/tmp/sheet.png",
+                  tags_json=jdump(["角色", "定妆照"]), meta_json=jdump({"sheet": True}))
+    scene = Asset(project_id=project.id, kind="image", source="generated", path="/tmp/scene.png",
+                  tags_json=jdump(["场景", "锚点"]), description="废弃工厂")
+    extra = Asset(project_id=project.id, kind="image", source="upload", path="/tmp/ref.png")
+    tone = Asset(project_id=project.id, kind="image", source="generated", path="/tmp/tone.png",
+                 tags_json=jdump(["色调卡"]), meta_json=jdump({"tone_card": True}))
+    voice = Asset(project_id=project.id, kind="audio", source="upload", path="/tmp/lin.wav")
+    db.add_all([sheet, scene, extra, tone, voice])
+    db.flush()
+    project.voices_json = jdump({"林拾": voice.id})   # 绑定读的是样本 id：先落库才有
+    db.flush()
+    r = await registry.dispatch(db, session, _call("storyboard_create", {
+        "anchors": [sheet.id],
+        "shots": [
+            {"prompt": "【主体】窗台上的少年。【声音】少年低声说：「爷爷。」", "duration": 4, "beat_idx": 0,
+             "refs": [extra.id], "audio_refs": [voice.id]},
+            {"prompt": "林拾把搪瓷缸放回桌上，说：「爷爷。」", "duration": 8, "beat_idx": 1, "beat_idx_end": 2},
+        ]}))
+    sb_id = r["storyboard_id"]
+    assert r["anchors"] == [sheet.id]
+    assert r["shots"][0]["refs"] == [extra.id, sheet.id]
+    warn = r["warning"]
+    assert "场景锚点图未绑" in warn and scene.id in warn and tone.id not in warn   # ①
+    assert "音色落空" in warn and "分镜 0（林拾）" in warn                        # ② 正文用「少年」代称
+    assert "音色样本被挂进了逐镜 audio_refs" in warn and "分镜 0" in warn          # ③
+
+    clip = Asset(project_id=project.id, kind="video", source="generated", path="/tmp/clip.mp4")
+    db.add(clip)
+    db.flush()
+    s1 = db.get(Shot, r["shots"][1]["shot_id"])
+    s1.chosen_asset_id, s1.status = clip.id, "done"
+    db.flush()
+    ru = await registry.dispatch(db, session, _call("storyboard_update", {
+        "storyboard_id": sb_id, "anchors": [sheet.id, scene.id],
+        "shots": [{"idx": 0, "prompt": "【主体】窗台上的少年林拾。【声音】林拾低声说：「爷爷。」",
+                   "audio_refs": []}]}))
+    assert ru["version"] == 2 and ru["anchors"] == [sheet.id, scene.id]
+    assert "anchors 已重设为 2 张设定图" in ru["note"] and "warning" not in ru   # 三项检测全部清零
+    assert [s["refs"] for s in ru["shots"]] == [[extra.id, sheet.id, scene.id], [sheet.id, scene.id]]
+    assert ru["shots"][1]["chosen_asset_id"] == clip.id                            # 未改动镜头保留产物
+    ru2 = await registry.dispatch(db, session, _call("storyboard_update", {
+        "storyboard_id": ru["storyboard_id"], "anchors": [sheet.id]}))
+    assert [s["refs"] for s in ru2["shots"]] == [[extra.id, sheet.id], [sheet.id]]   # 旧 anchors 摘得掉，显式参考保留
+    assert "场景锚点图未绑" in ru2["warning"] and "音色" not in ru2["warning"]
+    noop = await registry.dispatch(db, session, _call("storyboard_update", {
+        "storyboard_id": ru2["storyboard_id"], "anchors": [sheet.id]}))
+    assert "没有要改" in noop["error"]                                             # 传回同一组 anchors 是空操作
+    bad = await registry.dispatch(db, session, _call("storyboard_update", {
+        "storyboard_id": ru2["storyboard_id"], "anchors": [voice.id]}))
+    assert "设定参考图" in bad["error"]
+    uprops = registry.openai_schemas(["storyboard_update"])[0]["function"]["parameters"]["properties"]
+    assert "anchors" in uprops
+
+
 # ---- 剪辑计划校验与 compose v2 ----
 
 async def _reviewed_shots(db, sb):
@@ -1390,33 +1459,49 @@ async def test_script_update_expansion(db, session, project):
     assert "error" in r                                        # 空镜拦截
 
 
-async def test_script_density_floor_and_patch(db, session, project):
-    """剧本密度下限：过稀剧本（长镜、一场一句话）在工具结果里确定性提示并给出修法；
-    patch 局部拆镜只重写指定位置，未涉及镜头逐字保留；拆到达标后不再提示。"""
+_RICH_ACTION = "摄影机架在人物正前方约两米、离地约一米四的高度，人物侧身站定，右手扶住门框，指节慢慢收紧。"   # 写足的画面（45 字）
+
+
+async def test_script_fullness_floor_and_patch(db, session, project):
+    """画面丰满度下限（用户裁定：每镜时长不设固定秒数，时长由内容决定）：过简剧本（一镜一句话的梗概稿）在工具结果里确定性提示并给出修法；
+    patch 局部改写只重写指定位置，未涉及镜头逐字保留且不被点名；写足后不再提示。"""
     bid = await _brief(db, session)
     # 用户实测的病态形态：480 秒写成 40 镜 × 12 秒，每镜只有一句话
     sparse = [{"idx": i, "scene": "内 夜 卧室", "action": f"动作{i}", "duration_sec": 12} for i in range(40)]
     r = await registry.dispatch(db, session, _call("script_create", {"brief_id": bid, "beats": sparse}))
-    assert "剧本过稀" in r["warning"] and "40 镜 / 480 秒" in r["warning"] and "12.0 秒/镜" in r["warning"]
+    assert "画面过简 40 镜" in r["warning"] and "镜0（12 秒，画面仅 3 字）" in r["warning"]
     assert "mode=patch" in r["warning"]                           # 提示里直接给出修法
     sid = r["script_id"]
-    # 第 3 镜（12 秒）拆成三镜 4 秒：idx 起替换 remove 镜，其余镜头不动
+    # 同样是 12 秒的长镜，画面写足就不提示：不按秒数卡时长，只看画面有没有写足；
+    # 改稿只查本次写入的镜——其余过简的旧镜不在这一次的结果里被点名
+    long_ok = {"idx": 0, "scene": "内 夜 卧室", "action": _RICH_ACTION * 2, "duration_sec": 12}
     r = await registry.dispatch(db, session, _call("script_update", {
-        "script_id": sid, "mode": "patch", "idx": 2, "remove": 1,
-        "beats": [{"idx": 2, "scene": "内 夜 卧室", "action": f"细分{k}", "duration_sec": 4} for k in range(3)]}))
-    assert r["patched"] == {"idx": 2, "removed": 1, "added": 3}
+        "script_id": sid, "mode": "patch", "idx": 0, "remove": 1, "beats": [long_ok]}))
+    assert r["patched"] == {"idx": 0, "removed": 1, "added": 1} and "warning" not in r
+    # 第 2 镜（12 秒）改写成三镜 4 秒、画面仍只有一句话：idx 起替换 remove 镜，其余镜头不动；
+    # 只点名本次写入的镜，镜序为全片镜序
+    r = await registry.dispatch(db, session, _call("script_update", {
+        "script_id": sid, "mode": "patch", "idx": 1, "remove": 1,
+        "beats": [{"idx": 1, "scene": "内 夜 卧室", "action": f"细分{k}", "duration_sec": 4} for k in range(3)]}))
+    assert r["patched"] == {"idx": 1, "removed": 1, "added": 3}
     assert r["beats"] == 42 and r["total_duration_sec"] == 480 and r["status"] == "draft"
-    assert "剧本过稀" in r["warning"]                             # 只拆一镜仍过稀，继续提示
+    assert "画面过简 3 镜" in r["warning"] and "镜1（4 秒，画面仅 3 字）" in r["warning"]
     c = jload(db.get(Script, sid).content_json)
-    assert [b["action"] for b in c["beats"][1:6]] == ["动作1", "细分0", "细分1", "细分2", "动作3"]
+    assert c["beats"][0]["action"] == long_ok["action"]
+    assert [b["action"] for b in c["beats"][1:6]] == ["细分0", "细分1", "细分2", "动作2", "动作3"]
     assert c["beats"][6:] == sparse[4:]                           # 未涉及镜头逐字保留
-    # 整体拆到位（80 镜 × 6 秒 = 密度下限；每 7 镜一场 = 42 秒 ≤ 场上限）：不再提示
-    dense = [{"idx": i, "scene": f"内 夜 卧室{i // 7}", "action": f"密{i}", "duration_sec": 6} for i in range(80)]
+    # 字数与时长相称：30 秒的画面只有 60 字（2 字/秒）同样提示，写足到 120 字才通过；台词行不计入画面字数
+    from backend.tools import pipeline as pl
+    assert "镜5（30 秒，画面仅 60 字）" in pl._thin_warning([{"action": "字" * 60, "duration_sec": 30}], 5)["warning"]
+    assert pl._thin_warning([{"action": "字" * 120, "duration_sec": 30}], 5) == {}
+    assert pl._thin_warning([{"action": _RICH_ACTION + "\n林晨（压低声音）：第三次了。", "duration_sec": 4}]) == {}
+    # 全片重写成画面写足的剧本（24 镜 × 20 秒 = 480 秒；每 7 镜一场）：不再提示
+    dense = [{"idx": i, "scene": f"内 夜 卧室{i // 7}", "action": _RICH_ACTION * 2, "duration_sec": 20} for i in range(24)]
     r = await registry.dispatch(db, session, _call("script_update", {"script_id": sid, "beats": dense}))
-    assert "warning" not in r and r["beats"] == 80
+    assert "warning" not in r and r["beats"] == 24
     # 位置非法：idx 越界 / idx+remove 越界 / 缺 idx / remove 为负 → 拦截且不落库
     before = jload(db.get(Script, sid).content_json)
-    for bad in ({"idx": 80, "remove": 1}, {"idx": 79, "remove": 2}, {"remove": 1}, {"idx": 0, "remove": -1}):
+    for bad in ({"idx": 24, "remove": 1}, {"idx": 23, "remove": 2}, {"remove": 1}, {"idx": 0, "remove": -1}):
         r = await registry.dispatch(db, session, _call("script_update", {
             "script_id": sid, "mode": "patch",
             "beats": [{"idx": 0, "scene": "x", "duration_sec": 4}], **bad}))
@@ -1426,7 +1511,7 @@ async def test_script_density_floor_and_patch(db, session, project):
     r = await registry.dispatch(db, session, _call("script_update", {
         "script_id": sid, "mode": "patch", "idx": 0, "remove": 0,
         "beats": [{"idx": 0, "scene": "序场", "duration_sec": 4}]}))
-    assert r["patched"] == {"idx": 0, "removed": 0, "added": 1} and r["beats"] == 81
+    assert r["patched"] == {"idx": 0, "removed": 0, "added": 1} and r["beats"] == 25
     assert jload(db.get(Script, sid).content_json)["beats"][1] == dense[0]
 
 
@@ -1437,14 +1522,14 @@ async def test_script_scene_structure_gate(db, session, project):
     bid = await _brief(db, session)
     assert config.max_video_duration() == 45                  # 与注册表对齐：换模型只改 models.yaml（S4 据此组织生成）
     r = await registry.dispatch(db, session, _call("script_create", {"brief_id": bid, "beats":
-        [{"idx": i, "scene": "内 日 客厅", "action": "一个动作", "duration_sec": 5} for i in range(12)]   # 60 秒的一场：照常落库
-        + [{"idx": 12, "scene": "外 夜 天台", "action": "一个动作", "duration_sec": 4}]}))             # 只有 1 镜
+        [{"idx": i, "scene": "内 日 客厅", "action": _RICH_ACTION, "duration_sec": 5} for i in range(12)]   # 60 秒的一场：照常落库
+        + [{"idx": 12, "scene": "外 夜 天台", "action": _RICH_ACTION, "duration_sec": 4}]}))             # 只有 1 镜
     assert "超长场" not in r.get("warning", "") and "拆场" not in r.get("warning", "")
     assert "过薄场 1 个" in r["warning"] and "「外 夜 天台」只有 1 镜" in r["warning"]
     assert "script_id" in r                                    # 只警告不拦截：草稿照常落库，自检轮按提示修订
     # 过薄场写细后达标：60 秒的一场原样保留，不需要为对齐生成时长拆场
-    ok = ([{"scene": "内 日 客厅", "action": "一个动作", "duration_sec": 5}] * 12
-          + [{"scene": "外 夜 天台", "action": "一个动作", "duration_sec": 4}] * 3)
+    ok = ([{"scene": "内 日 客厅", "action": _RICH_ACTION, "duration_sec": 5}] * 12
+          + [{"scene": "外 夜 天台", "action": _RICH_ACTION, "duration_sec": 4}] * 3)
     r = await registry.dispatch(db, session, _call("script_update", {"script_id": r["script_id"], "beats": ok}))
     assert "warning" not in r and r["beats"] == 15 and r["total_duration_sec"] == 72
 
@@ -1464,23 +1549,37 @@ def test_screenwriting_visual_craft_contract():
     assert "场景四问" in workers.SCRIPT_CRITIQUE_PROMPT
 
 
-def test_script_density_contract():
-    """剧本密度口径多层一致：每镜 3-5 秒（上限 6 秒）、一场多镜（不是一场一句话）、一场多长由戏决定
-    （不按视频模型单次生成时长拆场——把镜头组织进一次生成是提示词师的工作），写进工具描述 / 编剧提示词 / 自检轮 /
-    Supervisor 口径 / Skill；工具层另有确定性检测兜底（不靠模型自觉）。"""
+def test_script_fullness_contract():
+    """剧本口径多层一致（用户裁定）：每镜时长由内容决定、不设固定秒数（不再有 3-5 秒、上限 6 秒的每镜时长限制），
+    画面写足制作级细节（机位与空间关系、环境与光线、动作链、表情与反应，不是一两句梗概）；一场多镜（不是一场一句话）、
+    一场多长由戏决定（不按视频模型单次生成时长拆场——把镜头组织进一次生成是提示词师的工作），写进工具描述 / 编剧提示词 /
+    自检轮 / Supervisor 口径 / Skill / 审查清单；工具层另有确定性检测兜底（不靠模型自觉）。"""
     from backend.harness import context, skills, workers
     from backend.tools import pipeline as pl
     registry._ensure_loaded()
-    for text in (registry._TOOLS["script_create"]["description"],
-                 workers.WORKERS["screenwriter"]["system"],
-                 skills.load("screenwriting-craft")):
-        assert "3-5 秒" in text and "一场多镜" in text
+    layers = (registry._TOOLS["script_create"]["description"],
+              workers.WORKERS["screenwriter"]["system"],
+              workers.SCRIPT_CRITIQUE_PROMPT,
+              context.SYSTEM_PROMPT,
+              skills.load("screenwriting-craft"),
+              skills.load("screenwriting-craft", ref="references/review-checklist.md"))
+    for text in layers:
+        assert "时长由内容决定" in text                      # 每镜时长不设固定秒数：每一层口径一致
+        for stale in ("3-5 秒", "最长 6 秒", "≤6 秒"):     # 旧的每镜时长限制不得残留
+            assert stale not in text
+    assert "3-5 秒" not in workers.WORKERS["storyboarder"]["system"]   # 提示词师据内容切镜，不按每镜秒数
+    for text in (registry._TOOLS["script_create"]["description"], workers.WORKERS["screenwriter"]["system"],
+                 workers.SCRIPT_CRITIQUE_PROMPT, skills.load("screenwriting-craft")):
+        assert "80–150 字" in text                          # 画面写足：不是一两句梗概
+        assert "表情与反应" in text
+    assert "一场多镜" in skills.load("screenwriting-craft")
     assert "一场一句话" in skills.load("screenwriting-craft")     # 点名病态形态
-    assert "剧本密度" in workers.SCRIPT_CRITIQUE_PROMPT
-    assert "剧本密度" in skills.load("screenwriting-craft", ref="references/review-checklist.md")
+    assert "剧本丰满度" in workers.SCRIPT_CRITIQUE_PROMPT
+    assert "剧本丰满度" in skills.load("screenwriting-craft", ref="references/review-checklist.md")
     assert "mode=patch" in registry._TOOLS["script_update"]["description"]
     assert "mode=patch" in workers.SCRIPT_CRITIQUE_PROMPT
-    assert pl.BEAT_MAX_AVG_SEC == 6
+    assert pl.MIN_ACTION_CHARS == 40 and pl.MIN_ACTION_PER_SEC == 4
+    assert not hasattr(pl, "BEAT_MAX_AVG_SEC")              # 不再按平均每镜秒数判密度
     assert pl.SCENE_MIN_BEATS == 3 and not hasattr(pl, "_scene_cap")   # 场次不再设时长上限
     for text in (registry._TOOLS["script_create"]["description"], workers.WORKERS["screenwriter"]["system"],
                  workers.SCRIPT_CRITIQUE_PROMPT, context.SYSTEM_PROMPT, skills.load("screenwriting-craft")):
@@ -1645,6 +1744,38 @@ def test_storyboard_generation_organization_contract():
     assert "beat_idx_end" in props
     uprops = registry.openai_schemas(["storyboard_update"])[0]["function"]["parameters"]["properties"]
     assert "remove" in uprops and "beat_idx_end" in uprops["shots"]["items"]["properties"]
+
+
+def test_selfcheck_flow_contract():
+    """拟写与自检流程多层一致：两份创作 Skill 开头有「拟写流程」、文末是五步「自检流程」（通读→对单→修订→复核→交接），
+    第 5 步要求交接摘要写「自检结论」；自检修订轮提示词按同一五步下达并要求结论行（结论与修订事实由 workers
+    另行提取，不采信模型自述）；设定图与音色口径——场景锚点图等设定图都要进 anchors（不只人物图）、
+    角色名写进提示词正文才有音色参考——在工具描述 / 提示词师提示词 / 自检轮 / Skill / Supervisor 口径里一致。"""
+    from backend.harness import context, skills, workers
+    registry._ensure_loaded()
+    for name in ("screenwriting-craft", "wan-video-prompting"):
+        text = skills.load(name)
+        assert "## 拟写流程" in text and "## 自检流程" in text, name
+        assert text.index("## 拟写流程") < text.index("## 自检流程")
+        for step in ("通读", "对单", "修订", "复核", "交接"):
+            assert step in text, name
+        assert "自检结论：" in text and "自检清单" not in text
+    for prompt in (workers.SCRIPT_CRITIQUE_PROMPT, workers.STORYBOARD_CRITIQUE_PROMPT):
+        assert prompt.startswith("[自检修订轮]")
+        for step in ("通读", "对单", "修订", "复核", "交接"):
+            assert step in prompt
+        assert "自检结论" in prompt and "只允许这一轮修订" in prompt
+    assert "screenwriting-craft 文末「自检流程」" in workers.SCRIPT_CRITIQUE_PROMPT
+    assert "wan-video-prompting 文末「自检流程」" in workers.STORYBOARD_CRITIQUE_PROMPT
+    for text in (registry._TOOLS["storyboard_create"]["description"],
+                 registry._TOOLS["storyboard_update"]["description"],
+                 workers.WORKERS["storyboarder"]["system"], workers.STORYBOARD_CRITIQUE_PROMPT,
+                 context.SYSTEM_PROMPT, skills.load("wan-video-prompting")):
+        assert "场景锚点图" in text and "anchors" in text
+    for text in (workers.WORKERS["storyboarder"]["system"], context.SYSTEM_PROMPT,
+                 skills.load("wan-video-prompting")):
+        assert "音色参考" in text and "逐字一致" in text
+    assert "selfcheck" in context.SYSTEM_PROMPT and "如实转达" in context.SYSTEM_PROMPT
 
 
 async def test_script_batch_progress_note(db, session, project):

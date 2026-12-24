@@ -68,15 +68,23 @@ async def _resolve_audio_refs(ctx, audio_ids: list[str], model_id: str) -> list[
     return urls
 
 
-def auto_voice_refs(project, base_prompt: str, exclude: list[str] | None = None) -> dict[str, str]:
-    """项目角色固定音色 → 本镜自动附带的音色样本 {asset_id: 角色名}。
+def auto_voice_refs(project, base_prompt: str) -> dict[str, str]:
+    """项目角色固定音色 → 本镜附带的音色样本 {asset_id: 角色名}。
     角色名出现在本镜提示词原文即附带（只借音色）。绑定是项目级的、不写回逐镜 audio_refs，
-    所以分镜展示端（提示词页「引用音频」）用同一判定算出将附带的样本，与实际提交给模型的一致。"""
+    所以分镜展示端（提示词页「引用音频」）用同一判定算出附带的样本，与实际提交给模型的一致。
+    提示词师把已绑定的音色样本又挂进了逐镜 audio_refs 时同样判定：样本已在音频数组里就不重复加、编号沿用它所在的位置——
+    不管样本是怎么带上的，提示词里都写明它是哪个角色的音色（否则会出现「音频上传了、提示词里却没有一句音色说明」）。"""
     out: dict[str, str] = {}
     for name, aid in (jload(project.voices_json) or {}).items() if project is not None else []:
-        if aid and aid not in (exclude or []) and name in base_prompt:
+        if aid and name in base_prompt:
             out[aid] = name
     return out
+
+
+def with_voices(audio_ids: list[str], voice_of: dict[str, str]) -> list[str]:
+    """生成时提交的音频数组：逐镜显式引用在前（数组顺序即提示词里的 @音频N），附带的音色样本按绑定顺序接在其后；
+    已在数组里的样本（提示词师自己挂进逐镜 audio_refs 的）不重复加。"""
+    return audio_ids + [aid for aid in voice_of if aid not in audio_ids]
 
 
 def voice_ref_note(voice_of: dict[str, str], audio_ids: list[str]) -> str:
@@ -113,8 +121,8 @@ def with_voice_note(project, prompt: str, audio_ids: list[str] | None = None) ->
     逐镜显式音频引用排在前面，编号与生成时提交的音频数组一致。"""
     audio_ids = list(audio_ids or [])
     base = strip_voice_note(prompt)
-    voice_of = auto_voice_refs(project, base, audio_ids)
-    note = voice_ref_note(voice_of, audio_ids + list(voice_of))
+    voice_of = auto_voice_refs(project, base)
+    note = voice_ref_note(voice_of, with_voices(audio_ids, voice_of))
     return f"{base}\n{note}" if note else base
 
 
@@ -349,8 +357,8 @@ async def generate_video(ctx, args):
         return {"error": f"{model} 不支持 {resolution}，支持: {m.get('resolutions')}"}
     # 音频参考（官方 reference_audio）：显式 audio_refs 在前（数组顺序即提示词里的 @音频N）；项目角色固定音色在后——
     # voices 里绑定的角色名出现在本镜提示词即自动附带其声音样本，只借音色，台词仍按提示词所写
-    voice_of = auto_voice_refs(ctx.project, base_prompt, audio_ids)   # 已显式引用的样本不重复附带
-    audio_ids += list(voice_of)
+    voice_of = auto_voice_refs(ctx.project, base_prompt)   # 已在 audio_refs 里的音色样本不重复加，编号沿用其位置
+    audio_ids = with_voices(audio_ids, voice_of)
     if audio_ids:
         if not m.get("audio_ref"):
             avail = [mid for mid, mm in config.registry()["models"].items() if mm.get("audio_ref")]

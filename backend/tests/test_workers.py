@@ -620,7 +620,7 @@ async def test_screenwriter_script_critique_round(db, project, session, monkeypa
     r = await workers.run_worker(db, session, project, "screenwriter", f"S2 据简报写剧本 brief_id={bid}")
     assert r["summary"] == "剧本自检完成，交接"
     assert seen_last_user[1].startswith("[自检修订轮]")
-    assert "[系统检测] 剧本过稀" in seen_last_user[1]   # 1 拍 12 秒：工具层密度检测随自检一并下达
+    assert "[系统检测] 画面过简" in seen_last_user[1]   # 1 拍 12 秒且没有画面：工具层丰满度检测随自检一并下达
     assert seen_last_user[2].startswith("[自检修订轮]")
     assert [a["tool"] for a in r["artifacts"]] == ["script_create", "script_update"]
 
@@ -668,6 +668,8 @@ async def test_storyboarder_one_pass_critique_round(db, project, session, monkey
     assert "[系统检测] 尚未写完" in seen_last_user[1]         # 首批只覆盖 1/3 拍：续写提示随自检下达
     assert seen_last_user[2].startswith("[自检修订轮]")      # 修订后不重复注入
     assert [a["tool"] for a in r["artifacts"]] == ["storyboard_create", "storyboard_update"]
+    # 自检事实从 messages 推导：自检后确有一次改稿落库，但分批仍未写完——系统检测没有清零，如实带出
+    assert r["selfcheck"]["revised"] is True and "尚未写完" in r["selfcheck"]["warning"]
 
 
 def test_storyboarder_context_carries_optimization_skill(db, project):
@@ -717,8 +719,8 @@ def test_worker_context_degrades_when_skill_unavailable(db, project, monkeypatch
     assert "happywan-prompt-recipes" in caplog.text             # 但留痕
 
 
-async def test_screenwriter_critique_patch_dense(db, project, session, monkeypatch):
-    """过稀剧本的自检修订：按系统检测提示用 patch 把长拍拆细，拆到密度达标后工具结果不再提示；
+async def test_screenwriter_critique_patch_full(db, project, session, monkeypatch):
+    """画面过简的自检修订：按系统检测提示用 patch 把梗概镜改写成画面写足的镜头（时长不变），改到写足后工具结果不再提示；
     自检只注入一轮。"""
     from backend.models import Script
 
@@ -729,6 +731,7 @@ async def test_screenwriter_critique_patch_dense(db, project, session, monkeypat
         "theme": "海边", "total_duration": 12}}, "b0")))["brief_id"]
     await registry.dispatch(db, session, _call("brief_confirm", {"brief_id": bid}, "b1"))
     seen = {"n": 0}
+    rich = "摄影机架在人物正前方约两米、离地约一米四的高度，人物侧身站定，右手扶住门框，指节慢慢收紧。"
 
     async def fake_chat(messages, **kw):
         seen["n"] += 1
@@ -739,24 +742,159 @@ async def test_screenwriter_critique_patch_dense(db, project, session, monkeypat
                     "beats": [{"idx": 0, "scene": "外 日 海边", "action": "一个动作", "duration_sec": 12}]})}]}
         if seen["n"] == 2:
             users = [m["content"] for m in messages if m["role"] == "user"]
-            assert "[系统检测] 剧本过稀" in users[-1]
+            assert "[系统检测] 画面过简" in users[-1]
             seen["sid"] = json.loads(messages[-2]["content"])["script_id"]
             return {"text": "", "usage": {}, "tool_calls": [
                 {"id": "c2", "name": "script_update", "arguments": json.dumps({
                     "script_id": seen["sid"], "mode": "patch", "idx": 0, "remove": 1,
-                    "beats": [{"idx": i, "scene": "外 日 海边", "action": f"动作{i}", "duration_sec": 4}
+                    "beats": [{"idx": i, "scene": "外 日 海边", "action": rich, "duration_sec": 4}
                               for i in range(3)]})}]}
-        # 修订后：工具结果不再带密度提示；自检消息只注入过一轮
+        # 修订后：工具结果不再带提示；自检消息只注入过一轮
         assert "warning" not in json.loads(messages[-1]["content"])
         assert sum(1 for m in messages if m["role"] == "user"
                    and m["content"].startswith("[自检修订轮]")) == 1
-        return {"text": "密度达标，交接", "tool_calls": [], "usage": {}}
+        return {"text": "画面写足，交接", "tool_calls": [], "usage": {}}
 
     monkeypatch.setattr(llm, "chat", fake_chat)
     r = await workers.run_worker(db, session, project, "screenwriter", f"S2 据简报写剧本 brief_id={bid}")
-    assert r["summary"] == "密度达标，交接" and seen["n"] == 3
+    assert r["summary"] == "画面写足，交接" and seen["n"] == 3
     assert [a["tool"] for a in r["artifacts"]] == ["script_create", "script_update"]
-    assert [b["action"] for b in jload(db.get(Script, seen["sid"]).content_json)["beats"]] == ["动作0", "动作1", "动作2"]
+    assert [b["action"] for b in jload(db.get(Script, seen["sid"]).content_json)["beats"]] == [rich] * 3
+
+
+def test_extract_selfcheck():
+    """自检结论取自交接摘要里的「自检结论：」行：只取结论本身（整行引用符去掉），没写返回空串。"""
+    assert workers.extract_selfcheck(
+        "剧本完成，共 12 镜。\n自检结论：A/B/C/D 共 16 项，通过 14 项；已修订 2 镜；遗留：无") \
+        == "A/B/C/D 共 16 项，通过 14 项；已修订 2 镜；遗留：无"
+    assert workers.extract_selfcheck("自检结论：「全部通过，未修订」") == "全部通过，未修订"
+    assert workers.extract_selfcheck("自检结论: A 组有一项遗留。") == "A 组有一项遗留。"
+    assert workers.extract_selfcheck("没有写结论行") == "" and workers.extract_selfcheck(None) == ""
+
+
+def test_selfcheck_facts_follow_tool_results():
+    """自检事实从 messages 推导（不采信模型自述）：自检修订轮之后没有草稿落库 → 未修订；修订调用失败不算修订；
+    最后一次落库的工具结果决定系统检测是否清零；结果超长被截断时仍取得到前部的 warning；
+    没走过自检修订轮返回空字典（没有事实可言）。"""
+    def asst(cid, name):
+        return {"role": "assistant", "content": "", "tool_calls": [
+            {"id": cid, "type": "function", "function": {"name": name, "arguments": "{}"}}]}
+
+    def tool(cid, result):
+        return {"role": "tool", "tool_call_id": cid, "content": json.dumps(result, ensure_ascii=False)}
+
+    msgs = [{"role": "user", "content": "任务书"}, asst("c1", "script_create"),
+            tool("c1", {"script_id": "s1", "warning": "画面过简 3 镜"})]
+    assert workers._selfcheck_facts("screenwriter", msgs) == {}        # 自检修订轮还没注入
+    msgs.append({"role": "user", "content": "[自检修订轮] 剧本草稿已落库\n\n[系统检测] 画面过简 3 镜"})
+    assert workers._selfcheck_facts("screenwriter", msgs) == {"revised": False, "warning": ""}
+    msgs += [asst("c2", "script_update"), tool("c2", {"error": "参数错误"})]
+    assert workers._selfcheck_facts("screenwriter", msgs) == {"revised": False, "warning": ""}   # 修订失败不算修订
+    msgs += [asst("c3", "script_update"), tool("c3", {"script_id": "s1"})]
+    assert workers._selfcheck_facts("screenwriter", msgs) == {"revised": True, "warning": ""}    # 系统检测清零
+    long = {"script_id": "s1", "warning": "尚未写完：还差 2 镜",
+            "shots": [{"idx": i, "prompt": "海浪推上沙滩"} for i in range(300)]}
+    cut = json.dumps(long, ensure_ascii=False)[:4000]   # 超长结果按字符截断：JSON 不完整
+    msgs += [asst("c4", "script_update"), {"role": "tool", "tool_call_id": "c4", "content": cut}]
+    assert workers._selfcheck_facts("screenwriter", msgs) == {"revised": True, "warning": "尚未写完：还差 2 镜"}
+    # 提示词师：自检后的续写（storyboard_create(append_to)）同样是落库，按最后一次结果算
+    sb = [{"role": "user", "content": "[自检修订轮] 分镜提示词已落库"}, asst("c5", "storyboard_create"),
+          tool("c5", {"storyboard_id": "b1", "warning": "尚未写完"})]
+    assert workers._selfcheck_facts("storyboarder", sb) == {"revised": True, "warning": "尚未写完"}
+    assert workers._selfcheck_facts("reviewer", msgs) == {}
+
+
+async def test_selfcheck_relayed_with_handoff(db, project, session, monkeypatch):
+    """自检结论随交接带出：结论取自交接摘要里的「自检结论：」行，是否修订、修订后系统检测是否清零从 messages 推导；
+    dispatch_worker 的返回与 worker_done 事件都带 selfcheck（前端轨迹行、Supervisor 如实转达）；
+    没走过自检修订轮的交接不带。五步自检完整走一遍：首批落库后系统检测（分批未写完 + 场景锚点图漏绑）
+    随自检修订轮下达，续写补齐、用 anchors 补绑后清零；自检只注入一轮，续写与改稿结果不再触发。"""
+    def _call(name, args, cid):
+        return {"id": cid, "name": name, "arguments": json.dumps(args, ensure_ascii=False)}
+
+    bid = (await registry.dispatch(db, session, _call("brief_create", {"content": {
+        "theme": "海边", "total_duration": 12}}, "b0")))["brief_id"]
+    await registry.dispatch(db, session, _call("brief_confirm", {"brief_id": bid}, "b1"))
+    r = await registry.dispatch(db, session, _call("script_create", {"brief_id": bid, "beats": [
+        {"idx": i, "scene": "外 日 海边", "duration_sec": 4} for i in range(3)]}, "s1"))
+    await registry.dispatch(db, session, _call("script_confirm", {"script_id": r["script_id"]}, "s2"))
+    scene = Asset(project_id=project.id, kind="image", source="upload", path="/tmp/scene.png",
+                  tags_json=jdump(["场景", "锚点"]), description="海边")
+    db.add(scene)
+    db.flush()
+    seen_last_user = []
+    state = {"n": 0}
+
+    async def fake_chat(messages, **kw):
+        state["n"] += 1
+        users = [m["content"] for m in messages if m["role"] == "user"]
+        seen_last_user.append(users[-1])
+        if state["n"] == 1:
+            return {"text": "", "usage": {}, "tool_calls": [
+                {"id": "c1", "name": "storyboard_create", "arguments": json.dumps({
+                    "shots": [{"prompt": "海浪推上沙滩又缓缓退去，远景固定机位",
+                               "duration": 4, "beat_idx": 0}]})}]}
+        if state["n"] == 2:      # 自检修订轮：按系统检测续写后续剧本镜头
+            sbid = json.loads([m for m in messages if m["role"] == "tool"][-1]["content"])["storyboard_id"]
+            return {"text": "", "usage": {}, "tool_calls": [
+                {"id": "c2", "name": "storyboard_create", "arguments": json.dumps({
+                    "append_to": sbid, "shots": [{
+                        "prompt": "【主体】少年立在礁石上。【动作事件】镜头一｜0–4 秒：他望向海面；"
+                                  "镜头二｜4–8 秒：硬切，海鸟掠过。【镜头控制】中景固定机位。"
+                                  "【声音】只有海浪声。",
+                        "duration": 8, "beat_idx": 1, "beat_idx_end": 2}]})}]}
+        if state["n"] == 3:      # 续写结果的系统检测只剩「场景锚点图未绑」：用 anchors 整体重设补绑
+            sbid = json.loads([m for m in messages if m["role"] == "tool"][-1]["content"])["storyboard_id"]
+            return {"text": "", "usage": {}, "tool_calls": [
+                {"id": "c3", "name": "storyboard_update", "arguments": json.dumps({
+                    "storyboard_id": sbid, "anchors": [scene.id]})}]}
+        return {"text": "分镜提示词完成，交接。\n自检结论：A/B/C/D/E 共 24 项，通过 22 项；已修订 续写 2 镜、补绑场景锚点图；遗留：无",
+                "tool_calls": [], "usage": {}}
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    r = await workers.run_worker(db, session, project, "storyboarder", "S4 据剧本切镜")
+    assert "[系统检测] 尚未写完" in seen_last_user[1] and "场景锚点图未绑" in seen_last_user[1]
+    assert seen_last_user[2].startswith("[自检修订轮]") and seen_last_user[3].startswith("[自检修订轮]")   # 自检只注入一轮
+    assert [a["tool"] for a in r["artifacts"]] == ["storyboard_create", "storyboard_create", "storyboard_update"]
+    assert "场景锚点图未绑" in r["artifacts"][1]["warning"] and "尚未写完" not in r["artifacts"][1]["warning"]
+    assert r["artifacts"][2]["anchors"] == [scene.id]
+    assert [s["refs"] for s in r["artifacts"][2]["shots"]] == [[scene.id]] * 2   # 补绑后每条分镜的参考素材带上场景图
+    assert r["selfcheck"] == {"conclusion": "A/B/C/D/E 共 24 项，通过 22 项；已修订 续写 2 镜、补绑场景锚点图；遗留：无",
+                              "revised": True, "warning": ""}      # 修订后系统检测清零
+    ev = db.scalars(select(Event).where(Event.session_id == session.id, Event.type == "worker_done")).all()[-1]
+    assert jload(ev.payload_json)["selfcheck"] == r["selfcheck"]
+
+    async def plain(messages, **kw):
+        return {"text": "只核对了一条分镜，交接", "tool_calls": [], "usage": {}}
+
+    monkeypatch.setattr(llm, "chat", plain)
+    r = await workers.run_worker(db, session, project, "storyboarder", "核对分镜")
+    assert r["summary"] == "只核对了一条分镜，交接" and "selfcheck" not in r
+
+
+def test_snapshot_keeps_design_assets_visible(db, project):
+    """快照素材不被之后的产物挤出：最近 15 个之外的全片设定图（人物定妆照/场景锚点图/道具图，按标签或描述认定）
+    补齐进快照，帧截图与普通图片不补——提示词师看不到场景锚点图，就不会把它绑进 anchors（引用素材只剩人物图）。"""
+    t, design = 1.0, {}
+    for key, kw in (("sheet", {"tags_json": jdump(["角色", "定妆照"])}),
+                    ("scene", {"tags_json": jdump(["场景", "锚点"]), "description": "废弃工厂"}),
+                    ("prop", {"tags_json": jdump(["道具"])}),
+                    ("untagged", {"description": "主角定妆照：海边逆光剪影"}),   # 标签没打上：按描述认定
+                    ("frame", {"tags_json": jdump(["帧", "from:x"])}),
+                    ("plain", {})):
+        t += 1
+        a = Asset(project_id=project.id, kind="image", source="generated",
+                  path=f"/tmp/{key}.png", created_at=t, **kw)
+        db.add(a)
+        design[key] = a
+    for i in range(18):   # 之后的生成产物把上面的图片全部挤出「最近 15 个」
+        t += 1
+        db.add(Asset(project_id=project.id, kind="video", source="generated",
+                     path=f"/tmp/v{i}.mp4", created_at=t))
+    db.flush()
+    ids = {a["asset_id"] for a in workers.snapshot(db, project)["assets"]}
+    assert {design[k].id for k in ("sheet", "scene", "prop", "untagged")} <= ids
+    assert design["frame"].id not in ids and design["plain"].id not in ids
 
 
 def test_story_script_worker_separation():

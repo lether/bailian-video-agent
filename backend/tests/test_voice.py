@@ -3,7 +3,8 @@
 口径：
 - 绑定是项目级的（Project.voices_json），不写回逐镜 audio_refs：换样本后重新生成即生效
 - 只借用音色：绑定句由系统追加，台词仍按分镜所写
-- 显式 audio_refs 在前（分镜已按数组顺序写好 @音频N），自动附带的音色样本排在其后
+- 显式 audio_refs 在前（分镜已按数组顺序写好 @音频N），自动附带的音色样本排在其后；
+  已绑定的音色样本被挂进逐镜 audio_refs 时不重复加，音色参考句照写（编号沿用它在数组里的位置）
 - 提示词页「引用音频」与生成实际提交同源：分镜接口按当前绑定与本镜提示词给出将附带的样本和追加句（voice_refs / voice_note）
 - 「音色参考」句由系统写进分镜提示词末尾（落库/改稿/界面直改时按当前绑定重写，生成前再对齐一次）：
   提示词师不用逐镜挂音频，提示词页看到的就是提交给模型的
@@ -139,13 +140,14 @@ async def test_explicit_audio_refs_number_before_voices(db, project, session, mo
     assert (await _bind(db, session, "林小满", voice.id, "v1"))["ok"]
     shots = await _storyboard(db, session, [
         {"prompt": "林小满说：「走吧。」", "audio_refs": [bgm.id]},     # 逐镜 audio_refs（台词复刻/音效/BGM）：分镜已写好 @音频1
-        {"prompt": "林小满说：「等你。」", "audio_refs": [voice.id]},   # 逐镜显式挂了同一段样本：不重复附带
+        {"prompt": "林小满说：「等你。」", "audio_refs": [voice.id]},   # 逐镜显式挂了同一段音色样本：不重复加，音色参考句照写
     ])
     _, p = await _gen(db, session, shots[0]["shot_id"], "g1")
     assert p["input"]["ref_audios_url"][0].endswith("bgm.mp3")
     assert "林小满的说话音色参考@音频2" in p["input"]["prompt"]        # 显式在前，自动附带的编号排在其后
     _, p = await _gen(db, session, shots[1]["shot_id"], "g2")
-    assert len(p["input"]["ref_audios_url"]) == 1 and "[声音参考]" not in p["input"]["prompt"]
+    assert len(p["input"]["ref_audios_url"]) == 1                              # 样本只上传一次
+    assert "林小满的说话音色参考@音频1，只借用音色" in p["input"]["prompt"]      # 显式挂的样本同样写明是谁的音色
 
     # 不带分镜的直接生成：调用方传的音频参考同样排在前，已绑定音色的角色照常自动附带
     r = await registry.dispatch(db, session, _call("generate_video", {
@@ -154,6 +156,34 @@ async def test_explicit_audio_refs_number_before_voices(db, project, session, mo
     p = jload(db.get(Task, r["task_id"]).params_json)
     assert len(p["input"]["ref_audios_url"]) == 2
     assert "林小满的说话音色参考@音频2" in p["input"]["prompt"]
+
+
+async def test_voice_sample_hung_on_shot_still_noted(db, project, session, monkeypatch):
+    """提示词师把已绑定的音色样本挂进了逐镜 audio_refs：样本只上传一次，提示词末尾照样写明它是哪个角色的音色
+    （编号 = 它在音频数组里的位置），落库、提示词页展示与生成提交三处同一句——不会出现「音频上传了、提示词里却没有音色说明」。"""
+    await _fake_resolve(monkeypatch)
+    bgm = _mk_asset(db, project, "/tmp/bgm.mp3")
+    voice = _mk_asset(db, project, "/tmp/voice.wav")
+    assert (await _bind(db, session, "林小满", voice.id, "v1"))["ok"]
+    body = "林小满说：「等你。」"
+    shots = await _storyboard(db, session, [
+        {"prompt": body, "audio_refs": [voice.id, bgm.id]},                   # 音色样本排在音频数组第 1 位
+        {"prompt": "林小满说：「走吧。」", "audio_refs": [bgm.id, voice.id]},  # 排在第 2 位
+    ])
+    note1 = "[声音参考] 林小满的说话音色参考@音频1，只借用音色，不使用@音频1 的原台词、背景音乐或其他声音；台词按本镜所写。"
+    note2 = note1.replace("@音频1", "@音频2")
+    assert db.get(Shot, shots[0]["shot_id"]).prompt == f"{body}\n{note1}"
+    assert db.get(Shot, shots[1]["shot_id"]).prompt.endswith("\n" + note2)
+    client = TestClient(app)
+    db.commit()
+    view = {s["idx"]: s for s in client.get(f"/api/projects/{project.id}/storyboards").json()[0]["shots"]}
+    assert view[0]["audio_refs"] == [voice.id, bgm.id] and view[0]["voice_refs"] == []   # 引用列不重复列出样本
+    assert view[0]["prompt"].endswith(note1) and view[0]["voice_note"] == note1
+    assert view[1]["voice_note"] == note2
+    _, p = await _gen(db, session, shots[0]["shot_id"], "g1")
+    assert len(p["input"]["ref_audios_url"]) == 2 and p["input"]["prompt"].endswith(note1)
+    _, p = await _gen(db, session, shots[1]["shot_id"], "g2")
+    assert len(p["input"]["ref_audios_url"]) == 2 and p["input"]["prompt"].endswith(note2)
 
 
 async def test_storyboard_view_exposes_voice_refs(db, project, session, monkeypatch):

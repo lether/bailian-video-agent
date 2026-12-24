@@ -32,7 +32,7 @@ from .models import (
 )
 from .tools.assets import bind_preset_sample, design_voice_sample, fetch_preset_sample, save_voice_sample, set_voice
 from .tools.generation import (
-    audio_ref_error, auto_voice_refs, strip_voice_note, voice_ref_note, with_voice_note,
+    audio_ref_error, auto_voice_refs, strip_voice_note, voice_ref_note, with_voice_note, with_voices,
 )
 
 log = logging.getLogger("bv.api")
@@ -971,8 +971,8 @@ def _shot_audio_view(prj, s, used_audio=()) -> tuple:
     展示用提示词按当前绑定补齐末尾的「音色参考」句：换绑/解绑后不必等改稿，看到的就是生成时提交的。"""
     own = list(dict.fromkeys(jload(s.audio_refs_json, [])))
     body = strip_voice_note(s.prompt)
-    voice_of = auto_voice_refs(prj, body, own)
-    order = own + list(voice_of)
+    voice_of = auto_voice_refs(prj, body)
+    order = with_voices(own, voice_of)   # 样本已挂在逐镜 audio_refs 里时不重复加，编号沿用其位置
     note = voice_ref_note(voice_of, order)
     listed = list(dict.fromkeys(own + list(used_audio)))
     refs = [{"asset_id": aid, "character": name, "num": order.index(aid) + 1}
@@ -1280,7 +1280,7 @@ class BeatReviseIn(BaseModel):
 _SCRIPT_FORMAT_RULE = ("片语的剧本是制作台本，逐镜四行：标题行（镜头 N — X秒）/机位行/画面/声音。"
                        "机位行四段全中文：shot_size 景别（远景/全景/中全景/中景/近景/特写/大特写）、angle 角度（平视/仰角/俯角/鸟瞰）、"
                        "shot_function 叙事功能（建立镜头/插入镜头/过肩/反应镜头，可空）、camera_move 运镜（固定/推近/拉远/摇/跟移/手持/环绕…）；"
-                       "scene 写地点名（同场各镜相同）；action=画面：制作级详细描述（机位/光线/环境细节，量化到厘米/秒级，不写心理抒情）；"
+                       "scene 写地点名（同场各镜相同）；action=画面：制作级详细描述，四层写全——机位与空间关系、环境与光线、动作链（起—过程—结果）、表情与反应，量化到厘米/秒级，不写心理抒情，不写成一两句梗概；"
                        "台词不单独成段、写进画面里人物开口的动作节点上：动作写到哪一步开口，就在哪一行之后另起一行写「角色名（语气）：台词」（整句台词独占一行）；"
                        "再把这句台词填进 speaker/emotion/dialogue_or_narration（与画面里那一行逐字一致；旁白标「旁白」，内心独白 emotion 标「内心」）；"
                        "声音：ambience=[环境]、sfx=[音效]。")
@@ -1325,7 +1325,7 @@ _SCENE_REVISE_SYS = """你是剧本改稿编剧。只重写用户指定的当前
 - 与上一场结尾、下一场开头自然衔接（邻场摘录已提供），不得制造矛盾；
 - 画面只写看得见的动作和细节，不写抒情句、比喻与心理描写；台词要有潜台词，不用对白交代剧情；
 - 输出镜头数与各镜 duration_sec 必须和输入完全一致（不增删镜、不改时长），本场总时长不变；台词量与时长匹配，不注水不删关键情节；
-- 一镜一件事、最多一句台词一个说话人；保留本场核心事件与情绪走向，只按修改诉求调整。
+- 一镜一个叙事目的、最多一句台词一个说话人；保留本场核心事件与情绪走向，只按修改诉求调整。
 严格输出 JSON（不要 markdown 围栏）：{"beats": [{"scene": "地点名", "shot_size": "景别", "angle": "角度", "shot_function": "叙事功能（可空）", "camera_move": "运镜", "action": "画面：制作级详细描述，台词在人物开口的动作节点处另起一行「角色名（语气）：台词」", "speaker": "角色名或旁白（无台词留空）", "emotion": "语气（可空，内心独白标内心）", "dialogue_or_narration": "台词/旁白原话（与画面里那一行逐字一致，可空）", "ambience": "环境底噪（可空）", "sfx": "音效（可空）"}], "note": "一句话改动说明"}"""
 
 

@@ -26,7 +26,8 @@ registry.register(
     "dispatch_worker", "派发创作任务给专业 Worker（隔离上下文+角色工具子集+故事圣经注入）。"
     "长视频产线的创作一律经此派发：story-writer=S1故事/小说改编/故事与序章·基础设定改稿；screenwriter=S2剧本；asset-manager=S3全片色调卡/角色设定图/角色卡；"
     "storyboarder=S4分镜提示词（切镜并一次写成可生成的提示词）/改稿；gen-supervisor=S6生成；reviewer=闸口文稿审查/生成前审查（素材是否符合标准、提示词质量、是否可以生成；只审不生成）；editor=S8剪辑合成。"
-    "返回 artifacts（DB 工件事实）+ summary（交接摘要）；草稿确认/用户交互由 Supervisor 负责。"
+    "返回 artifacts（DB 工件事实）+ summary（交接摘要）；编剧/提示词师的交接另带 selfcheck（自检结论、是否修订、修订后系统检测），向用户汇报时如实转达；"
+    "草稿确认/用户交互由 Supervisor 负责。"
     "一次派发一个任务，多个任务分步串行派发；只读的检索/查进度子任务用 spawn_subagent。",
     {"type": "object", "properties": {
         "role": {"type": "string", "enum": list(workers.WORKERS)},

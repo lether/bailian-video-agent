@@ -3,7 +3,8 @@
 上游剧本是制作台本：逐镜一段纯文本——标题行（镜头 N — X秒）/ 机位行（景别 / 角度 / 叙事功能 / 运镜，全中文）
 / 画面（制作级详细描述，台词写在画面里人物开口的动作节点上：另起一行「角色名（语气）：台词」）/ 声音（环境、音效各成一段：ambience / sfx）；
 台词原话另填 speaker+emotion+dialogue_or_narration；条目之间空行分隔；
-scene 地点名分场，场末转场 transition。
+scene 地点名分场；相邻两镜之间的转场在上一镜音效之后另起一段「转场：…」用一句文字说明（transition_note），
+写了叠化/黑场/白场的剪辑会在那一镜之后落实（transition 据文字填）。
 本文件帮助提示词师读懂 beats / manifest 的结构，据此设计镜头
 （切镜规则见 references/shot-grammar.md）；改编铁则见 screenwriting-craft。
 示例题材：悬疑开篇（镜头时长之和 = brief.total_duration，用户未指定时由故事内容自然展开）。
@@ -47,7 +48,7 @@ scene 地点名分场，场末转场 transition。
 
 音效：衣料摩擦门框的窸窣声、军靴踩碎地面锈屑的轻脆声
 
-切至：
+转场：硬切，手电光束扫向黑暗处，直接接下一镜的墙面。
 
 镜头 4 — 5秒
 
@@ -69,9 +70,9 @@ scene 地点名分场，场末转场 transition。
 
 环境：空旷车间混响底噪
 
-音效：地面低频震颤的闷轰声、靴底碾过碎石的摩擦声。
+音效：地面低频震颤的闷轰声、靴底碾过碎石的摩擦声；BGM：低频弦乐持续音，随地面震颤加重。
 
-淡出至黑：
+转场：淡出至黑，收尾。
 ```
 
 ## script_create 载荷示例
@@ -120,7 +121,9 @@ scene 地点名分场，场末转场 transition。
       "dialogue_or_narration": "第三次了。",
       "ambience": "门口风声渐弱",
       "sfx": "衣料摩擦门框的窸窣声、军靴踩碎地面锈屑的轻脆声",
-      "duration_sec": 7
+      "duration_sec": 7,
+      "transition_note": "硬切，手电光束扫向黑暗处，直接接下一镜的墙面",
+      "transition": "cut"
     },
     {
       "scene": "废弃工厂车间",
@@ -147,8 +150,9 @@ scene 地点名分场，场末转场 transition。
       "emotion": "",
       "dialogue_or_narration": "",
       "ambience": "空旷车间混响底噪",
-      "sfx": "地面低频震颤的闷轰声、靴底碾过碎石的摩擦声",
+      "sfx": "地面低频震颤的闷轰声、靴底碾过碎石的摩擦声；BGM：低频弦乐持续音，随地面震颤加重",
       "duration_sec": 3,
+      "transition_note": "淡出至黑，收尾",
       "transition": "fadeblack"
     }
   ],
@@ -172,10 +176,10 @@ scene 地点名分场，场末转场 transition。
 | 机位：景别 / 角度 / 叙事功能 / 运镜 | shot_size + angle + shot_function（可空，留空即可）+ camera_move（全中文，取值来自 camera-hints 词库） |
 | 画面 | action（制作级详细描述，四层写全：机位与空间关系、环境与光线、动作链、表情与反应，量化到厘米/秒级，不写情绪）；台词行也写在 action 里：人物开口的动作之后另起一行 |
 | 环境：底噪 | ambience（这一镜所在空间本来的声音，同场连贯，没有留空） |
-| 音效：动作声 | sfx（画面里动作发出的声音，没有留空；不写配乐） |
+| 音效：动作声 | sfx（画面里动作发出的声音，没有留空；需要配乐时在末尾另起一句「BGM：情绪/风格/乐器/节奏」，视频模型自动生成配乐） |
 | 角色名（语气）：台词 | action 里的一行 + speaker + emotion + dialogue_or_narration（三字段与那一行逐字一致；旁白 speaker 填「旁白」，内心独白 emotion 标「内心」） |
 | 分场依据 | scene（地点名，每镜必填；同一场各镜填一样的地点名，时间光线写进画面） |
-| 切至：/叠化至：/淡出至黑：/闪白至： | 场末镜的 transition（cut 硬切 / dissolve 叠化 / fadeblack 黑场 / fadewhite 白场） |
+| 转场：… | 上一镜的 transition_note（本镜接下一镜的转场文字说明，相邻两镜之间都可写）+ transition（据文字填：cut 硬切缺省 / dissolve 叠化 / fadeblack 黑场 / fadewhite 白场） |
 
 ## 提示词师怎么用这份剧本
 
@@ -183,10 +187,11 @@ scene 地点名分场，场末转场 transition。
   一个动作节拍的剧本镜默认对应条内一镜，画面里有多个动作节拍时再按节拍拆成多个镜头（仍在同一条里）。
 - action → 提示词的主体 / 动作 / 环境与镜头细节（action 里「角色名（语气）：台词」那一行不抄进画面：它标的是人物在哪个动作之后开口，
   开口时机按它在动作链里的位置安排）；speaker / emotion / dialogue_or_narration → 声音段的台词原话与语气；
-  ambience → 声音段的环境音 { }；sfx → 声音段的音效。
+  ambience → 声音段的环境音 { }；sfx → 声音段的音效，sfx 里写了「BGM：…」的把配乐写进【声音】（视频模型自动生成，不需要 @音频），没写的不加配乐。
 - 机位行（shot_size/angle/shot_function/camera_move）是编剧给的默认镜头方案：**默认采纳并细化成 HappyWan 运镜写法**
   （中文术语转成标准景别运镜表述，补起落幅与速度），确有不妥才调整并在交接摘要说明。
-- scene 地点名 → 场景锚点与光线氛围（时间光线细节在 action 里）；transition 是场与场之间的转场意图，剪辑时落到场界缝；
+- scene 地点名 → 场景锚点与光线氛围（时间光线细节在 action 里）；transition_note 是相邻两镜之间的转场文字说明，
+  写了叠化/黑场/白场的在那一镜之后断开成条，剪辑落到这条之后的缝；
   分镜的 seam_to_next 管的是镜与镜之间的接缝，两者不冲突。
 
 ## 纪律提醒

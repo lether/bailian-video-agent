@@ -274,13 +274,40 @@ def _normalize_manifest(mf) -> dict:
 
 
 def _bad_transition(beats) -> str:
-    """场末转场意图白名单（与剪辑 seams 口径同源）：非法值报错让编剧自纠，缺省 cut 硬切。"""
+    """转场意图白名单（本镜接下一镜，相邻两镜之间都算；与剪辑 seams 口径同源）：非法值报错让编剧自纠，缺省 cut 硬切。"""
     for i, b in enumerate(beats):
         t = b.get("transition")
         if t is not None and t not in ffmpeg.SCRIPT_TRANSITIONS:
             return (f"第 {i + 1} 镜 transition 非法: {t}"
                     f"（可选 {'/'.join(ffmpeg.SCRIPT_TRANSITIONS)}，缺省 cut 硬切）")
     return ""
+
+
+# 相邻两镜之间的转场在剧本里是一句文字说明（写在音效之后：「转场：叠化，雨声先行」）；transition 枚举由文字派生，供剪辑落实——
+# 写了黑场/白场/叠化的按类型落缝，其余（硬切/动作切/匹配切/声音先行…）都是硬切
+_TRANSITION_WORDS = (("fadeblack", ("黑场", "黑屏", "到黑", "至黑", "切黑")),
+                     ("fadewhite", ("白场", "闪白", "到白", "至白")),
+                     ("dissolve", ("叠化", "溶解", "淡入淡出")))
+
+
+def transition_of(note) -> str:
+    """转场文字说明 → 剪辑可执行的转场类型（白名单之一）；没写或认不出的都是 cut 硬切。"""
+    text = str(note or "")
+    for kind, words in _TRANSITION_WORDS:
+        if any(w in text for w in words):
+            return kind
+    return "cut"
+
+
+def sync_beat_transition(b) -> None:
+    """以转场文字说明为准同步 transition（编剧只写了文字没填枚举、或两者不一致时按文字）；
+    没写文字的镜保留已填的 transition（只有枚举没有文字的旧稿，页面显示时回显成默认文字）。"""
+    if not isinstance(b, dict):
+        return
+    note = str(b.get("transition_note") or "").strip()
+    if note:
+        b["transition_note"] = note
+        b["transition"] = transition_of(note)
 
 
 # 台词不单独成段，写在画面里人物开口的那个动作节点上（一行「角色名（语气）：台词」，与前端 spDialLine 是同一条规则）：
@@ -309,6 +336,7 @@ async def script_create(ctx, args):
     beats = args["beats"]
     for b in beats if isinstance(beats, list) else []:
         sync_beat_dialogue(b)                                      # 台词字段以画面里的台词行为准
+        sync_beat_transition(b)                                    # 转场枚举以转场文字说明为准
     err = _bad_transition(beats)
     if err:
         return {"error": err}
@@ -333,6 +361,7 @@ async def script_update(ctx, args):
         return {"error": "beats 不能为空"}
     for b in beats if isinstance(beats, list) else []:
         sync_beat_dialogue(b)                                      # 只同步本次传入的镜；append/patch 时库内保留的旧镜不动
+        sync_beat_transition(b)
     err = _bad_transition(beats)
     if err:
         return {"error": err}
@@ -610,7 +639,7 @@ registry.register(
     "script_create", "S2 剧本生成：把故事（或用户直接给出的想法）写成制作台本——逐镜四行：标题行（镜头 N — X秒）/"
     "机位行（景别 / 角度 / 叙事功能 / 运镜，全中文）/ 画面（制作级详细描述，台词写在画面里）/ 声音（环境/音效）；"
     "提示词师再据它细化成可直接生成的提示词。"
-    "每镜 {scene, shot_size, angle, shot_function, camera_move, action, speaker, emotion, dialogue_or_narration, ambience, sfx, duration_sec, transition}："
+    "每镜 {scene, shot_size, angle, shot_function, camera_move, action, speaker, emotion, dialogue_or_narration, ambience, sfx, duration_sec, transition, transition_note}："
     "scene=地点名（分场依据，同场各镜相同，时间光线写进画面）；"
     "机位四段中文：shot_size 景别（远景/全景/中全景/中景/近景/特写/大特写）、angle 角度（平视/仰角/俯角/鸟瞰）、"
     "shot_function 叙事功能（建立镜头/插入镜头/过肩/反应镜头，可空）、camera_move 运镜（固定/推近/拉远/左摇/右摇/跟移/手持/环绕/升降…，词库见 camera-hints）；"
@@ -619,12 +648,15 @@ registry.register(
         "「角色名（语气）：台词」（整句台词独占一行），读的人看得出这句话是什么时候说的；"
         "再把这句台词填进 speaker/emotion/dialogue_or_narration（角色名/语气/台词原话，与画面里那一行逐字一致；"
         "旁白标「旁白」，内心独白 emotion 标「内心」），没有台词就留空；"
-        "声音：ambience=[环境] 环境底噪、sfx=[音效] 音效，没有就留空；"
+    "声音：ambience=[环境] 环境底噪、sfx=[音效] 音效，没有就留空；"
+    "需要配乐的段落，在 sfx 末尾另起一句写「BGM：情绪/风格/乐器/节奏」（如「BGM：轻快的尤克里里拨弦，中速」），视频模型据此自动生成配乐，不写则不加；"
     "剧本只写戏，不写来源章节等出处标注。"
     "每镜时长由内容决定、不设固定秒数（动作与台词实际需要多久就填多久，不为凑镜数切碎、不靠拉长空等）；"
     "画面写足制作级细节（机位与空间关系/环境与光线/动作链/表情与反应，每镜 80–150 字，字数与时长相称）；"
     "一镜一个叙事目的、最多一句台词一个说话人，一场多镜（至少 3 镜）；"
-    "每场最后一镜可写 transition 转场意图（cut 硬切缺省 / dissolve 叠化 / fadeblack 黑场 / fadewhite 白场），页面场末显示「切至：/叠化至：」等据此；"
+    "相邻两镜之间的转场用一句文字说明（transition_note，本镜接下一镜，写在音效之后的那一段）：如「叠化，雨声先行」「黑场停一秒再起」「硬切，动作接动作」——"
+    "同一时空的连续动作硬切可不写；全片最后一镜只在需要片尾淡出/闪白时写（如「转场：淡出至黑，收尾」）；"
+    "并按文字填 transition（cut 硬切缺省 / dissolve 叠化 / fadeblack 黑场 / fadewhite 白场：文字里写了叠化/黑场/白场的，提示词师在这一镜之后断开、剪辑在缝上落实）；"
     "一场多长由戏决定：不设场次时长上限，不为对齐生成时长凑时长、压时长或拆场（地点、时间或人物目标变化即另起一场）；"
     "预计超过 20 镜时分批写（每批不超过 20 镜：首批用本工具，后续 script_update mode=append）。草稿需用户确认。"
     "synopsis 直达模式（简报 synopsis=true）下可据概要简报直接产剧本，与概要一并确认。",
@@ -632,10 +664,12 @@ registry.register(
         "brief_id": {"type": "string"},
         "beats": {"type": "array", "items": {"type": "object"},
                   "description": "镜头数组（beats 的一拍 = 一镜）：每镜 {scene, shot_size, angle, shot_function, camera_move, action, "
-                                "speaker, emotion, dialogue_or_narration, ambience, sfx, duration_sec, transition}。"
+                                "speaker, emotion, dialogue_or_narration, ambience, sfx, duration_sec, transition, transition_note}。"
                                 "scene=地点名（同场各镜相同）；机位四段中文：shot_size=景别、angle=角度、shot_function=叙事功能（可空）、camera_move=运镜；"
                                 "action=画面（制作级详细描述：机位/光线/环境细节，量化到厘米/秒级；台词写在画面里人物开口的动作节点处，另起一行「角色名（语气）：台词」）；"
-                                "ambience=[环境]、sfx=[音效]；这句台词同时填 speaker/emotion/dialogue_or_narration（与画面里那一行一致）；"
+                                "ambience=[环境]、sfx=[音效，需要配乐时另起一句「BGM：情绪/风格/乐器/节奏」，模型自动生成配乐]；这句台词同时填 speaker/emotion/dialogue_or_narration（与画面里那一行一致）；"
+                                "transition=本镜接下一镜的转场（cut 缺省/dissolve 叠化/fadeblack 黑场/fadewhite 白场），"
+                                "transition_note=同一处转场的文字说明（页面台本显示为「转场：…」；两者一致，文字说明怎么接，枚举照文字填）；"
                                 "单镜时长由内容决定（不设固定秒数），画面写足制作级细节（每镜 80–150 字），一镜最多一句台词一个说话人"},
         "manifest": {"type": "object", "description": "S3 资产清单（随剧本一并产出，定妆照/场景/道具准备依据）：键名用英文 "
                     "characters/scenes/props，条目为字符串或 {name, appearance/description} 对象；"
@@ -677,8 +711,8 @@ registry.register(
     "wiperight 右擦除/wipeup 上擦除/wipedown 下擦除/slideleft 左滑/slideright 右滑/slideup 上滑/"
     "slidedown 下滑/circleopen 圆形展开/zoomin 推近；"
     "接缝按分镜预设（storyboard_get 的逐镜 seam_to_next：bridge 用 xfade，chain/cut/match 硬切；分镜带有用户要求产生的接缝检查结论 continuity_review 时从其结论）；"
-    "剧本场末转场意图（storyboard_get 的 scene_transitions，含 after_shot_idx/effect）"
-    "应落到对应场界缝：transition=xfade + effect 照抄，除非接缝检查结论另有要求；叠化时长不得超过相邻两片段较短者）、每镜裁剪 trims（shot_idx/in_sec/out_sec）、"
+    "剧本转场意图（storyboard_get 的 script_transitions：相邻两镜之间写了叠化/黑场/白场的，含 after_shot_idx/effect）"
+    "应落到对应缝：transition=xfade + effect 照抄，除非接缝检查结论另有要求；叠化时长不得超过相邻两片段较短者）、每镜裁剪 trims（shot_idx/in_sec/out_sec）、"
     "字幕 subtitles（start_sec/end_sec/text，成片时间线）、统一调色 color.preset、"
     "声音 audio（bgm_asset_id/jcut_sec 单条配乐，或 bgm_tracks=[{asset_id,start_sec,end_sec,volume,...}] 多条配乐叠加）。"
     "compose_video 的执行依据。",

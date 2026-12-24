@@ -271,7 +271,7 @@ XFADE_EFFECTS = {
     "circleopen": "circleopen", "zoomin": "zoomin",
 }
 
-# 剧本场末转场意图（beat.transition，S2 页面靠右标记据此显示）→ 剪辑 seams 口径：cut 硬切，其余映射 xfade 样式
+# 剧本相邻两镜之间的转场（beat.transition，由台本里的转场文字说明派生）→ 剪辑 seams 口径：cut 硬切，其余映射 xfade 样式
 SCRIPT_TRANSITIONS = ("cut", "dissolve", "fadeblack", "fadewhite")
 SCRIPT_TRANSITION_EFFECT = {"dissolve": "fade", "fadeblack": "fadeblack", "fadewhite": "fadewhite"}
 

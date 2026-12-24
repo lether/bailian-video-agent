@@ -102,7 +102,7 @@ def stage_of(db, project) -> dict:
             return st("S1", "主题规划", "直达简报待确认：brief_confirm")
         return st("S1", "主题规划", "向用户展示简报，获同意后 brief_confirm")
     if script is None:
-        return st("S2", "剧本生成", "script_create 把故事写成制作台本（逐镜：标题行/机位行/画面（台词写进画面）/声音（环境/音效），场末转场）与角色·场景·道具清单")
+        return st("S2", "剧本生成", "script_create 把故事写成制作台本（逐镜：标题行/机位行/画面（台词写进画面）/声音（环境/音效），逐镜转场）与角色·场景·道具清单")
     if script.status != "confirmed":
         if jload(script.content_json).get("stale"):
             # 故事改稿后剧本被同步回草稿：需按新故事修订，而不是原样重新确认
@@ -138,7 +138,7 @@ def stage_of(db, project) -> dict:
     if pending:
         return st("S6", "逐镜生成", f"生成镜头 {pending}（关键镜 candidates=2-3）")
     if plan is None:
-        return st("S8", "剪辑", "edit_plan_create 依据分镜接缝预设与剧本场末转场意图产出剪辑计划")
+        return st("S8", "剪辑", "edit_plan_create 依据分镜接缝预设与剧本转场意图产出剪辑计划")
     return st("S8", "剪辑", "compose_video 传 edit_plan_id 执行剪辑计划合成成片")
 
 
@@ -163,7 +163,7 @@ def _stage_pre(ctx, name, args):
         if prospective_longform(db, ctx.project, args):
             script = latest_script(db, pid)
             if script is None:
-                return _err("S2", "长视频产线缺剧本：先 script_create 产出制作台本（逐镜：标题行/机位行/画面（台词写进画面）/声音（环境/音效），场末转场）与资产清单。")
+                return _err("S2", "长视频产线缺剧本：先 script_create 产出制作台本（逐镜：标题行/机位行/画面（台词写进画面）/声音（环境/音效），逐镜转场）与资产清单。")
             if script.status != "confirmed":
                 return _err("S2", "剧本尚未获用户确认：展示后 script_confirm 再拆分镜。")
 
@@ -174,7 +174,7 @@ def _stage_pre(ctx, name, args):
             plan = db.scalars(select(EditPlan).where(EditPlan.storyboard_id == sb.id)).first()
             if plan is None:
                 return _err("S8", "长视频合成缺剪辑计划：先 edit_plan_create 依据分镜接缝预设（seam_to_next）"
-                                  "与剧本场末转场意图产出逐缝转场/裁剪/调色/声音计划。")
+                                  "与剧本转场意图产出逐缝转场/裁剪/调色/声音计划。")
     return None
 
 

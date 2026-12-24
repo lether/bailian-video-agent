@@ -1219,9 +1219,10 @@ def confirm_brief(bid: str):
 
 
 # 剧本内联编辑白名单：只允许改文字字段，时长/其余结构键保留原值（下游分镜/预算依赖）。
-# 剧本是制作台本（一拍 = 一镜）：机位四段（景别/角度/叙事功能/运镜）+ 画面（台词写在画面里人物开口的动作节点上）+ 声音（环境/音效）；sound 为旧稿兼容字段
+# 剧本是制作台本（一拍 = 一镜）：机位四段（景别/角度/叙事功能/运镜）+ 画面（台词写在画面里人物开口的动作节点上）+ 声音（环境/音效）
+# + 镜尾转场文字说明（transition_note，本镜接下一镜；transition 枚举由它派生）；sound 为旧稿兼容字段
 _BEAT_TEXT_FIELDS = ("scene", "shot_size", "angle", "shot_function", "camera_move", "action",
-                     "speaker", "emotion", "dialogue_or_narration", "ambience", "sfx", "sound")
+                     "speaker", "emotion", "dialogue_or_narration", "ambience", "sfx", "sound", "transition_note")
 
 
 class ScriptBeatsIn(BaseModel):
@@ -1239,6 +1240,7 @@ def save_script_beats(script_id: str, body: ScriptBeatsIn):
         old = c.get("beats") or []
         if len(body.beats) != len(old):
             raise HTTPException(400, "镜头数不一致：内联编辑不增删镜头，增删请走对话 Agent")
+        from .tools.pipeline import mark_storyboards_stale, transition_of
         merged = []
         for i, (ob, nb) in enumerate(zip(old, body.beats)):
             mb = dict(ob)
@@ -1248,11 +1250,7 @@ def save_script_beats(script_id: str, body: ScriptBeatsIn):
                     mb[k] = v if isinstance(v, str) else ("" if v is None else str(v))
                     if isinstance(mb[k], str):
                         mb[k] = mb[k].strip()
-            if "transition" in nb:                      # 场末转场意图：白名单校验后合并（未传保留旧值）
-                if nb["transition"] not in ffmpeg.SCRIPT_TRANSITIONS:
-                    raise HTTPException(400, f"第 {i + 1} 镜 transition 非法: {nb['transition']}"
-                                             f"（可选 {'/'.join(ffmpeg.SCRIPT_TRANSITIONS)}）")
-                mb["transition"] = nb["transition"]
+            mb["transition"] = transition_of(mb.get("transition_note"))   # 转场以台本里的文字说明为准：枚举由文字派生，删掉文字即硬切
             if not (mb.get("action") or mb.get("dialogue_or_narration")):
                 raise HTTPException(400, f"第 {i + 1} 镜画面与台词不能同时为空")
             merged.append(mb)
@@ -1261,7 +1259,6 @@ def save_script_beats(script_id: str, body: ScriptBeatsIn):
         c.pop("stale", None)
         s.content_json = jdump(c)
         s.status = "draft"
-        from .tools.pipeline import mark_storyboards_stale
         stale = mark_storyboards_stale(db, s.project_id)   # 与对话改稿同口径：已确认分镜回草稿
         p = db.get(Project, s.project_id)
         if p is not None:
@@ -1283,7 +1280,9 @@ _SCRIPT_FORMAT_RULE = ("片语的剧本是制作台本，逐镜四行：标题�
                        "scene 写地点名（同场各镜相同）；action=画面：制作级详细描述，四层写全——机位与空间关系、环境与光线、动作链（起—过程—结果）、表情与反应，量化到厘米/秒级，不写心理抒情，不写成一两句梗概；"
                        "台词不单独成段、写进画面里人物开口的动作节点上：动作写到哪一步开口，就在哪一行之后另起一行写「角色名（语气）：台词」（整句台词独占一行）；"
                        "再把这句台词填进 speaker/emotion/dialogue_or_narration（与画面里那一行逐字一致；旁白标「旁白」，内心独白 emotion 标「内心」）；"
-                       "声音：ambience=[环境]、sfx=[音效]。")
+                       "声音：ambience=[环境]、sfx=[音效]（sfx 里带「BGM：…」的是给视频模型的配乐类型说明，改稿时照原样保留，除非修改诉求涉及配乐）；"
+                       "相邻两镜之间的转场在本镜音效之后另起一段「转场：…」，用一句文字说明本镜接下一镜怎么接（transition_note，如「转场：叠化，雨声先行」"
+                       "「转场：黑场停一秒再起」；同一时空连续动作的硬切可不写，全片最后一镜只在需要片尾淡出/闪白时写），改稿时照原样保留，除非修改诉求涉及转场。")
 
 _BEAT_REVISE_SYS = """你是剧本改稿编剧。只重写用户指定的当前场次（这一镜），其余镜头与角色/场景/道具清单一律不动。""" + _SCRIPT_FORMAT_RULE + """
 硬约束：
@@ -1292,7 +1291,7 @@ _BEAT_REVISE_SYS = """你是剧本改稿编剧。只重写用户指定的当前�
 - 画面只写看得见的动作和细节，不写抒情句、比喻与心理描写；台词要有潜台词，不用对白交代剧情；
 - 本镜时长（duration_sec）不变，台词量与时长匹配，不注水不删关键情节；
 - 保留本镜核心内容，只按修改诉求调整。
-严格输出 JSON（不要 markdown 围栏）：{"beat": {"scene": "地点名", "shot_size": "景别", "angle": "角度", "shot_function": "叙事功能（可空）", "camera_move": "运镜", "action": "画面：制作级详细描述，台词在人物开口的动作节点处另起一行「角色名（语气）：台词」", "speaker": "角色名或旁白（无台词留空）", "emotion": "语气（可空，内心独白标内心）", "dialogue_or_narration": "台词/旁白原话（与画面里那一行逐字一致，可空）", "ambience": "环境底噪（可空）", "sfx": "音效（可空）"}, "note": "一句话改动说明"}"""
+严格输出 JSON（不要 markdown 围栏）：{"beat": {"scene": "地点名", "shot_size": "景别", "angle": "角度", "shot_function": "叙事功能（可空）", "camera_move": "运镜", "action": "画面：制作级详细描述，台词在人物开口的动作节点处另起一行「角色名（语气）：台词」", "speaker": "角色名或旁白（无台词留空）", "emotion": "语气（可空，内心独白标内心）", "dialogue_or_narration": "台词/旁白原话（与画面里那一行逐字一致，可空）", "ambience": "环境底噪（可空）", "sfx": "音效（可空）", "transition_note": "本镜接下一镜的转场文字说明（可空，照原样保留，除非修改诉求涉及转场）"}, "note": "一句话改动说明"}"""
 
 
 def _beat_excerpt(b: dict) -> str:
@@ -1311,6 +1310,10 @@ def _beat_excerpt(b: dict) -> str:
         parts.append(f"音效：{b['sfx']}")
     if b.get("sound"):
         parts.append(f"声音：{b['sound']}")
+    # 只有枚举没有文字的旧稿回显成类型名，与页面台本一致（转场是接下一镜的，摘录里点明免得被当成接上一镜）
+    tr = b.get("transition_note") or {"dissolve": "叠化", "fadeblack": "黑场", "fadewhite": "闪白"}.get(b.get("transition"), "")
+    if tr:
+        parts.append(f"转场（接下一镜）：{tr}")
     return "\n".join(parts)
 
 
@@ -1326,7 +1329,7 @@ _SCENE_REVISE_SYS = """你是剧本改稿编剧。只重写用户指定的当前
 - 画面只写看得见的动作和细节，不写抒情句、比喻与心理描写；台词要有潜台词，不用对白交代剧情；
 - 输出镜头数与各镜 duration_sec 必须和输入完全一致（不增删镜、不改时长），本场总时长不变；台词量与时长匹配，不注水不删关键情节；
 - 一镜一个叙事目的、最多一句台词一个说话人；保留本场核心事件与情绪走向，只按修改诉求调整。
-严格输出 JSON（不要 markdown 围栏）：{"beats": [{"scene": "地点名", "shot_size": "景别", "angle": "角度", "shot_function": "叙事功能（可空）", "camera_move": "运镜", "action": "画面：制作级详细描述，台词在人物开口的动作节点处另起一行「角色名（语气）：台词」", "speaker": "角色名或旁白（无台词留空）", "emotion": "语气（可空，内心独白标内心）", "dialogue_or_narration": "台词/旁白原话（与画面里那一行逐字一致，可空）", "ambience": "环境底噪（可空）", "sfx": "音效（可空）"}], "note": "一句话改动说明"}"""
+严格输出 JSON（不要 markdown 围栏）：{"beats": [{"scene": "地点名", "shot_size": "景别", "angle": "角度", "shot_function": "叙事功能（可空）", "camera_move": "运镜", "action": "画面：制作级详细描述，台词在人物开口的动作节点处另起一行「角色名（语气）：台词」", "speaker": "角色名或旁白（无台词留空）", "emotion": "语气（可空，内心独白标内心）", "dialogue_or_narration": "台词/旁白原话（与画面里那一行逐字一致，可空）", "ambience": "环境底噪（可空）", "sfx": "音效（可空）", "transition_note": "本镜接下一镜的转场文字说明（可空，照原样保留，除非修改诉求涉及转场）"}], "note": "一句话改动说明"}"""
 
 
 async def _revise_scene(cur_list: list, body: BeatReviseIn, canon_block: str, prev_txt: str,

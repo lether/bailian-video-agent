@@ -317,17 +317,18 @@ async def storyboard_get(ctx, args):
     out = {"storyboard_id": sb.id, "version": sb.version, "status": sb.status,
            "spec": jload(sb.spec_json), "voices": jload(ctx.project.voices_json, {}),
            "shots": [_shot_summary(s) for s in shots]}
-    st = _scene_transitions(ctx, shots)
+    st = _script_transitions(ctx, shots)
     if st:
-        out["scene_transitions"] = st   # 剧本场末转场意图：剪辑师据此落场界缝（缺省硬切不列）
+        out["script_transitions"] = st   # 剧本转场意图（相邻两镜之间的叠化/黑场/白场）：剪辑师据此落到对应缝（硬切不列）
     return out
 
 
-def _scene_transitions(ctx, shots) -> list:
-    """从最新剧本取场末拍 transition 意图，映射成剪辑 seams 口径（cut 硬切为缺省不列）。
-    按分镜条覆盖的剧本镜头区间（beat_idx–beat_idx_end）找场末拍所在的分镜条：条末恰是场末才落剪辑缝
-    （after_shot_idx 为该条的 idx，缝位=其后）；场界落在多镜条内部（跨场硬切并进同一次生成）时
-    转场由这条视频自己完成，不落缝。"""
+def _script_transitions(ctx, shots) -> list:
+    """从最新剧本取各镜 transition 意图（本镜接下一镜的转场方式：相邻两镜之间都算，不限于场末），
+    映射成剪辑 seams 口径（cut 硬切为缺省不列；全片最后一镜之后没有下一条，也不列——片尾淡出由提示词师
+    写进最后一条提示词的结尾）。按分镜条覆盖的剧本镜头区间（beat_idx–beat_idx_end）找这一镜所在的分镜条：
+    它恰是条末才落剪辑缝（after_shot_idx 为该条的 idx，缝位=其后）；转场位置落在多镜条内部（提示词师没有在
+    那一镜之后断开，转场由这条视频自己完成）时不落缝。"""
     s = ctx.db.scalars(select(Script).where(Script.project_id == ctx.project.id)
                        .order_by(Script.created_at.desc()).limit(1)).first()
     if s is None:
@@ -335,9 +336,8 @@ def _scene_transitions(ctx, shots) -> list:
     beats = (jload(s.content_json) or {}).get("beats") or []
     out = []
     for i, b in enumerate(beats):
-        nxt = beats[i + 1] if i + 1 < len(beats) else None
-        if nxt is not None and (nxt.get("scene") or "").strip() == (b.get("scene") or "").strip():
-            continue                                    # 场内拍：转场意图只看场末拍
+        if i + 1 >= len(beats):
+            break                                       # 全片最后一镜之后没有下一条：不落剪辑缝
         t = b.get("transition") or "cut"
         if t == "cut":
             continue
@@ -346,12 +346,12 @@ def _scene_transitions(ctx, shots) -> list:
         for sh in shots:
             b0, b1 = _beat_span(sh)
             if b0 is not None and b0 <= i:
-                # 剧本一镜拆成多条分镜时取最后一条；场界在条内（b1 > i）则转场由这条视频自己完成
+                # 剧本一镜拆成多条分镜时取最后一条；转场位置在条内（b1 > i）则转场由这条视频自己完成
                 inside = b1 > i
                 last_shot = None if inside else sh
         if inside:
-            continue                                    # 场界落在多镜条内部：不落剪辑缝
-        out.append({"scene": (b.get("scene") or "").strip(), "end_beat_idx": i,
+            continue                                    # 转场位置落在多镜条内部：不落剪辑缝
+        out.append({"scene": (b.get("scene") or "").strip(), "beat_idx": i,
                     "after_shot_idx": last_shot.idx if last_shot is not None else None,
                     "transition": t, "effect": ffmpeg.SCRIPT_TRANSITION_EFFECT.get(t, "fade")})
     return out
@@ -454,9 +454,7 @@ registry.register(
                                    "系统自动绑定每镜 refs，生成时自动升级 r2v 参考模式"},
         "total_duration": {"type": "integer"},
         "shots": {"type": "array", "items": {"type": "object", "properties": {
-            "prompt": {"type": "string", "description": "本条生成提示词（可直接提交视频模型）：单镜条按 HappyWan 官方公式写成一段"
-                       "（主体+场景+动作或事件+参考素材如有，按需补美学/风格化+景别运镜，如『橘猫从窗台跃上屋顶，尾巴轻扫，中景缓慢推近』）；"
-                       "多镜条按【主体】【动作事件】【镜头控制】【声音】四要素分段、条内按剧本镜头逐个写（镜头一｜0–8 秒…）；"
+            "prompt": {"type": "string", "description": "本条生成提示词（写法见工具说明与 wan-video-prompting），如『橘猫从窗台跃上屋顶，尾巴轻扫，中景缓慢推近』；"
                        "禁止『生成一个…视频』『视频Ns』等指令/参数式写法与时长核算算式（会被拦截）"},
             "duration": {"type": "integer",
                          "description": f"秒，2–{config.max_video_duration()}（一条 = 一次生成；多镜条 = 条内各镜头时长之和，尽量组织到上限）"},

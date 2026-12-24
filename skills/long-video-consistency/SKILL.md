@@ -18,7 +18,7 @@ description: 长视频多镜头一致性原理与逐缝裁决：身份锁/锚点
 2. 分镜（S4）：storyboard_create 填 style（全局风格/光线/色调，全片只声明一次）与 characters（角色外观逐字块）。系统把二者逐字注入每镜提示词（身份锁），anchors 设定图自动绑定每镜参考；全片色调卡的色调说明同样由系统逐镜注入（[全片色调]），色调卡不进 anchors（色卡画面不传给视频模型）。
 3. 逐镜生成（S6）：generate_video。动作连续的接缝传 chain_from_shot_id（上镜尾帧=本镜首帧，像素级咬合）；关键镜头 candidates=2-3 批量候选。
 4. 选片（S6 之后）：多候选由用户预览后选定，select_shot_asset 换产物；产物不做自动核查，用户明确要求检查某条视频时才用 review_video / review_continuity 按需拉片。
-5. 剪辑合成（S8）：接缝预设（seam_to_next）与场末转场意图落 edit_plan_create，compose_video 传 edit_plan_id 执行（逐缝转场/裁剪/调色/J-cut/BGM）。
+5. 剪辑合成（S8）：接缝预设（seam_to_next）与剧本转场意图（相邻两镜之间写了叠化/黑场/白场的）落 edit_plan_create，compose_video 传 edit_plan_id 执行（逐缝转场/裁剪/调色/J-cut/BGM）。
 
 ## 逐缝裁决表（分镜阶段定接缝预设，该续才续，该切就切）
 | 接缝情形 | 裁决 | 做法 |

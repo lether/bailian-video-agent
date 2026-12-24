@@ -1603,7 +1603,7 @@ def test_script_no_source_annotation_contract():
 def test_script_production_script_format_contract():
     """剧本 = 制作台本（用户裁定对齐 Pixo 式台本，机位/音频术语一律中文）：逐镜四行——标题行/机位行
     （shot_size 景别 / angle 角度 / shot_function 叙事功能 / camera_move 运镜，全中文，取值查 camera-hints 词库）/
-    画面（制作级详细描述，台词写进画面里人物开口的动作节点上）/ 声音（ambience 环境 / sfx 音效）；scene 为地点名分场，场末转场保留；
+    画面（制作级详细描述，台词写进画面里人物开口的动作节点上）/ 声音（ambience 环境 / sfx 音效）；scene 为地点名分场，相邻两镜之间的转场用一句文字说明；
     shot_hints 退役、sound 仅作旧稿兼容；工具描述 / 编剧提示词 / Skill / 内联白名单 / 改稿提示词 / 自检轮 /
     审查量规同口径；提示词师默认采纳机位行并细化。"""
     from backend import app as appmod
@@ -1644,6 +1644,85 @@ def test_script_production_script_format_contract():
     cam = skills.load("screenwriting-craft", ref="references/camera-hints.md")
     for kw in ("shot_size", "angle", "shot_function", "camera_move", "远景", "平视", "建立镜头", "跟移"):
         assert kw in cam
+
+
+def test_sound_design_reference_contract():
+    """配音音效设计参考（逐镜配置人声/环境/音效/配乐）：screenwriting-craft/references/sound-design.md 进 L3 索引，
+    并写进 Skill 的参考文件使用指引；参考文件不预注入编剧上下文，所以核心规则（配乐按情绪段进出、四层声音主次、
+    关键台词留白、语气写得出来）同时写进 Skill 正文——规则只放在参考里等于没写。审核清单同口径。"""
+    from backend.harness import skills
+    assert "references/sound-design.md" in skills.list_refs("screenwriting-craft")
+    assert "配音音效设计" in skills.summary()                      # L1 摘要看得出这份工艺
+    skill = skills.load("screenwriting-craft")
+    assert "references/sound-design.md" in skill                    # 手写的参考文件使用指引里有它
+    for kw in ("渐弱收住", "戛然而止", "留白", "音量很轻"):
+        assert kw in skill
+    doc = skills.load("screenwriting-craft", ref="references/sound-design.md")
+    assert "消化自" in doc                                        # 调研后消化重写，非照搬
+    for kw in ("ambience", "sfx", "BGM：", "内心", "旁白", "留白", "渐弱收住", "戛然而止",
+               "一镜 1–2 个", "情绪 + 乐器", "旁白每秒不超过 4 字"):
+        assert kw in doc
+    assert "BGM：低沉的弦乐持续音" in doc                          # 配乐句式与制作台本示例一致
+    checklist = skills.load("screenwriting-craft", ref="references/review-checklist.md")
+    assert "sound-design" in checklist and "让路" in checklist
+
+
+def test_advanced_craft_in_screenplay_contract():
+    """官方指南进阶创作技巧融入剧本侧（用户要求）：镜头语言 / 节奏控制 / 光影美学与真实感写进编剧 Skill 的拟写流程与正文
+    （剧本参考不预注入编剧上下文，规则只放在参考里等于没写）；文戏、武戏各成一份剧本参考，进 L3 索引并在 Skill 留写法要点与入口。"""
+    from backend.harness import skills
+    skill = skills.load("screenwriting-craft")
+    # 节奏控制进规划：拟写流程第 2 步拆节拍、定快慢，正文有专节；快慢不靠硬拉硬压时长
+    assert "先拉场次表、拆节拍" in skill and "## 节奏控制" in skill
+    assert "紧张不等于快切" in skill and "不设固定秒数" in skill
+    # 镜头语言：一镜三件事、运镜起落幅、先后两种运镜的转折点挂在本镜的动作事件上
+    assert "## 机位行怎么写（镜头语言" in skill
+    for kw in ("从哪里拍", "起幅", "落幅", "不镜内切镜"):
+        assert kw in skill
+    # 光影美学与真实感：光从哪里来、照亮哪里；空词改成可见画面
+    assert "## 光影与真实感" in skill
+    for kw in ("光从哪里来", "照亮哪里", "电影感"):
+        assert kw in skill
+    # 文戏 / 武戏：两份参考进索引，Skill 留写法要点与入口；参考按制作台本重写，示例就是台本
+    refs = skills.list_refs("screenwriting-craft")
+    for ref in ("references/emotive-scenes.md", "references/action-scenes.md"):
+        assert ref in refs and ref in skill
+        doc = skills.load("screenwriting-craft", ref=ref)
+        assert "消化自" in doc and "机位：" in doc and "画面：" in doc
+    # 加载方式走三层披露（用户裁定：不预注入）：规划步骤写明动笔前用 load_skill 加载对应参考
+    assert 'load_skill(name="screenwriting-craft", ref="references/emotive-scenes.md")' in skill
+    wen = skills.load("screenwriting-craft", ref="references/emotive-scenes.md")
+    for kw in ("角色名（语气）：台词", "触发", "幅度", "视线", "反应镜头"):
+        assert kw in wen
+    wu = skills.load("screenwriting-craft", ref="references/action-scenes.md")
+    for kw in ("不越轴", "manifest.props", "关键动作", "受力", "停顿"):
+        assert kw in wu
+    cam = skills.load("screenwriting-craft", ref="references/camera-hints.md")
+    for kw in ("升格", "拉焦", "甩镜"):                      # 特殊拍法词库进了机位词库
+        assert kw in cam
+
+
+def test_non_realistic_style_contract():
+    """非写实风格（官方进阶技巧）的落位：它是提示词写法，提示词师必读参考里已有（随 skill_refs 预注入），不重复写；
+    缺的是画风被锁定的两处——简报风格栏（全片画风只声明一次，色调卡/设定图/分镜提示词都以它为准）与资产准备
+    （设定图绑定每镜作参考，参考生成默认延续参考图画风：图画成写实，视频就被带回写实）。剧本侧只留一条防冲突，
+    审查在生成前核对设定图画风。"""
+    from backend.harness import skills, workers
+    registry._ensure_loaded()
+    # 提示词侧（已有）：官方公式在提示词师必读参考里，派发时全文预注入
+    adv = skills.load("happywan-prompt-recipes", ref="references/advanced-craft.md")
+    assert "## 非写实风格" in adv and "风格词 + 主体动作 + 场景 + 重点视觉特征" in adv
+    assert "happywan-prompt-recipes/references/advanced-craft.md" in workers.WORKERS["storyboarder"]["skill_refs"]
+    # 简报：风格栏写清风格词与看得见的特征，不只写风格名
+    story = skills.load("story-craft")
+    assert "不只写一个风格名" in story and "看得见的特征" in story
+    # 资产准备：三类图同一组风格词，不写与画风冲突的写实词
+    am = workers.WORKERS["asset-manager"]["system"]
+    assert "非写实画风" in am and "同一组风格词" in am and "照片级" in am
+    # 剧本：画面按画风写，不写与画风冲突的写实细节
+    assert "非写实画风" in skills.load("screenwriting-craft")
+    # 审查：生成前核对设定图画风与简报一致
+    assert "非写实画风" in skills.load("review-craft")
 
 
 def test_script_dialogue_in_action_contract():
@@ -1718,6 +1797,49 @@ def test_storyboard_prompt_formula_contract():
     assert "完整示例" in skill and "交接摘要" in skill   # 对齐官方：要有输入→落库→交接摘要的完整走样，不只片段示例
     tpl = skills.load("wan-video-prompting", ref="templates/storyboard-template.md")
     assert "动作或事件" in tpl and "三态" in tpl
+
+
+def test_prompt_writing_elements_contract():
+    """官方「提示词要素写作」的逐要素写作标准进提示词 Skill（用户要求：写作要素和标准要写明）：
+    基础公式四要素与高级公式四段（整体设定、分镜设计各自的子项）逐项有写作标准，落在官方写法模式库 happywan-prompt-recipes；
+    提示词师主 Skill 给出每个官方要素在产线里的落点；声音类型的官方特殊字符（台词「」/音效{ }/语气「< >」/字幕" "）
+    在主 Skill 写成速查表并进自检——剧本的台词行与音效不带这些标记，转写进提示词时必须按官方标记改写。"""
+    from backend.harness import skills
+    recipes = skills.load("happywan-prompt-recipes")
+    assert "## 写作要素与标准" in recipes and "官方两条公式" in recipes
+    for kw in ("前景、背景、空间氛围", "关键步骤和因果关系", "视频类型、核心事件、整体调性",
+               "地点、时间、天气、空间关系", "稳定的音色或声线", "光线、色彩、材质、构图、质感、氛围",
+               "跨镜头保持一致的外观、服装、道具归属、场景布局和画风",
+               "景别、角度、构图、机位、焦点、镜头类型、运镜、切镜与衔接"):
+        assert kw in recipes, kw
+    main = skills.load("wan-video-prompting")
+    assert "官方要素在产线里的落点" in main and "写作要素与标准" in main
+    assert "整体设定·场景" in main and "整体设定·全局控制" in main
+    for marker in ("「 」", "{ }", "「< >」", '" "'):
+        assert marker in main, marker
+    assert "台词没有写成英文引号" in main and "换成官方标记" in main
+
+
+def test_prompt_elements_reference_contract():
+    """官方「提示词要素写作」一节放不进正文的注意要点另立参考文档（用户要求）：
+    happywan-prompt-recipes/references/prompt-elements.md 收公式升级条件、每类素材能参考什么、镜头编号与时间戳两种写法、
+    负向提示对照表与官方 30 秒完整示例；模式库正文与进阶创作参考（advanced-craft）各留一条软链接指向它。"""
+    from backend.harness import skills
+    ref = skills.load("happywan-prompt-recipes", ref="references/prompt-elements.md")
+    for heading in ("## 动笔顺序与公式升级条件", "## 引用参考素材", "## 分镜与时间戳", "## 负向提示",
+                    "## 官方完整示例"):
+        assert heading in ref, heading
+    for kw in ("镜头编号写法", "时间戳写法", "00:00.0–00:03.1", "保留雨声和脚步声",
+               "概要 → 参考素材绑定 → 整体设定 → 分镜设计"):
+        assert kw in ref, kw
+    # 软链接：模式库正文（写作要素一节 + L3 索引）与进阶创作参考里都能找到它
+    recipes = skills.load("happywan-prompt-recipes")
+    assert "见 references/prompt-elements.md" in recipes and "提示词要素写作注意要点" in recipes
+    assert "references/prompt-elements.md" in skills.load("happywan-prompt-recipes", ref="references/advanced-craft.md")
+    # 要素写作里「详见…」指到进阶创作技巧的内容（单镜写法/光影对照表/非写实口径），进阶创作参考里要有落点
+    adv = skills.load("happywan-prompt-recipes", ref="references/advanced-craft.md")
+    for kw in ("可以交织着写", "先分主次", "闪光灯", "冷暖交织", "默认延续参考素材的风格"):
+        assert kw in adv, kw
 
 
 def test_storyboard_generation_organization_contract():
@@ -2101,3 +2223,44 @@ async def test_compose_duration_fallback_when_probe_fails(db, session, project, 
     assert "asset_id" in r, r
     meta = jload(db.get(Asset, r["asset_id"]).meta_json)
     assert meta["duration_sec"] == pytest.approx(6.0) and meta["duration_estimated"] is True, meta
+
+
+def test_storyboarder_prompt_chain_contract():
+    """提示词师链路的职责分层（全面梳理后的约定）：同一条规则的完整写法只在一处，其余层只留口径。
+    角色提示词只讲职责、流程与系统代劳事项（音色 / 色调卡 / 工具拦截），切镜组织、景别运镜与写法细则以主 Skill 各节为唯一出处；
+    自检修订轮只点名五组清单与高频失分项，清单全文在主 Skill 文末「自检流程」；切镜速查参考不再复述拆镜规则。
+    篇幅守卫：规则上下文曾因逐处补写膨胀，同一条组织生成细则在角色提示词 / 工具描述 / 主 Skill / 速查参考里各写了一遍。
+    新增规则先定唯一出处；要放宽上限，先确认是在补缺口而不是重复。"""
+    from backend.harness import skills, workers
+    registry._ensure_loaded()
+    spec = workers.WORKERS["storyboarder"]
+    role_prompt = spec["system"]
+    skill = skills.load("wan-video-prompting")
+    grammar = skills.load("wan-video-prompting", ref="references/shot-grammar.md")
+    limit = str(config.max_video_duration())
+    rule = "只有要单独重做、单独换参考或首尾帧咬合"
+    # 组织生成细则的唯一出处是主 Skill「切镜工艺」（自检清单引用一次）
+    assert rule not in role_prompt
+    assert skill.count(rule) == 2
+    assert "beat_idx_end" in grammar and rule not in grammar       # 速查参考只留指向，不复述拆镜规则
+    assert "一个动作节拍的剧本镜" not in grammar
+    # 角色提示词只留口径：组织生成、公式与细则指向各一句
+    for kw in ("组织", limit, "动作或事件", "四要素", "wan-video-prompting「切镜工艺」"):
+        assert kw in role_prompt, kw
+    assert "按段落类型定景别运镜" not in role_prompt             # 景别运镜时长表不再进角色提示词
+    # 自检修订轮：五步 + 五组点名 + 高频失分项，清单全文在主 Skill
+    critique = workers.STORYBOARD_CRITIQUE_PROMPT
+    assert "A 组织与覆盖 / B 提示词写法 / C 声音与台词 / D 素材绑定与身份锁 / E 改稿纪律" in critique
+    assert "对单按五组检查表逐项过" not in critique
+    assert "## 自检流程" in skill and "- [ ] 组织正确" in skill
+    # 写法导航：按动笔步骤指向唯一出处，并标明哪些参考已预注入
+    assert "## 写法导航" in skill and skill.index("## 写法导航") < skill.index("## 拟写流程")
+    recipes = skills.load("happywan-prompt-recipes")
+    for ref in ("references/sound-craft.md（预注入）", "references/advanced-craft.md（预注入）",
+                "references/editing-and-fixes.md（预注入）"):
+        assert ref in recipes, ref
+    # 篇幅守卫
+    ctx = "\n".join([role_prompt, workers.WORKER_DISCIPLINE, skill, recipes]
+                    + [skills.load(r.split("/")[0], ref=r.split("/", 1)[1]) for r in spec["skill_refs"]])
+    assert len(role_prompt) <= 2000 and len(critique) <= 1000
+    assert len(ctx) <= 44000, len(ctx)

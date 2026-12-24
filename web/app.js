@@ -1459,6 +1459,8 @@ function spBeatText(b) {
   if (b.sfx) parts.push(`音效：${one(b.sfx)}`);
   const snd = typeof b.sound === "string" ? b.sound : (b.sound ? JSON.stringify(b.sound) : "");
   if (snd) parts.push(...snd.split(/\n[ \t]*\n+/).filter(Boolean));   // 自由声音文本按原有空行成段
+  const tr = spTransNote(b);
+  if (tr) parts.push(`转场：${one(tr)}`);   // 本镜接下一镜的转场文字说明（相邻两镜之间）：台本最后一段
   return parts.join("\n\n");
 }
 /* 机位段回填四个字段：按斜杠切段，「运镜：」段是运镜，「—」是空位，其余依次为景别 / 角度 / 叙事功能 */
@@ -1477,12 +1479,12 @@ function spParseCam(text, b) {
   b.shot_function = rest.slice(2).join(" / ");
   b.camera_move = move;
 }
-/* 台本文本回填字段：按空行分段，段首「机位：/画面：/环境：/音效：」决定归属；
+/* 台本文本回填字段：按空行分段，段首「机位：/画面：/环境：/音效：/转场：」决定归属；
    画面的逐行里，行首是「角色名（语气）：台词」的那一行是台词行——第一条进台词字段（一镜一个说话人），
    多出的台词行与其余各行按书写顺序留在画面；画面之外单独写的台词归到画面末尾；认不出的段原样存 sound（加写的内容不丢） */
 function spParseBeatText(text, b) {
   const amb = [], sfx = [], free = [], lines = [];   // lines：画面的逐行（动作描述与台词行按书写顺序）
-  let dial = null;
+  let dial = null, tr = "";
   const add = (ln) => {
     const d = spDialLine(ln);
     if (d && !dial) dial = d;
@@ -1498,6 +1500,7 @@ function spParseBeatText(text, b) {
     else if ((m = /^画面\s*[:：]\s*(.*)$/.exec(rows[0]))) { if (m[1]) add(m[1]); rows.slice(1).forEach(add); }
     else if ((m = /^环境\s*[:：]\s*(.*)$/.exec(rows[0]))) amb.push(rest ? `${m[1]}\n${rest}` : m[1]);
     else if ((m = /^音效\s*[:：]\s*(.*)$/.exec(rows[0]))) sfx.push(rest ? `${m[1]}\n${rest}` : m[1]);
+    else if ((m = /^转场\s*[:：]\s*(.*)$/.exec(rows[0]))) tr = rest ? `${m[1]}\n${rest}` : m[1];   // 转场文字说明整段归 transition_note
     else if (spDialLine(rows[0])) rows.forEach(add);   // 画面之外单独写的台词（旧写法）：归到画面末尾，位置即最后一个动作之后
     else free.push(rest ? `${rows[0]}\n${rest}` : rows[0]);
   });
@@ -1508,6 +1511,7 @@ function spParseBeatText(text, b) {
   b.emotion = dial ? dial.emotion : "";
   b.dialogue_or_narration = dial ? dial.text : "";
   b.sound = free.join("\n\n");
+  b.transition_note = tr.trim();
 }
 function scriptLiveFill(el, b, n) {
   const title = `镜头 ${n} — ${b.duration_sec ? `${b.duration_sec}秒` : "…"}`;
@@ -1999,12 +2003,13 @@ async function saveStory() {
 }
 
 /* ---------- 剧本视图（S2 制作台本：据故事创作或直接生成）：全文可编辑 + 每场内联 AI 对话改稿 ---------- */
-/* 内联编辑白名单（与后端 _BEAT_TEXT_FIELDS 同口径）：机位四段全中文；ambience/sfx 为独立音轨，sound 保留为旧稿兼容字段 */
-const BEAT_TEXT_FIELDS = ["scene", "shot_size", "angle", "shot_function", "camera_move", "action", "speaker", "emotion", "dialogue_or_narration", "ambience", "sfx", "sound"];
-/* 场末转场意图 → 样张转场行文案（与后端 ffmpeg.SCRIPT_TRANSITIONS 同口径）；点转场行可改，存场末镜 transition */
-const SP_TRANS = [["cut", "硬切", "切至："], ["dissolve", "叠化", "叠化至："],
-                  ["fadeblack", "黑场", "淡出至黑："], ["fadewhite", "白场", "闪白至："]];
-const spTrans = (t) => SP_TRANS.find((x) => x[0] === t) || SP_TRANS[0];
+/* 内联编辑白名单（与后端 _BEAT_TEXT_FIELDS 同口径）：机位四段全中文；ambience/sfx 为独立音轨，transition_note 为镜尾转场文字说明，sound 保留为旧稿兼容字段 */
+const BEAT_TEXT_FIELDS = ["scene", "shot_size", "angle", "shot_function", "camera_move", "action", "speaker", "emotion", "dialogue_or_narration", "ambience", "sfx", "sound", "transition_note"];
+/* 相邻两镜之间的转场是一句文字说明：写在上一镜台本末尾的「转场：…」段，存该镜 transition_note，不做点选。
+   剪辑用的 transition 枚举由后端从这句文字派生（写了叠化/黑场/白场的剪辑会落实，其余按硬切）；
+   只有枚举没有文字的旧稿显示时回显成类型名——台本里的文字就是唯一事实 */
+const SP_TRANS_NAME = { dissolve: "叠化", fadeblack: "黑场", fadewhite: "闪白" };
+const spTransNote = (b) => String(b.transition_note || SP_TRANS_NAME[b.transition] || "").trim();
 /* 分场：场 = 场景名相同的连续镜头。返回每镜的场序号/是否场首镜/起始秒，以及各场的首镜序号、镜数、结束秒与场名 */
 function scriptScenes(beats) {
   const norm = (s) => String(s || "").trim();
@@ -2033,10 +2038,10 @@ function renderScript() {
   if (state.scriptLive && !state.scriptLive.done) { renderScriptLive(); return; }   // 创作直播中：剧本版由实时草稿接管，落库后再按事实重绘
   if (!s) {
     state.scriptDirty = false; state.scriptSid = null; state.scriptWork = null; state.scriptTalk = {};
-    tb.innerHTML = `<span class="spacer"></span><span>剧本 · 制作台本（标题行 / 机位行 / 画面 / 声音，一条一段空行分隔）· 据故事创作或直接生成 · 确认后由提示词师细化镜头</span>`;
+    tb.innerHTML = `<span class="spacer"></span><span>剧本 · 制作台本（标题行 / 机位行 / 画面 / 声音 / 转场，一条一段空行分隔）· 据故事创作或直接生成 · 确认后由提示词师细化镜头</span>`;
     $("#script-toc").classList.add("hidden");
     sp.innerHTML = `<div class="view-empty"><span class="circ">✍</span><span class="t">暂无剧本</span>
-      <span>剧本按制作台本书写：逐镜四行——标题行「镜头 N — X秒」、机位行「景别/角度/叙事功能/运镜」全中文、画面制作级详细描述（台词写在人物开口的动作节点上，另起一行「角色名（语气）：台词」）、声音（环境、音效各成一段），条目之间空行分隔，场末转场；<br>可让 Agent 根据故事版的故事创作剧本，也可直接描述想法让它生成剧本；确认后进入提示词阶段。单镜短请求（≤15s）走直接生成，无需剧本。</span></div>`;
+      <span>剧本按制作台本书写：逐镜四行——标题行「镜头 N — X秒」、机位行「景别/角度/叙事功能/运镜」全中文、画面制作级详细描述（台词写在人物开口的动作节点上，另起一行「角色名（语气）：台词」）、声音（环境、音效各成一段，需要配乐时在音效里写明 BGM 类型），条目之间空行分隔；相邻两镜之间的转场在上一镜末尾另起一段用文字说明（如「转场：叠化，雨声先行」）；<br>可让 Agent 根据故事版的故事创作剧本，也可直接描述想法让它生成剧本；确认后进入提示词阶段。单镜短请求（≤15s）走直接生成，无需剧本。</span></div>`;
     return;
   }
   if (state.scriptSid !== s.script_id) {
@@ -2077,13 +2082,14 @@ function markScriptDirty() {
   $("#btn-save-script").disabled = false;
 }
 /* 一镜 = 一段纯文本台本（对齐 Pixo 的文本排列，不用标签块）：标题行（镜头 N — X秒，N 为全片镜序，时长不可经此改）
-   + 一个文本域承载机位 / 画面 / 环境 / 音效——一条一段、空行分隔，直接在文字上改，空一行即可加一条；
-   台词写在画面里：人物开口的动作节点处另起一行「角色名（语气）：台词」；
+   + 一个文本域承载机位 / 画面 / 环境 / 音效 / 转场——一条一段、空行分隔，直接在文字上改，空一行即可加一条；
+   台词写在画面里：人物开口的动作节点处另起一行「角色名（语气）：台词」；需要配乐时在音效里写一句「BGM：情绪 / 风格 / 乐器 / 节奏」；
+   相邻两镜之间的转场在上一镜末尾另起一段「转场：…」用文字说明（不做点选）；
    输入时按同一口径解析回 beats 字段（spParseBeatText），后端字段不变 */
 function scriptBeatHtml(b, i, n, startSec) {
   return `<div class="script-beat" data-bi="${i}">
     <div class="sp-title" title="第 ${n} 镜 · ${startSec}s 起">镜头 ${n} — ${b.duration_sec || "?"}秒</div>
-    <textarea class="sp-in sp-body" rows="2" spellcheck="false" placeholder="机位：景别 / 角度 / 叙事功能 / 运镜：固定&#10;&#10;画面：制作级详细描述（机位高度与距离、光线、材质细节，量化到厘米/秒级）；人物开口时，在对应的动作后面另起一行写台词&#10;角色名（语气）：台词&#10;&#10;环境：这一镜所在空间里的底噪&#10;&#10;音效：画面里动作发出的声音">${esc(spBeatText(b))}</textarea>
+    <textarea class="sp-in sp-body" rows="2" spellcheck="false" placeholder="机位：景别 / 角度 / 叙事功能 / 运镜：固定&#10;&#10;画面：制作级详细描述（机位高度与距离、光线、材质细节，量化到厘米/秒级）；人物开口时，在对应的动作后面另起一行写台词&#10;角色名（语气）：台词&#10;&#10;环境：这一镜所在空间里的底噪&#10;&#10;音效：画面里动作发出的声音；需要配乐时写 BGM：情绪 / 风格 / 乐器 / 节奏&#10;&#10;转场：本镜接下一镜怎么接（如：叠化，雨声先行 / 黑场停一秒再起），硬切可不写">${esc(spBeatText(b))}</textarea>
   </div>`;
 }
 function bindScriptBeat(sec, beat, i) {
@@ -2101,20 +2107,18 @@ function renderScriptBody() {
   const keepScroll = $("#script-scroll").scrollTop;   // SSE 刷新重渲染不丢阅读位置
   const sc = scriptScenes(beats);   // 一场多镜：场景名相同的连续镜头归为一场
   state.scriptScenes = sc;
-  // 一场 = 地点名行 + 一叠制作台本镜头块 + 场末转场行 + 场内 AI 改稿框
+  // 一场 = 地点名行 + 一叠制作台本镜头块（每镜台本末尾可带一段转场文字说明）+ 场内 AI 改稿框
   const scenesHtml = [];
   for (let si = 0; si < sc.count; si++) {
     const from = sc.headIdx[si], size = sc.size[si];
     const talk = state.scriptTalk[si];
     const dis = talk && talk.busy ? "disabled" : "";
-    const tr = spTrans(beats[from + size - 1].transition);   // 转场标记取场末镜的意图，缺省硬切
     const body = [];
     for (let j = 0; j < size; j++) body.push(scriptBeatHtml(beats[from + j], from + j, from + j + 1, sc.start[from + j]));
     scenesHtml.push(`<section class="script-scene" id="scene-${si}" data-scene="${si}" data-talk="${si}">
       <div class="scene-meta">场景 ${si + 1} · ${size} 镜 · ${sc.start[from]}–${sc.end[si]} 秒</div>
       <input class="sp-in sp-scene" value="${esc(sc.name[si])}" placeholder="地点名（如：老屋客厅），同场各镜相同">
       ${body.join("")}
-      <div class="trans" data-trans="${si}" title="点选转场方式（当前：${tr[1]}）">${tr[2]}</div>
       <div class="ch-talk">
         <div class="ct-thread">${talkThreadHtml(talk, "本场")}</div>
         <div class="ct-compose">
@@ -2159,26 +2163,6 @@ function renderScriptBody() {
       if (slug.value.trim() !== sc.name[si]) renderScriptBody();   // 改名后按新分场重排（与相邻同名场合并、目录、切至）
     });
     for (let j = 0; j < size; j++) bindScriptBeat(sec, beats[from + j], from + j);
-    // 转场标记：点开出方式菜单（硬切/叠化/黑场/白场），选中落场末镜 transition + 脏标记
-    const trBox = sec.querySelector(".trans");
-    trBox.onclick = (e) => {
-      if (e.target.closest(".sp-transpop")) return;
-      const old = trBox.querySelector(".sp-transpop");
-      if (old) { old.remove(); return; }
-      const cur = spTrans(beats[from + size - 1].transition);   // 点击时的当前值（拼装循环里的 tr 不在此作用域）
-      const pop = document.createElement("div");
-      pop.className = "sp-transpop";
-      pop.innerHTML = SP_TRANS.map(([v, lb, mk]) =>
-        `<button data-tr="${v}" class="${v === cur[0] ? "on" : ""}">${lb}<span>${mk}</span></button>`).join("");
-      pop.onclick = (ev) => {
-        const b = ev.target.closest("button[data-tr]");
-        if (!b) return;
-        ev.stopPropagation();
-        beats[from + size - 1].transition = b.dataset.tr;
-        markScriptDirty(); renderScriptBody();
-      };
-      trBox.appendChild(pop);
-    };
     // 场内内联对话：提案制（应用/弃用），应用后走保存白名单，确认流程不变
     const cinp = sec.querySelector(".ct-input");
     const talk = state.scriptTalk[si] || (state.scriptTalk[si] = { msgs: [], busy: false, draft: "" });
@@ -2259,8 +2243,7 @@ async function saveScript() {
   if (!s) return;
   const beats = (state.scriptWork || []).map((b) => {
     const o = {};
-    for (const k of BEAT_TEXT_FIELDS) o[k] = String(b[k] ?? "").trim();
-    o.transition = b.transition || "cut";   // 场末转场意图随文字一起落库
+    for (const k of BEAT_TEXT_FIELDS) o[k] = String(b[k] ?? "").trim();   // 含镜尾转场文字说明（transition_note）
     return o;
   });
   if (!beats.length || beats.some((b) => !b.action && !b.dialogue_or_narration)) {

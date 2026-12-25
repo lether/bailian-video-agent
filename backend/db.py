@@ -9,7 +9,7 @@ import sqlite3
 import time
 from contextlib import contextmanager
 
-from sqlalchemy import create_engine, event
+from sqlalchemy import create_engine, event, select
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 
 from . import config
@@ -65,6 +65,7 @@ _MIGRATIONS = [
     ("sessions", "cached_tokens", "INTEGER DEFAULT 0"),
     ("sessions", "paused", "INTEGER DEFAULT 0"),
     ("projects", "voices_json", "TEXT DEFAULT '{}'"),
+    ("projects", "spec_json", "TEXT DEFAULT '{}'"),
 ]
 
 
@@ -92,6 +93,25 @@ def _backup():
         dest.unlink(missing_ok=True)
 
 
+def _backfill_project_spec():
+    """旧库回填：项目视频规格（画幅/分辨率）是新列，已有项目按基础设定里写过的画幅补上（没写过用横屏），
+    分辨率沿用建列前每镜的缺省 720P。幂等：已写入规格的项目跳过。"""
+    from .harness import spec
+    from .models import Brief, Project, jdump, jload
+    with SessionLocal() as db:
+        for p in db.scalars(select(Project)).all():
+            if jload(p.spec_json, {}).get("resolution"):
+                continue
+            aspect = None
+            b = db.scalars(select(Brief).where(Brief.project_id == p.id)
+                           .order_by(Brief.created_at.desc())).first()
+            if b is not None:
+                aspect = spec.norm_aspect(jload(b.content_json).get("aspect"))
+            p.spec_json = jdump({"aspect": aspect or spec.DEFAULT_ASPECT,
+                                 "resolution": spec.DEFAULT_RESOLUTION})
+        db.commit()
+
+
 def _migrate():
     from sqlalchemy import text
     with _engine.connect() as conn:
@@ -112,6 +132,7 @@ def _migrate():
             "DELETE FROM events WHERE session_id != '' "
             "AND session_id NOT IN (SELECT id FROM sessions)"))
         conn.commit()
+    _backfill_project_spec()
 
 
 @contextmanager

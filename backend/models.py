@@ -53,6 +53,7 @@ class Project(Base):
     progress_md: Mapped[str] = mapped_column(Text, default="")  # 项目级进度档案（跨会话续跑）
     canon_json: Mapped[str] = mapped_column(Text, default="{}")  # 故事圣经决策日志（防故事/角色偏移）
     voices_json: Mapped[str] = mapped_column(Text, default="{}")  # {"角色名": 音频 asset_id} 角色固定音色（该角色出镜的镜头生成时自动附带）
+    spec_json: Mapped[str] = mapped_column(Text, default="{}")  # {"aspect": "16:9", "resolution": "720P"} 视频规格：创建项目时选定，全片镜头与成片默认按它生成（读写在 harness.spec）
     created_at: Mapped[float] = mapped_column(Float, default=_now)
 
 
@@ -87,6 +88,16 @@ class Event(Base):
     session_id: Mapped[str] = mapped_column(ForeignKey("sessions.id"), index=True)
     type: Mapped[str] = mapped_column(String(40))
     payload_json: Mapped[str] = mapped_column(Text, default="{}")
+    created_at: Mapped[float] = mapped_column(Float, default=_now)
+
+
+class QueuedMessage(Base):
+    """运行中排队的用户发言：当前回合结束后按先后顺序逐条作为新回合发送，发出时才写入消息历史。
+    单独成表：排队中的发言不进上下文、不进历史；落库保存，服务重启后仍在队列里。"""
+    __tablename__ = "queued_messages"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)  # 自增即入队顺序
+    session_id: Mapped[str] = mapped_column(ForeignKey("sessions.id"), index=True)
+    text: Mapped[str] = mapped_column(Text)
     created_at: Mapped[float] = mapped_column(Float, default=_now)
 
 

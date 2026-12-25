@@ -9,9 +9,12 @@
 <body>
   <div class="app">
 
-    <!-- 顶栏（项目切换入口已按用户裁定删除：自动选定上次项目） -->
+    <!-- 顶栏：左侧为当前项目名（点击打开项目弹窗：新建 / 切换 / 修改），右侧「+」同样打开该弹窗 -->
     <div class="topbar">
-      <span class="top-left"></span>
+      <button class="proj-pill" id="proj-pill" title="新建项目 / 切换项目">
+        <span class="proj-name" id="proj-name">我的项目</span>
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="m6 9 6 6 6-6" /></svg>
+      </button>
       <div class="tabgroup" id="tabgroup">
         <button class="tab on" data-view="story">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" /><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" /></svg>
@@ -256,6 +259,39 @@
       </div>
       <div class="voice-body" id="voice-body"></div>
       <input type="file" accept=".mp3,.wav,.m4a,audio/mpeg,audio/wav,audio/x-m4a,audio/mp4" id="vm-file" class="hidden">
+    </div>
+  </div>
+
+  <!-- 项目弹层：新建项目（名称 / 画幅 / 分辨率）、切换到已有项目、修改项目的名称与规格 -->
+  <div class="modal hidden" id="project-modal">
+    <div class="modal-card proj-card">
+      <div class="modal-head">
+        <b id="pm-title">新建项目</b>
+        <span class="voice-sub" id="pm-sub">每个项目的镜头、素材与成片互相独立</span>
+        <span class="spacer"></span>
+        <button class="icobtn" id="pm-close">✕</button>
+      </div>
+      <form class="pm-form" id="pm-form" autocomplete="off">
+        <label class="pm-field">
+          <span class="pm-label">项目名称</span>
+          <input type="text" id="pm-name" maxlength="200" placeholder="给这个视频起个名字，如：产品宣传片">
+        </label>
+        <div class="pm-field">
+          <span class="pm-label">画幅</span>
+          <div class="pm-opts" id="pm-aspect"></div>
+        </div>
+        <div class="pm-field">
+          <span class="pm-label">分辨率</span>
+          <div class="pm-opts" id="pm-resolution"></div>
+        </div>
+        <div class="pm-actions">
+          <span class="pm-hint" id="pm-hint"></span>
+          <button type="button" class="gbtn hidden" id="pm-cancel">取消修改</button>
+          <button type="submit" class="gbtn pri" id="pm-submit">创建项目</button>
+        </div>
+      </form>
+      <div class="pm-list-head"><span>已有项目</span><span id="pm-count"></span></div>
+      <div class="pm-list" id="pm-list"></div>
     </div>
   </div>
 

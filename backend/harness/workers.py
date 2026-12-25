@@ -22,6 +22,7 @@ from .. import config
 from ..models import TERMINAL, Asset, Shot, Task, jdump, jload
 from ..providers import errors, llm
 from . import canon, context, events, guardrails, pipeline, skills
+from . import spec as vspec
 from .guardrails import ConfirmationRequired, TurnStopped
 
 log = logging.getLogger("bv.workers")
@@ -36,8 +37,8 @@ WORKER_DISCIPLINE = """# 纪律（防故事/角色偏移）
 - 每步只执行一个工具调用；领域知识按需 load_skill，不要凭记忆猜模型参数。
 - 完成任务后用中文输出交接摘要（≤200字）：做了什么/产物 ID/待 Supervisor 处理的事项。不要输出过程流水账。"""
 
-# 角色定义：tools 为物理工具子集；model 为 models.yaml defaults 档位；skills 全文注入（一次性上下文无缓存负担）；
-# skill_refs 为必读参考文件（L3）预注入
+# 角色定义：tools 为物理工具子集；model 为 models.yaml defaults 档位；skills 为角色的主 Skill，全文注入（L2）；
+# 主 Skill 之外的 Skill 与参考文件（L3）不预注入，只进「其他可用 Skills」摘要目录（L1），由 Worker 按需 load_skill（三层渐进式披露）
 WORKERS: dict[str, dict] = {
     "story-writer": {
         "title": "故事创作（S1 主题规划）",
@@ -52,6 +53,8 @@ WORKERS: dict[str, dict] = {
                   "②故事扩写/改稿：story_update（append 只传新章；replace 时未涉及章节逐字保留；太短按扩充技巧自然补足不注水）。"
                   "用户诉求涉及基础设定（一句话故事/风格/声音/画幅/总时长）时，同一次 story_update 传 prologue 同步序章·基础设定："
                   "以快照 brief.prologue 全文为底只改涉及项、其余逐字保留；未涉及时不传；只改基础设定可不传 chapters。"
+                  "「画幅」行与 brief_create 的 aspect 照快照 video_spec.aspect 写（项目创建时选定，也就是实际出片画幅），"
+                  "用户没要求改画幅就不要写成别的值。"
                   "产出草稿即结束任务（用户确认由 Supervisor 负责）。",
         "tools": ["brief_create", "story_update", "pipeline_get", "asset_list", "load_skill"],
         "skills": ["story-craft"],
@@ -153,9 +156,9 @@ WORKERS: dict[str, dict] = {
                   "每条 prompt 就是提交给视频模型的生成提示词：只有一镜的简单条按 HappyWan 官方基础公式写成一段"
                   "（主体+场景+动作或事件+参考素材如有，按需补美学/风格化与景别运镜起落幅）；多主体/声画同步/多镜条按"
                   "【主体】【动作事件】【镜头控制】【声音】四要素分段；i2v/chain 镜只写运动+运镜；"
-                  "台词按约4.5字/秒核算，核算过程只写交接摘要严禁入提示词（指令式写法与算式入提示词会被工具拦截）；规格只放 duration/resolution；"
-                  "逐条写法（素材绑定与引用带 @、声音特殊字符、排除项、镜头与动作、光影风格）一律按已注入上下文的 wan-video-prompting、"
-                  "happywan-prompt-recipes（官方写法模式库）及其参考文档，这里不重复，定稿前逐条对照。"
+                  "台词按约4.5字/秒核算，核算过程只写交接摘要严禁入提示词（指令式写法与算式入提示词会被工具拦截）；规格只放 duration（分辨率不填，系统按项目设定统一填入）；"
+                  "逐条写法（素材绑定与引用带 @、声音特殊字符、排除项、镜头与动作、光影风格）一律按已注入上下文的 wan-video-prompting，这里不重复；"
+                  "官方写法模式库 happywan-prompt-recipes 不随上下文给出，动笔前先用 load_skill 加载一次全文，各份参考再按主 Skill「写法导航」按需加载。"
                   "style/characters 逐字复用 canon 身份锁、不在每镜重复外观；anchors 绑定全片设定图且不只绑人物——人物定妆照、场景锚点图与关键道具图都要填进去"
                   "（有场景图的条在提示词里写清场景参考@图N 对应哪个场景），漏绑时用 storyboard_update 传 anchors 整体重设补绑；"
                   "（全片色调卡除外：它的色调说明由系统逐镜注入提示词，不进 anchors）；"
@@ -169,15 +172,13 @@ WORKERS: dict[str, dict] = {
                   "剧本镜头全部覆盖后向用户展示并交接（确认由 Supervisor 负责）。",
         "tools": ["storyboard_create", "storyboard_update", "storyboard_get",
                   "pipeline_get", "asset_list", "asset_get", "load_skill"],
-        "skills": ["wan-video-prompting", "happywan-prompt-recipes"],
-        # 必读参考（L3）由代码预注入，不靠 Worker 自己 load_skill：Worker 是一次性上下文、每步只出一个工具调用，
-        # 「按需加载」要占一步步数预算，实际上几乎不会发生——优化 Skill 曾因只进目录不进上下文，从未生效过
-        "skill_refs": ["wan-video-prompting/references/shot-grammar.md",
-                      "happywan-prompt-recipes/references/advanced-craft.md",
-                      "happywan-prompt-recipes/references/sound-craft.md",
-                      "happywan-prompt-recipes/references/editing-and-fixes.md"],
+        # 三层渐进式披露（用户裁定：不一次性注入完）：只全文注入主 Skill；官方写法模式库 happywan-prompt-recipes
+        # 与各份参考文件不预注入，由 Worker 按主 Skill「写法导航」用 load_skill 按需加载
+        "skills": ["wan-video-prompting"],
         "model": "reasoning",
-        "max_steps": 14,
+        # 两个提示词 Skill 都要用：模式库全文与各份参考由 Worker 自己 load_skill（每份占一步），
+        # 步数预算在原有 14 步之上为加载留出 4 步（模式库全文 + 三份常用参考），不挤占写分镜与自检修订
+        "max_steps": 18,
     },
     "gen-supervisor": {
         "title": "生成督导（S6 逐镜生成）",
@@ -298,7 +299,7 @@ SCRIPT_CRITIQUE_PROMPT = (
 STORYBOARD_CRITIQUE_PROMPT = (
     "[自检修订轮] 分镜提示词已落库。按 wan-video-prompting 文末「自检流程」五步走：通读 → 对单 → 修订 → 复核 → 交接；"
     "对单按该清单的五组逐项过（A 组织与覆盖 / B 提示词写法 / C 声音与台词 / D 素材绑定与身份锁 / E 改稿纪律），工具结果带 [系统检测] 的项以它为准。"
-    "对照 wan-video-prompting 与 happywan-prompt-recipes 的通用写法规则和常见问题 12 条查写法问题（表情动作幅度、台词密度与语速、风格混杂、"
+    "对照 wan-video-prompting 各节与常见问题 12 条（happywan-prompt-recipes 的 editing-and-fixes.md，未加载过先 load_skill）查写法问题（表情动作幅度、台词密度与语速、风格混杂、"
     "跨镜服装道具不一致、空间方位、动作衔接、群像难区分）。最容易失分的几项重点看："
     f"连续的剧本镜头是否尽量组织进了同一次生成（单条尽量接近 {config.max_video_duration()} 秒，不是一个剧本镜头一条），转场写了叠化/黑场/白场的那一镜之后是否断开成条；"
     "每条是否可直接提交视频模型，规格与核算算式没有混进提示词；引用是否一律带 @、素材绑定三态（沿用/调整/排除）齐全，排除项写清排除什么与保留什么；"
@@ -399,7 +400,9 @@ def snapshot(db, project, full_story: bool = False) -> dict:
     sb = pipeline.latest_storyboard(db, project.id)
     out: dict = {"stage": pipeline.stage_of(db, project),
                  # 角色固定音色：生成时系统自动附带，Worker 只需在提示词里写清说话人
-                 "voices": jload(project.voices_json, {})}
+                 "voices": jload(project.voices_json, {}),
+                 # 项目视频规格（画幅/分辨率）：创建项目时选定，全片出片默认按它生成
+                 "video_spec": vspec.of(project)}
     from ..tools import generation
     tone = generation.tone_card_of(db, project.id)   # 全片色调卡：之后出图与每镜提示词的色彩基准
     out["tone_card"] = ({"asset_id": tone.id, "tone": jload(tone.meta_json).get("tone_note") or ""}
@@ -466,12 +469,7 @@ def build_messages(db, project, role: str, task: str) -> list[dict]:
         except KeyError as e:
             # Skill 被停用/缺失时降级为目录（不阻断派发），但必须留痕：静默缺失会让产物质量无声下降
             log.warning("Worker %s 绑定的 Skill %s 未注入上下文：%s", role, name, e)
-    for ref in spec.get("skill_refs", ()):  # 必读参考全文预注入（按需 load_skill 在 Worker 里实际不会发生）
-        name, _, rel = ref.partition("/")
-        try:
-            system += f"\n\n# Skill 参考: {name}/{rel}\n{skills.load(name, ref=rel)}"
-        except KeyError as e:
-            log.warning("Worker %s 必读的 Skill 参考 %s 未注入上下文：%s", role, ref, e)
+    # 其余 Skill 只留一行摘要（L1）：全文与参考文件（L2/L3）由 Worker 按需 load_skill，不在派发时注入
     system += "\n\n# 其他可用 Skills（load_skill 加载）\n" + skills.summary()
     parts = []
     canon_block = canon.build_block(db, project)
@@ -660,7 +658,9 @@ async def run_worker(db, session, project, role: str, task: str,
             # （截断时整轮参数都不可信，同第一条一样回截断提示）
             messages.append(_result_message(extra["id"], result if resp.get("truncated") else DEFERRED_RESULT,
                                             extra["name"]))
-        if isinstance(result, dict):
+        if isinstance(result, dict) and call["name"] != "load_skill":
+            # 交接只带 DB 工件事实：Worker 按需读的 Skill 参考不是工件——进了 artifacts 会撑爆 dispatch_worker
+            # 返回的通用截断（4000 字），把排在后面的工件事实（如分镜 ID）挤出 Supervisor 的视野
             artifacts.append({"tool": call["name"], **result})
         # 创作草稿落库后注入一次自检修订轮（故事/剧本各对照本角色 Skill；从 messages 推导已注入标记，断点重入不重复）
         rule = _CRITIQUE_RULES.get(role)

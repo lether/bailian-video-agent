@@ -8,6 +8,7 @@ const state = {
   assets: [], sb: null, brief: null, script: null, editPlan: null, stage: null, policy: {}, tasks: [], voices: {},
   mediaKind: "", assetQuery: "", storyDirty: false, storyBid: null, storyAdd: null, storyMeta: null,
   tl: null, refreshErrAt: 0, refreshRetry: null,
+  project: null, projects: [], pm: null,   // 当前项目（名称/画幅/分辨率）、项目列表、项目弹窗状态（见 openProjectModal）
   storySel: 0, storyWork: null, storyTalk: {},
   scriptDirty: false, scriptSid: null, scriptWork: null, scriptTalk: {}, promptEdit: null,
   streamEl: null, streamRaw: "", mdTimer: null, ctx: null, lastTrace: null, gateEl: null, refreshTimer: null, workerEls: {},
@@ -41,6 +42,7 @@ async function api(url, opts) {
   return r.json();
 }
 const jpost = (url, body) => api(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+const jpatch = (url, body) => api(url, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
 
 function toast(text, kind = "") {
   const el = document.createElement("div");
@@ -222,6 +224,64 @@ function addUser(text, ts) {
   el.innerHTML = esc(text) + `<span class="msg-time u">${fmtClock(ts)}</span>`;
   chatBody().appendChild(el);
   scrollBottom();
+  return el;
+}
+/* 排队中的发言：Agent 回复期间发出的消息不中途打断当前回合，先排队（可撤回），
+   当前回复结束后按先后顺序逐条发送；发出时撤下排队标记，作为普通发言保留 */
+function markQueued(el, qid, position) {
+  el.dataset.qid = qid;
+  el.classList.add("queued");
+  el.classList.remove("pending");
+  delete el._pending;
+  let tag = el.querySelector(".qtag");
+  if (!tag) {
+    tag = document.createElement("span");
+    tag.className = "qtag";
+    tag.innerHTML = '<span class="qpos"></span><button class="qcancel" type="button" title="撤回这条排队中的消息">撤回</button>';
+    tag.querySelector(".qcancel").onclick = () => cancelQueued(qid);
+    el.appendChild(tag);
+  }
+  if (position) tag.querySelector(".qpos").textContent = `排队中 · 第 ${position} 位`;
+}
+function unmarkQueued(el) {
+  delete el.dataset.qid;
+  el.classList.remove("queued");
+  const tag = el.querySelector(".qtag");
+  if (tag) tag.remove();
+}
+const queuedEls = () => [...chatBody().querySelectorAll(".msg.user[data-qid]")];
+const firstLine = (s) => String(s || "").split("\n")[0].trim();
+/* 队列变化投影：queued=仍在排队的全部发言（含位置），sent=刚发出的那条，cancelled=被撤回的那条 */
+function syncQueue(d) {
+  const items = (d && d.queued) || [];
+  if (d && d.cancelled != null) {
+    const gone = chatBody().querySelector(`.msg.user[data-qid="${d.cancelled}"]`);
+    if (gone) gone.remove();
+  }
+  if (d && d.sent != null) {
+    const sent = chatBody().querySelector(`.msg.user[data-qid="${d.sent}"]`);
+    if (sent) unmarkQueued(sent);
+  }
+  const ids = new Set(items.map((it) => String(it.id)));
+  queuedEls().forEach((el) => { if (!ids.has(el.dataset.qid)) unmarkQueued(el); });   // 事件漏收：已不在队列里的按已发出处理
+  items.forEach((it) => {
+    const el = chatBody().querySelector(`.msg.user[data-qid="${it.id}"]`);
+    if (el) {
+      el.querySelector(".qpos").textContent = `排队中 · 第 ${it.position} 位`;
+      return;
+    }
+    // 本页刚发出、还没拿到队列编号的那条气泡就地标记；其余来源（另一标签页、刷新后）补一条
+    const pending = [...chatBody().querySelectorAll(".msg.user.pending")].reverse()
+      .find((e) => firstLine(e._raw) === firstLine(it.text));
+    markQueued(pending || addUser(it.text), it.id, it.position);
+  });
+}
+async function cancelQueued(qid) {
+  try {
+    await api(`/api/sessions/${state.sid}/queue/${qid}`, { method: "DELETE" });
+    const el = chatBody().querySelector(`.msg.user[data-qid="${qid}"]`);
+    if (el) el.remove();   // 事件流断开时也立即撤下；连着时随 queue_changed 事件撤下（幂等）
+  } catch (err) { toast("撤回失败：" + err.message, "err"); }
 }
 function addSys(text) {
   const el = document.createElement("div");
@@ -360,7 +420,8 @@ async function restoreGate() {
   if (!state.busy) state.stopping = false;
   state.paused = !!p.paused;
   updatePauseUi();
-  $("#btn-send").disabled = false; // 运行中也可插话，按钮不再禁用
+  $("#btn-send").disabled = false; // 运行中也可发送（排队），按钮不禁用
+  syncQueue({ queued: p.queue || [] });   // 排队中的发言：刷新页面、切换会话后仍在队列里
   if (p.status === "awaiting_confirmation" && p.pending) renderGate(p.pending);
   updateBadges();
   updateSendUi();
@@ -524,6 +585,7 @@ function connectSSE() {
     const d = JSON.parse(e.data);
     if (d.system_event) addSys(d.text);
   });
+  on("queue_changed", (e) => syncQueue(JSON.parse(e.data)));   // 排队中的发言：入队、发出、撤回
   on("tool_call", (e) => {
     const d = JSON.parse(e.data);
     const turn = state.streamEl ? state.streamEl.closest(".msg.ai") : aiTurn(null);
@@ -556,8 +618,10 @@ function connectSSE() {
     finalizeStream(JSON.parse(e.data).text);
   });
   on("message_done", (e) => {
-    finalizeStream(JSON.parse(e.data).text);
-    state.busy = false;
+    const d = JSON.parse(e.data);
+    finalizeStream(d.text);
+    // 队列里还有发言且本轮正常说完：下一条随即发出，界面保持运行中（restoreGate 再按后端状态对齐）
+    state.busy = queuedEls().length > 0 && !d.stopped && !d.error;
     state.stopping = false;
     $("#btn-send").disabled = false;
     updateSendUi();
@@ -712,8 +776,8 @@ async function sendMessage(fixed) {
   const atts = cmd ? [] : state.attachments;
   if ((!text && !atts.length) || !state.sid) return;
   if (state.gateEl) { toast("请先处理确认闸门", "err"); return; }
-  const interrupt = state.busy; // 运行中发送 = 插话：不占 busy，Agent 步边界优先响应
-  if (!interrupt) {
+  const duringRun = state.busy; // 运行中发送 = 排队：不占 busy，当前回复结束后按先后顺序发送
+  if (!duringRun) {
     state.busy = true;
     markActivity();   // 等待指示从发送这一刻起计时
     updateSendUi();
@@ -722,7 +786,9 @@ async function sendMessage(fixed) {
   fd.append("text", text);
   const sentText = text, sentAtt = atts;
   for (const f of atts) fd.append("files", f);
-  addUser(text + (atts.length ? `\n📎 ${atts.map((f) => f.name).join(", ")}` : ""));
+  const sentEl = addUser(text + (atts.length ? `\n📎 ${atts.map((f) => f.name).join(", ")}` : ""));
+  sentEl._pending = true;   // 尚未拿到后端回执的占位标记（排队回执与事件流先后不定，见 syncQueue）
+  sentEl.classList.add("pending");
   if (!cmd) {   // 用户手输：发出后清空草稿与附件
     $("#input").value = "";
     $("#input").style.height = "";
@@ -730,12 +796,23 @@ async function sendMessage(fixed) {
     renderAttachList();
   }
   try {
-    await api(`/api/sessions/${state.sid}/messages`, { method: "POST", body: fd });
+    const r = await api(`/api/sessions/${state.sid}/messages`, { method: "POST", body: fd });
     // 发言里的暂停/恢复意图在回合启动时生效：稍后对齐暂停钮，回合结束再以 message_done 为准
     setTimeout(refreshPause, 400);
-    if (interrupt) toast("已插话：Agent 会在当前步骤结束后优先响应你的指令", "ok");
+    if (r.queued) {
+      if (sentEl.dataset.qid == null) markQueued(sentEl, r.queue_id, r.position);
+      toast(`已排队：当前回复结束后按顺序发送（第 ${r.position} 位）`, "ok");
+    } else {
+      if (r.interrupt) toast("暂停/继续指令已送达：Agent 会在当前步骤结束后优先响应", "ok");
+      // 回执虽不是排队，这条发言仍可能刚被排进队列（起跑时恰好撞上另一回合，见后端 run_turn 的并发分支）：
+      // 占位标记留 2 秒给 queue_changed 事件把气泡标成排队，事件晚到时不会重复补一条气泡
+      setTimeout(() => { delete sentEl._pending; sentEl.classList.remove("pending"); }, 2000);
+    }
   } catch (err) {
-    if (!interrupt) {
+    // 发送失败：撤掉刚上的气泡、回填文字与附件，可直接重发。已拿到队列编号的除外——
+    // 那说明后端已把这条排进队列，只是回执没送到，不能从界面上抹掉
+    if (sentEl.dataset.qid == null && sentEl.isConnected) sentEl.remove();
+    if (!duringRun) {
       state.busy = false;
       $("#btn-send").disabled = false;
       updateSendUi();
@@ -764,7 +841,7 @@ function sendAgent(text) {
    已暂停=琥珀色「▶」（点击恢复）。暂停态落在会话上（随 /pending 对齐），按钮只是它的开关。 */
 function updateSendUi() {
   if (!state.busy) state.stopping = false;
-  $("#btn-send").title = state.busy ? "插话：Agent 步边界优先响应" : "发送";
+  $("#btn-send").title = state.busy ? "排队：当前回复结束后按顺序发送" : "发送";
   renderPauseBtn();
 }
 function renderPauseBtn() {
@@ -1128,7 +1205,7 @@ function renderStory() {
     state.storyMeta = {
       logline: c.logline || "", style: c.style || "",
       audio_plan: typeof c.audio_plan === "string" ? c.audio_plan : (c.audio_plan ? JSON.stringify(c.audio_plan) : ""),
-      total_duration: c.total_duration ?? "", aspect: c.aspect || "16:9",
+      total_duration: c.total_duration ?? "", aspect: c.aspect || projAspect(),
     };
     // 序章纯文字：优先用已存原文；首次由结构化字段序列化，保存时再解析回字段
     state.storyMeta.prologue = c.prologue || prologueSerialize(state.storyMeta);
@@ -1858,12 +1935,12 @@ function prologueSerialize(m) {
   if (m.style) parts.push(`风格：${m.style}`);
   if (m.audio_plan) parts.push(`声音：${m.audio_plan}`);
   if (m.total_duration !== "" && m.total_duration != null) parts.push(`总时长：${m.total_duration} 秒`);
-  parts.push(`画幅：${m.aspect || "16:9"}`);
+  parts.push(`画幅：${m.aspect || projAspect()}`);
   return parts.join("\n");
 }
 function prologueParse(text, prev) {
   const out = { logline: prev.logline || "", style: prev.style || "", audio_plan: prev.audio_plan || "",
-                total_duration: prev.total_duration ?? "", aspect: prev.aspect || "16:9" };
+                total_duration: prev.total_duration ?? "", aspect: prev.aspect || projAspect() };
   let cur = null;
   for (const line of (text || "").split("\n")) {
     const t = line.trim();
@@ -1986,7 +2063,7 @@ async function saveStory() {
   const raw = (m.prologue || "").trim();
   const p = prologueParse(raw, m);
   const meta = { prologue: raw, logline: p.logline, style: p.style,
-                 audio_plan: p.audio_plan, aspect: p.aspect || "16:9" };
+                 audio_plan: p.audio_plan, aspect: p.aspect || projAspect() };
   const tdStr = String(p.total_duration ?? "").trim();
   if (tdStr !== "") {
     const num = tdStr.match(/\d+(\.\d+)?/);
@@ -5173,15 +5250,25 @@ function closePreview() {
   $("#preview-body").innerHTML = "";
 }
 
-/* ---------- 项目 / 会话（项目切换 UI 已删：自动选定上次项目，新建项目仍可用） ---------- */
+/* ---------- 项目 / 会话（项目弹窗：新建项目 / 切换到已有项目 / 修改名称与规格，见 openProjectModal） ---------- */
 /* 深链 ?pid=项目&view=视图：直开指定项目（示例项目 / 分享链接） */
 const linkParam = (k) => new URLSearchParams(location.search).get(k);
+/* 当前项目的画幅：基础设定「画幅」行的缺省值（项目规格是全片出片画幅的事实源） */
+const projAspect = () => (state.project && state.project.aspect) || "16:9";
+function renderProjectPill() {
+  const p = state.project, el = $("#proj-name");
+  if (!el) return;
+  el.textContent = p ? p.name : "我的项目";
+  $("#proj-pill").title = p ? `当前项目：${p.name}（画幅 ${p.aspect} · ${p.resolution}）。点击新建项目、切换项目或修改设置`
+                            : "新建项目 / 切换项目";
+}
 async function loadProjects(selectPid) {
   const projects = await api("/api/projects");
   if (!projects.length) {
     const p = await jpost("/api/projects", { name: "我的创作项目" });
     return loadProjects(p.project_id);
   }
+  state.projects = projects;
   // 记忆上次项目：刷新页面直接回到上次工作台
   const saved = localStorage.getItem("bv_pid");
   const link = linkParam("pid");
@@ -5192,6 +5279,8 @@ async function loadProjects(selectPid) {
 }
 async function selectProject(pid, viaLink = false) {
   state.pid = pid;
+  state.project = (state.projects || []).find((p) => p.project_id === pid) || state.project;
+  renderProjectPill();
   if (!viaLink) localStorage.setItem("bv_pid", pid);
   const sessions = await api(`/api/projects/${pid}/sessions`);
   const sel = $("#session-select");
@@ -5211,12 +5300,135 @@ async function switchSession(sid) {
   connectSSE();
   refreshCtx();
 }
-async function newProject() {
-  const name = prompt("项目名称：", "新项目");
-  if (!name) return;
-  const p = await jpost("/api/projects", { name });
-  await loadProjects(p.project_id);
-  toast("项目已创建", "ok");
+/* 项目弹窗：上方新建表单（名称 / 画幅 / 分辨率），下方已有项目列表（点击切换，行尾「修改」改名称与规格）。
+   画幅与分辨率是项目规格：之后生成的镜头与成片都按它出片（已生成的不变），也可随时修改。 */
+const ASPECTS = [["16:9", "横屏", 16, 9], ["9:16", "竖屏", 9, 16], ["1:1", "方形", 1, 1],
+                 ["4:3", "传统屏", 4, 3], ["3:4", "竖版", 3, 4], ["21:9", "宽银幕", 21, 9]];
+const RESOLUTIONS = [["480P", "预览"], ["720P", "标准"], ["1080P", "高清"]];
+const pmState = () => state.pm || (state.pm = { edit: null, aspect: "16:9", resolution: "720P", prices: {} });
+function renderPmOptions() {
+  const pm = pmState();
+  // 画幅选项带比例小图标（长边 22px）；分辨率选项带默认视频模型的每秒单价（拉不到报价就不显示）
+  $("#pm-aspect").innerHTML = ASPECTS.map(([v, label, w, h]) => {
+    const k = 22 / Math.max(w, h);
+    return `<button type="button" class="pm-opt${pm.aspect === v ? " on" : ""}" data-aspect="${v}">
+      <span class="pm-box" style="width:${Math.round(w * k)}px;height:${Math.round(h * k)}px"></span>
+      <span class="pm-opt-t"><b>${v}</b><i>${label}</i></span></button>`;
+  }).join("");
+  $("#pm-resolution").innerHTML = RESOLUTIONS.map(([v, label]) => {
+    const price = pm.prices[v];
+    return `<button type="button" class="pm-opt${pm.resolution === v ? " on" : ""}" data-resolution="${v}">
+      <span class="pm-opt-t"><b>${v}</b><i>${label}${price ? ` · 约 ${yuan(price)}/秒` : ""}</i></span></button>`;
+  }).join("");
+  $("#pm-hint").textContent = pm.edit
+    ? "保存后，之后新生成的镜头与成片按新规格出片；已生成的视频不变。"
+    : "每个项目的镜头、素材与成片互相独立；画幅与分辨率之后可在项目设置里修改。";
+}
+function renderPmList() {
+  const rows = state.projects || [];
+  $("#pm-count").textContent = rows.length ? `${rows.length} 个` : "";
+  $("#pm-list").innerHTML = rows.map((p) => {
+    const cur = p.project_id === state.pid;
+    return `<div class="pm-row${cur ? " on" : ""}" data-pid="${esc(p.project_id)}">
+      <div class="pm-row-main">
+        <div class="pm-row-name">${esc(p.name)}${cur ? '<span class="pm-cur">当前</span>' : ""}</div>
+        <div class="pm-row-sub">${esc(p.aspect)} · ${esc(p.resolution)} · ${p.shots} 个镜头${p.composed ? ` · ${p.composed} 个成片` : ""}</div>
+      </div>
+      <button type="button" class="gbtn pm-edit" data-edit="${esc(p.project_id)}">修改</button>
+    </div>`;
+  }).join("") || `<div class="pm-empty">还没有其他项目：在上方填写名称即可新建</div>`;
+}
+/* 打开项目弹窗：editPid 传了即修改该项目（表单带入它的名称与规格），不传为新建 */
+async function openProjectModal(editPid) {
+  const pm = pmState();
+  const editing = editPid ? (state.projects || []).find((p) => p.project_id === editPid) : null;
+  pm.edit = editing ? editing.project_id : null;
+  if (editing) {
+    pm.aspect = editing.aspect; pm.resolution = editing.resolution;
+    $("#pm-title").textContent = "修改项目";
+    $("#pm-sub").textContent = "改名称、画幅或分辨率；之后新生成的内容按新规格出片";
+    $("#pm-submit").textContent = "保存修改";
+    $("#pm-cancel").classList.remove("hidden");
+  } else {
+    pm.aspect = "16:9"; pm.resolution = "720P";
+    $("#pm-title").textContent = "新建项目";
+    $("#pm-sub").textContent = "每个项目的镜头、素材与成片互相独立";
+    $("#pm-submit").textContent = "创建项目";
+    $("#pm-cancel").classList.add("hidden");
+  }
+  $("#pm-name").value = editing ? editing.name : "";
+  renderPmOptions();
+  if (!Object.keys(pm.prices).length) {
+    api("/api/models").then((reg) => {
+      const m = (reg.models || []).find((x) => x.id === (reg.defaults || {}).video);
+      pm.prices = (m && m.price_per_second_cents) || {};
+      if (!$("#project-modal").classList.contains("hidden")) renderPmOptions();
+    }).catch(() => {});
+  }
+  try {
+    state.projects = await api("/api/projects");
+  } catch (err) { toast("项目列表加载失败：" + err.message, "err"); }
+  renderPmList();
+  $("#project-modal").classList.remove("hidden");
+  const inp = $("#pm-name");
+  inp.focus();
+  if (editing) inp.select();
+}
+function closeProjectModal() {
+  $("#project-modal").classList.add("hidden");
+  pmState().edit = null;
+}
+function newProject() { openProjectModal(); }
+async function switchProject(pid) {
+  if (pid === state.pid) { closeProjectModal(); return; }
+  if ((state.storyDirty || state.scriptDirty)
+      && !confirm("当前故事或剧本有未保存的修改，切换项目后会丢失。仍要切换吗？")) return;
+  closeProjectModal();
+  try {
+    await selectProject(pid);
+    toast(`已切换到项目「${(state.project || {}).name || ""}」`, "ok");
+  } catch (err) { toast("切换项目失败：" + err.message, "err"); }
+}
+/* 序章里的「画幅」行改成新画幅（与后端 sync_brief_aspect 同口径）：有这一行就改它，没有就在末尾补一行 */
+function prologueSetAspect(text, aspect) {
+  if (!text) return text;
+  const re = /^[ \t]*画幅[：:][^\n]*$/m;
+  return re.test(text) ? text.replace(re, `画幅：${aspect}`) : text.replace(/\s+$/, "") + `\n画幅：${aspect}`;
+}
+async function submitProjectForm(e) {
+  e.preventDefault();
+  const pm = pmState();
+  const name = $("#pm-name").value.trim();
+  if (!name) { toast("请填写项目名称", "err"); $("#pm-name").focus(); return; }
+  const body = { name, aspect: pm.aspect, resolution: pm.resolution };
+  const btn = $("#pm-submit");
+  btn.disabled = true;
+  try {
+    if (pm.edit) {
+      const before = (state.projects || []).find((p) => p.project_id === pm.edit);
+      const r = await jpatch(`/api/projects/${pm.edit}`, body);
+      state.projects = await api("/api/projects");
+      if (pm.edit === state.pid) {
+        state.project = state.projects.find((p) => p.project_id === state.pid) || null;
+        renderProjectPill();
+        // 画幅改了：未保存的故事草稿里序章「画幅」行跟着改，免得之后保存故事又把项目画幅写回旧值
+        if (before && before.aspect !== body.aspect && state.storyMeta) {
+          state.storyMeta.aspect = body.aspect;
+          state.storyMeta.prologue = prologueSetAspect(state.storyMeta.prologue, body.aspect);
+          if (state.storyDirty) renderStory();
+        }
+        await refreshWorkspace();   // 基础设定的画幅行已由后端同步，重拉投影
+      }
+      toast(r.updated ? "项目设置已保存：之后新生成的镜头与成片按新规格出片" : "项目设置没有变化", "ok");
+    } else {
+      const p = await jpost("/api/projects", body);
+      closeProjectModal();
+      await loadProjects(p.project_id);   // 新建即切过去：之后的镜头、素材与成片都归到这个项目
+      toast(`项目「${p.name}」已创建`, "ok");
+    }
+    closeProjectModal();
+  } catch (err) { toast(err.message, "err"); }
+  finally { btn.disabled = false; }
 }
 async function newSession() {
   const s = await jpost(`/api/projects/${state.pid}/sessions`, { title: "新会话" });
@@ -5267,7 +5479,31 @@ async function init() {
   });
   updateSendUi();
   setInterval(waitTick, 1000);   // 等待指示 + 状态看门狗（见 waitTick）
+  // 项目弹窗（顶栏项目名与右上角「+」都能打开）：关闭 / 点遮罩关闭 / 画幅与分辨率选项 / 表单提交 / 列表点击切换
   $("#btn-new-project").onclick = newProject;
+  $("#proj-pill").onclick = () => openProjectModal();
+  $("#pm-close").onclick = closeProjectModal;
+  $("#project-modal").onclick = (e) => { if (e.target === $("#project-modal")) closeProjectModal(); };
+  $("#pm-cancel").onclick = () => openProjectModal();
+  $("#pm-form").onsubmit = submitProjectForm;
+  $("#pm-aspect").onclick = (e) => {
+    const b = e.target.closest("[data-aspect]");
+    if (!b) return;
+    pmState().aspect = b.dataset.aspect;
+    renderPmOptions();
+  };
+  $("#pm-resolution").onclick = (e) => {
+    const b = e.target.closest("[data-resolution]");
+    if (!b) return;
+    pmState().resolution = b.dataset.resolution;
+    renderPmOptions();
+  };
+  $("#pm-list").onclick = (e) => {
+    const ed = e.target.closest("[data-edit]");
+    if (ed) { openProjectModal(ed.dataset.edit); return; }   // 行尾「修改」：表单切入该项目的修改模式
+    const row = e.target.closest("[data-pid]");
+    if (row) switchProject(row.dataset.pid);
+  };
   $("#budget-pill").onclick = openLedger;
   $("#budget-pill").title = "已花费：按单价表记账（不含预估余量），实际扣费以百炼账单为准；点击查看花费账本";
   $("#btn-new-session").onclick = newSession;
@@ -5300,6 +5536,7 @@ async function init() {
   $("#vm-file").onchange = (e) => { const f = e.target.files[0]; e.target.value = ""; if (f) vmUpload(f); };
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape" && !$("#voice-modal").classList.contains("hidden")) closeVoiceModal();
+    if (e.key === "Escape" && !$("#project-modal").classList.contains("hidden")) closeProjectModal();
   });
 
   await loadProjects();

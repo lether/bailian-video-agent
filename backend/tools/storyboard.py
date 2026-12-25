@@ -7,6 +7,7 @@ from sqlalchemy import select
 
 from .. import config
 from ..harness import canon
+from ..harness import spec as vspec
 from ..media import ffmpeg
 from ..models import Asset, Script, Shot, Storyboard, jdump, jload
 from . import registry
@@ -132,7 +133,8 @@ async def storyboard_create(ctx, args):
     for i, shot in enumerate(shots_in):
         params = {
             "duration": shot.get("duration", 5),
-            "resolution": shot.get("resolution", "720P"),
+            # 分辨率没指定时用项目设定的（创建项目时选的档位，全片统一）
+            "resolution": shot.get("resolution") or vspec.of(ctx.project)["resolution"],
             "mode": shot.get("mode", "t2v"),
             "model": shot.get("model") or config.default_model("video"),
         }
@@ -458,7 +460,8 @@ registry.register(
                        "禁止『生成一个…视频』『视频Ns』等指令/参数式写法与时长核算算式（会被拦截）"},
             "duration": {"type": "integer",
                          "description": f"秒，2–{config.max_video_duration()}（一条 = 一次生成；多镜条 = 条内各镜头时长之和，尽量组织到上限）"},
-            "resolution": {"type": "string", "enum": ["480P", "720P", "1080P"]},
+            "resolution": {"type": "string", "enum": ["480P", "720P", "1080P"],
+                           "description": "分辨率；不传用项目设定的分辨率（全片统一）"},
             "mode": {"type": "string", "enum": ["t2v", "i2v", "r2v"]},
             "model": {"type": "string"},
             "refs": {"type": "array", "items": {"type": "string"}, "description": "参考素材 asset_id（数组顺序即提示词里的 @图1、@图2…，分镜 anchors 排在其后继续编号）"},

@@ -14,6 +14,7 @@ from sqlalchemy import select
 
 from .. import config
 from ..harness import guardrails, pipeline
+from ..harness import spec as vspec
 from ..models import (
     ARCHIVED, CANCELLED, CONTENT_BLOCKED, FAILED, QUEUED, TERMINAL, TIMEOUT,
     Asset, Ledger, Shot, Storyboard, Task, jdump, jload,
@@ -265,6 +266,7 @@ def _needs_tone_card(ctx) -> bool:
 
 
 async def generate_video(ctx, args):
+    pspec = vspec.of(ctx.project)   # 项目视频规格：分辨率不传时用它，画幅全片统一按它出片
     shot = None
     if args.get("shot_id"):
         shot = ctx.db.get(Shot, args["shot_id"])
@@ -279,7 +281,7 @@ async def generate_video(ctx, args):
         base_prompt = prompt   # 本镜提示词原文（未拼全局块）：角色固定音色按它匹配出镜的角色
         mode = args.get("mode") or sp.get("mode", "t2v")
         duration = args.get("duration") or sp.get("duration", 5)
-        resolution = args.get("resolution") or sp.get("resolution", "720P")
+        resolution = args.get("resolution") or sp.get("resolution") or pspec["resolution"]
         model = args.get("model") or sp.get("model") or config.default_model("video")
         ref_ids = args.get("refs") or jload(shot.refs_json, [])
         audio_ids = list(dict.fromkeys(jload(shot.audio_refs_json, []) + list(args.get("audio_refs") or [])))
@@ -304,7 +306,7 @@ async def generate_video(ctx, args):
         base_prompt = prompt
         mode = args.get("mode", "t2v")
         duration = args.get("duration", 5)
-        resolution = args.get("resolution", "720P")
+        resolution = args.get("resolution") or pspec["resolution"]
         model = args.get("model") or config.default_model("video")
         ref_ids = args.get("refs", [])
         audio_ids = list(dict.fromkeys(args.get("audio_refs") or []))
@@ -420,6 +422,10 @@ async def generate_video(ctx, args):
     parameters: dict = {"duration": duration, "resolution": resolution, "watermark": False}
     if "audio" in args:
         parameters["audio"] = bool(args["audio"])
+    if mode != "i2v" and m.get("dialect") == "happywan":
+        # 画幅全片统一按项目设定：纯文生与参考模式都显式传（参考图比例各异，交给平台自适应会逐镜漂移）；
+        # 首帧模式不传，跟随首帧图（首帧多来自上一镜尾帧，本身就是项目画幅）
+        parameters["ratio"] = pspec["aspect"]
     params = {"input": input_dict, "parameters": parameters, "mode": mode,
               "prompt": prompt, "refs": sorted(ref_ids), "audio_refs": sorted(audio_ids)}   # refs/prompt 留存供素材精修面板回显
 
@@ -615,7 +621,9 @@ registry.register(
                                       "项目已绑定音色的角色出镜时系统自动附带其声音样本，无需在此传"},
         "chain_from_shot_id": {"type": "string", "description": "上游镜头 ID：取其产物尾帧作本镜首帧（自动 i2v）"},
         "candidates": {"type": "integer", "minimum": 1, "maximum": 3, "description": "同参数候选批数，默认 1"},
-        "duration": {"type": "integer"}, "resolution": {"type": "string", "enum": ["480P", "720P", "1080P"]},
+        "duration": {"type": "integer"},
+        "resolution": {"type": "string", "enum": ["480P", "720P", "1080P"],
+                       "description": "分辨率；不传用项目设定的分辨率"},
         "model": {"type": "string"}, "audio": {"type": "boolean"},
         "description": {"type": "string", "description": "产物描述，便于素材检索"},
     }},

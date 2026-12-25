@@ -10,6 +10,7 @@ import re
 from sqlalchemy import select
 
 from ..harness import canon, pipeline
+from ..harness import spec as vspec
 from ..media import ffmpeg
 from ..models import Asset, Brief, EditPlan, Script, Shot, Storyboard, jdump, jload
 from . import registry
@@ -23,7 +24,14 @@ COLOR_PRESETS = {
 
 
 async def brief_create(ctx, args):
-    b = Brief(project_id=ctx.project.id, content_json=jdump(args["content"]))
+    content = dict(args["content"]) if isinstance(args.get("content"), dict) else {}
+    # 画幅缺省取项目设定（创建项目时选定）；Agent 显式带了支持的画幅（用户要求改画幅）时回写项目规格，
+    # 全片出片画幅与简报一致
+    aspect = vspec.norm_aspect(content.get("aspect")) if content.get("aspect") else None
+    if aspect:
+        vspec.set_aspect(ctx.project, aspect)
+    content["aspect"] = aspect or vspec.of(ctx.project)["aspect"]
+    b = Brief(project_id=ctx.project.id, content_json=jdump(content))
     ctx.db.add(b)
     ctx.db.flush()
     return {"brief_id": b.id, "status": b.status,
@@ -174,10 +182,11 @@ def _progress_note(brief, beats, total) -> str:
 _PROLOGUE_NUM = re.compile(r"\d+(\.\d+)?")   # 序章「总时长」标签值里的秒数（「90 秒」取 90）
 
 
-def _sync_prologue(c: dict, text: str):
+def _sync_prologue(c: dict, text: str, aspect: str = "16:9"):
     """序章·基础设定同步：原文落 prologue（canon/快照注入、下游逐字承接的就是这段原文），
     标签行解析回结构化字段（canon.parse_prologue，与界面保存同口径）；未出现的标签保持旧值。
-    返回校验错误（None 为通过）：总时长先校验再写字段，出错时序章与设定都保持原样。"""
+    aspect：项目当前画幅（序章没写画幅行、或画幅行为空时沿用）。
+    返回校验错误（None 为通过）：总时长与画幅先校验再写字段，出错时序章与设定都保持原样。"""
     fields = canon.parse_prologue(text)
     td = str(fields.get("total_duration", "")).strip()
     if td:
@@ -188,13 +197,40 @@ def _sync_prologue(c: dict, text: str):
         fields["total_duration"] = sec
     else:
         fields.pop("total_duration", None)
+    # 画幅行即全片出片画幅：写了就必须是模型支持的档位，不支持的不落库（提示改写）
+    if fields.get("aspect", "").strip() and not vspec.norm_aspect(fields["aspect"]):
+        return (f"序章「画幅」只支持 {'、'.join(vspec.ASPECTS)}，现在写的「{fields['aspect'].strip()}」无法出片，"
+                "请改成其中之一")
     c["prologue"] = text
     for key in ("logline", "style", "audio_plan", "total_duration"):
         if key in fields:
             c[key] = fields[key]
     if "aspect" in fields:
-        c["aspect"] = fields["aspect"] or "16:9"
+        c["aspect"] = vspec.norm_aspect(fields["aspect"]) or aspect
     return None
+
+
+_ASPECT_LINE = re.compile(r"^[ \t]*画幅[：:][^\n]*$", re.M)   # 序章里的「画幅」行（全角/半角冒号均可）
+
+
+def sync_brief_aspect(db, project_id: str, aspect: str) -> bool:
+    """项目设置里改了画幅：同步最新故事的序章·基础设定（「画幅」行与结构化字段），
+    界面所见与实际出片画幅保持一致。返回是否有简报被改写。"""
+    b = pipeline.latest_brief(db, project_id)
+    if b is None:
+        return False
+    c = jload(b.content_json)
+    prologue = str(c.get("prologue") or "")
+    if c.get("aspect") == aspect and canon.parse_prologue(prologue).get("aspect", aspect) == aspect:
+        return False
+    c["aspect"] = aspect
+    if prologue:
+        # 已有画幅行就改那一行，没有就在末尾补一行；其余文字逐字保留
+        c["prologue"] = (_ASPECT_LINE.sub(f"画幅：{aspect}", prologue, count=1) if _ASPECT_LINE.search(prologue)
+                         else prologue.rstrip() + f"\n画幅：{aspect}")
+    b.content_json = jdump(c)
+    db.flush()
+    return True
 
 
 async def story_update(ctx, args):
@@ -214,10 +250,13 @@ async def story_update(ctx, args):
     if not chapters and not prologue:
         return {"error": "chapters 不能为空"}
     c = jload(b.content_json)
+    aspect_changed = False
     if prologue:
-        err = _sync_prologue(c, prologue)
+        err = _sync_prologue(c, prologue, vspec.of(ctx.project)["aspect"])
         if err:
             return {"error": err}
+        # 序章里的画幅同步为项目规格：基础设定写的画幅就是之后出片的画幅
+        aspect_changed = vspec.set_aspect(ctx.project, c.get("aspect"))
     old_story = str(c.get("story") or "")
     appended = 0
     edited = bool(chapters)
@@ -240,7 +279,8 @@ async def story_update(ctx, args):
     canon.record_decision(ctx.db, ctx.project,
                           f"故事改稿（{(args.get('mode') or 'replace') if edited else '仅基础设定'}）："
                           f"现 {len(chapters)} 章，新章标题={[ch['title'] for ch in chapters[-3:]]}，"
-                          f"{'序章·基础设定已同步，' if prologue else ''}回草稿待重新确认")
+                          f"{'序章·基础设定已同步，' if prologue else ''}回草稿待重新确认"
+                          + (f"；画幅改为 {vspec.of(ctx.project)['aspect']}" if aspect_changed else ""))
     ctx.db.flush()
     return {"brief_id": b.id, "status": b.status, "chapters": len(chapters), "updated": True,
             **({"appended": appended} if appended else {}),
@@ -249,7 +289,9 @@ async def story_update(ctx, args):
             **(_shrink_warning(old_story, c["story"]) if edited and args.get("mode") != "append" else {}),
             "note": "故事已更新并回草稿：向用户展示修改后各章" + ("与序章·基础设定" if prologue else "")
                     + "，获同意后重新 brief_confirm（剧本需据新故事改编）。"
-                    + (f" 据旧故事改编的 {stale} 份剧本已同步回草稿，需修订后重新确认。" if stale else "")}
+                    + (f" 据旧故事改编的 {stale} 份剧本已同步回草稿，需修订后重新确认。" if stale else "")
+                    + (f" 画幅已改为 {vspec.of(ctx.project)['aspect']}，之后生成的镜头与成片都按它出片。"
+                       if aspect_changed else "")}
 
 
 _MANIFEST_ALIASES = {"角色": "characters", "场景": "scenes", "道具": "props",
@@ -606,7 +648,8 @@ registry.register(
     {"type": "object", "properties": {
         "content": {"type": "object", "description": "简报内容：theme, chapters(分章故事 [{title,text}]，至少 1 章，"
                     "字数按叙事自然展开，单章节奏完整不写梗概；synopsis 幕概要/novel 摘录除外), "
-                    "story(各章正文拼接全文), logline, narrative_arc, style, audience, tone, aspect, audio_plan, "
+                    "story(各章正文拼接全文), logline, narrative_arc, style, audience, tone, "
+                    "aspect(画幅：不传用项目设定；用户明确要求改画幅时才填，填了即全片出片画幅), audio_plan, "
                     "total_duration(可选：仅用户明确指定时填，不约束故事篇幅)"},
     }, "required": ["content"]},
     brief_create,
@@ -630,7 +673,8 @@ registry.register(
                      "description": "replace 时为全部章节；append 时仅为新增章，至少 1 章；字数按叙事自然展开，单章节奏完整不写梗概；只改序章·基础设定时可不传（章节原样保留）"},
         "prologue": {"type": "string",
                      "description": "可选：序章·基础设定全文，按标签行「一句话故事：/风格：/声音：/总时长：N 秒/画幅：」书写，标签行解析回对应字段。"
-                                    "以工件快照 brief.prologue 全文为底只改涉及项、其余逐字保留；用户诉求未涉及基础设定时不传（原样保留）"},
+                                    "以工件快照 brief.prologue 全文为底只改涉及项、其余逐字保留；用户诉求未涉及基础设定时不传（原样保留）；"
+                                    "「画幅」行即全片出片画幅，照快照 video_spec.aspect 写，用户要求改画幅时才写新值"},
         "total_duration": {"type": "number", "description": "可选：同步简报总时长（秒）"},
     }, "required": ["brief_id"]},
     story_update,

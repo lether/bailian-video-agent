@@ -8,6 +8,7 @@ from sqlalchemy import select
 from .. import config
 from ..engine import archive
 from ..harness.guardrails import ConfirmationRequired
+from ..harness.spec import of as project_spec
 from ..media import ffmpeg
 from ..models import Asset, EditPlan, Shot, Storyboard, jload
 from . import registry
@@ -120,7 +121,8 @@ async def compose_video(ctx, args):
         try:
             await ffmpeg.concat_plan(
                 plan_clips, pc.get("seams", []), out,
-                resolution="480P" if preview else args.get("resolution", "720P"),
+                # 成片分辨率不指定时跟项目设定（与镜头同档，1080P 的镜头不被压成 720P）
+                resolution="480P" if preview else (args.get("resolution") or project_spec(ctx.project)["resolution"]),
                 color_eq=COLOR_PRESETS.get(preset, ""),
                 bgm_path=bgm, jcut_sec=float(audio.get("jcut_sec", 0)), bgm_opts=bgm_opts,
                 fast=preview, bgm_tracks=bgm_tracks or None)
@@ -152,7 +154,7 @@ async def compose_video(ctx, args):
     else:
         fade = max(0.0, min(float(args.get("crossfade_sec", 0)), 1.0))
         await ffmpeg.concat(clips, out, audio_path=audio_path,
-                            resolution=args.get("resolution", "720P"), fade=fade)
+                            resolution=args.get("resolution") or project_spec(ctx.project)["resolution"], fade=fade)
         plan_note = "接缝已叠化处理，配乐已响度归一。" if fade > 0 else ""
     if preview:
         out.replace(final)                          # 原子替换：任一时刻读到的都是完整文件
@@ -199,7 +201,8 @@ registry.register(
         "storyboard_id": {"type": "string"},
         "edit_plan_id": {"type": "string", "description": "剪辑计划 ID（长视频必传，执行逐缝转场/裁剪/调色/声音计划）"},
         "audio_asset_id": {"type": "string", "description": "配乐音频素材（直接模式）"},
-        "resolution": {"type": "string", "enum": ["480P", "720P", "1080P"]},
+        "resolution": {"type": "string", "enum": ["480P", "720P", "1080P"],
+                       "description": "成片分辨率；不传用项目设定的分辨率"},
         "crossfade_sec": {"type": "number", "minimum": 0, "maximum": 1,
                           "description": "接缝叠化秒数，0=硬切（默认）；分镜接缝预设为 bridge 的缝可用 0.3-0.5"},
         "force": {"type": "boolean", "description": "对检查结论为不合格的入片镜头强制合成（触发用户确认）"},

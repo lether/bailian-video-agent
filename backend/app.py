@@ -23,12 +23,13 @@ from .db import init_db, session_scope
 from .engine import archive, voices
 from .engine.worker import engine
 from .harness import canon, context, events, guardrails, loop, pipeline, skills
+from .harness import spec as vspec
 from .media import ffmpeg
 from .providers import llm
 from .providers.errors import ProviderError
 from .models import (
-    Asset, Brief, EditPlan, Event, Ledger, Message, Project, Script, Session, Shot, Storyboard,
-    Task, jdump, jload,
+    Asset, Brief, EditPlan, Event, Ledger, Message, Project, QueuedMessage, Script, Session, Shot,
+    Storyboard, Task, jdump, jload,
 )
 from .tools.assets import bind_preset_sample, design_voice_sample, fetch_preset_sample, save_voice_sample, set_voice
 from .tools.generation import (
@@ -44,6 +45,7 @@ async def lifespan(app: FastAPI):
     _main_loop = asyncio.get_running_loop()
     init_db()
     recover_stale_sessions()
+    pump_queued_sessions()
     if ffmpeg.find_cjk_font() is None:
         log.warning("未找到中文字体：带字幕的合成会在字幕烧录一步失败。Windows 请确认系统字体目录下有微软雅黑/黑体，"
                     "macOS/Linux 请安装 PingFang / Noto Sans CJK / 文泉驿，或用环境变量 CJK_FONT 指定字体文件路径")
@@ -63,6 +65,15 @@ def recover_stale_sessions():
                 {"text": "[系统] 服务重启，上一回合已中断。说「继续」可恢复推进。", "system_event": True})))
         if stale:
             log.warning("启动恢复：%d 个中断会话置回 idle", len(stale))
+
+
+def pump_queued_sessions():
+    """启动续发：服务重启前排队中的发言不丢。会话空闲且未暂停的按顺序接着发；
+    暂停中的留在队列里（停止即暂停，说「继续」后才发）。"""
+    with session_scope() as db:
+        sids = db.scalars(select(QueuedMessage.session_id).distinct()).all()
+    for sid in sids:
+        _spawn(lambda db, sid=sid: loop.drain_queue(db, sid))
 
 
 app = FastAPI(title="Bailian Video Manage Agent", lifespan=lifespan)
@@ -114,6 +125,15 @@ class ProjectIn(BaseModel):
     name: str
     budget_cents: Optional[int] = None
     auto_mode: bool = False
+    aspect: Optional[str] = None       # 画幅：16:9 / 9:16 / 1:1 / 4:3 / 3:4 / 21:9（不传用默认）
+    resolution: Optional[str] = None   # 分辨率：480P / 720P / 1080P（不传用默认）
+
+
+class ProjectPatchIn(BaseModel):
+    """修改项目（创建弹窗的「修改」）：不传的项保持原值。"""
+    name: Optional[str] = None
+    aspect: Optional[str] = None
+    resolution: Optional[str] = None
 
 
 class SessionIn(BaseModel):
@@ -199,12 +219,24 @@ def get_config():
     return {"api_key_configured": bool(config.DASHSCOPE_API_KEY)}
 
 
+def _spec_in(aspect, resolution) -> tuple[str | None, str | None]:
+    """创建/修改项目的规格入参：不传（或空串）返回 None（创建用默认、修改保持原值），传了就必须是支持的档位。"""
+    a = vspec.norm_aspect(aspect)
+    if aspect and not a:
+        raise HTTPException(400, "画幅不支持，可选: " + "、".join(vspec.ASPECTS))
+    r = vspec.norm_resolution(resolution)
+    if resolution and not r:
+        raise HTTPException(400, "分辨率不支持，可选: " + "、".join(vspec.RESOLUTIONS))
+    return a, r
+
+
 @app.get("/api/projects")
 def list_projects():
     with session_scope() as db:
         rows = db.scalars(select(Project).order_by(Project.created_at)).all()
         out = []
         for p in rows:
+            vs = vspec.of(p)
             # 选择器元数据：重名项目靠镜头数/成片数区分
             sb = db.scalars(select(Storyboard).where(Storyboard.project_id == p.id)
                             .order_by(Storyboard.version.desc(), Storyboard.created_at.desc())).first()
@@ -212,18 +244,67 @@ def list_projects():
             composed = db.scalar(select(func.count(Asset.id)).where(
                 Asset.project_id == p.id, Asset.source == "composed"))
             out.append({"project_id": p.id, "name": p.name, "budget_cents": p.budget_cents,
-                        "spent_cents": p.spent_cents, "shots": shots or 0, "composed": composed or 0})
+                        "spent_cents": p.spent_cents, "shots": shots or 0, "composed": composed or 0,
+                        "aspect": vs["aspect"], "resolution": vs["resolution"], "created_at": p.created_at})
         return out
 
 
 @app.post("/api/projects")
 def create_project(body: ProjectIn):
+    name = str(body.name or "").strip()
+    if not name:
+        raise HTTPException(400, "项目名称不能为空")
+    aspect, resolution = _spec_in(body.aspect, body.resolution)
     with session_scope() as db:
-        p = Project(name=body.name, budget_cents=body.budget_cents,
-                    policy_json=jdump({"auto_mode": body.auto_mode}))
+        p = Project(name=name[:200], budget_cents=body.budget_cents,
+                    policy_json=jdump({"auto_mode": body.auto_mode}),
+                    spec_json=jdump({"aspect": aspect or vspec.DEFAULT_ASPECT,
+                                     "resolution": resolution or vspec.DEFAULT_RESOLUTION}))
         db.add(p)
         db.flush()
-        return {"project_id": p.id, "name": p.name, "budget_cents": p.budget_cents}
+        return {"project_id": p.id, "name": p.name, "budget_cents": p.budget_cents, "spec": vspec.of(p)}
+
+
+@app.patch("/api/projects/{pid}")
+def edit_project(pid: str, body: ProjectPatchIn):
+    """修改项目名称与视频规格。之后新生成的镜头与成片按新规格走，已生成的视频不变：
+    还没有产物的分镜镜头一并换成新分辨率（逐镜另行指定过分辨率的保留）。"""
+    name = str(body.name or "").strip()
+    if body.name is not None and not name:
+        raise HTTPException(400, "项目名称不能为空")
+    aspect, resolution = _spec_in(body.aspect, body.resolution)
+    with session_scope() as db:
+        p = db.get(Project, pid)
+        if p is None:
+            raise HTTPException(404, "项目不存在")
+        changes = []
+        if name:
+            p.name = name[:200]
+            changes.append(f"名称改为「{p.name}」")
+        old = vspec.of(p)
+        if aspect or resolution:
+            new = vspec.write(p, aspect, resolution)
+            if new["resolution"] != old["resolution"]:
+                n = 0
+                sb = pipeline.latest_storyboard(db, pid)
+                if sb is not None:
+                    for s in db.scalars(select(Shot).where(Shot.storyboard_id == sb.id)).all():
+                        params = jload(s.params_json, {})
+                        if s.status == "pending" and params.get("resolution") == old["resolution"]:
+                            params["resolution"] = new["resolution"]
+                            s.params_json = jdump(params)
+                            n += 1
+                changes.append(f"分辨率 {old['resolution']}→{new['resolution']}"
+                               + (f"（{n} 个未生成镜头随之更换）" if n else ""))
+            if new["aspect"] != old["aspect"]:
+                # 基础设定里的「画幅」行一并同步：界面所见与实际出片画幅一致
+                from .tools.pipeline import sync_brief_aspect
+                if sync_brief_aspect(db, pid, new["aspect"]):
+                    changes.append(f"基础设定画幅同步为 {new['aspect']}")
+                changes.append(f"画幅 {old['aspect']}→{new['aspect']}")
+        if changes:
+            canon.record_decision(db, p, "[界面] 项目设置：" + "；".join(changes), source="ui")
+        return {"project_id": p.id, "name": p.name, "spec": vspec.of(p), "updated": bool(changes)}
 
 
 @app.get("/api/projects/{pid}/overview")
@@ -236,6 +317,7 @@ def overview(pid: str):
         assets = db.scalars(select(Asset).where(Asset.project_id == pid)).all()
         return {"project_id": pid, "name": p.name, "budget_cents": p.budget_cents,
                 "spent_cents": p.spent_cents, "policy": jload(p.policy_json),
+                "spec": vspec.of(p),
                 "tasks_total": len(tasks),
                 "tasks_active": sum(1 for t in tasks if t.status not in
                                     ("ARCHIVED", "FAILED", "CONTENT_BLOCKED", "TIMEOUT", "CANCELLED")),
@@ -325,14 +407,19 @@ async def post_message(sid: str, text: str = Form(""), files: Optional[list[Uplo
         if not user_text.strip():
             raise HTTPException(400, "消息为空")
         if s.status == "running" and loop.is_live(sid):
-            # 运行中插话：立即落库+排队，Loop 步边界重建上下文优先响应；暂停意图确定性生效。
-            # 残留的 running（无存活回合）不在此列：照常起回合，不让发言排进无人消费的插话队列
-            db.add(Message(session_id=sid, role="user", content_json=jdump({"text": user_text})))
-            db.flush()
-            events.emit(db, sid, "user_message", {"text": user_text, "system_event": False})
-            loop.queue_interrupt(sid, user_text)
-            guardrails.sync_session_paused(s)   # 「暂停/继续」插话立即落库，刷新页面后状态一致
-            return {"accepted": True, "session_id": sid, "interrupt": True}
+            # 残留的 running（无存活回合）不在此列：照常起回合，不让发言排进无人消费的队列
+            if guardrails.user_intent(user_text) in ("pause", "resume"):
+                # 暂停/恢复指令不排队：立即落库并送入运行中的回合（暂停闸即时生效、收尾时保住恢复指令）
+                db.add(Message(session_id=sid, role="user", content_json=jdump({"text": user_text})))
+                db.flush()
+                events.emit(db, sid, "user_message", {"text": user_text, "system_event": False})
+                loop.queue_interrupt(sid, user_text)
+                guardrails.sync_session_paused(s)   # 「暂停/继续」立即落库，刷新页面后状态一致
+                return {"accepted": True, "session_id": sid, "interrupt": True}
+            # 其余发言排队：不中途打断当前回合，回复结束后按先后顺序逐条作为新回合发送（落库，重启不丢）
+            item = loop.enqueue(db, sid, user_text)
+            return {"accepted": True, "session_id": sid, "queued": True,
+                    "queue_id": item["id"], "position": item["position"]}
     _spawn(lambda db: loop.run_turn(db, sid, user_text))
     return {"accepted": True, "session_id": sid}
 
@@ -349,6 +436,17 @@ async def confirm(sid: str, body: ConfirmIn):
     return {"accepted": True, "approved": body.approved}
 
 
+@app.delete("/api/sessions/{sid}/queue/{queue_id}")
+def cancel_queued(sid: str, queue_id: int):
+    """撤回一条排队中的发言（发出后即进消息历史，不能再撤）。"""
+    with session_scope() as db:
+        if db.get(Session, sid) is None:
+            raise HTTPException(404, "会话不存在")
+        if not loop.cancel_queued(db, sid, queue_id):
+            raise HTTPException(404, "这条发言已不在队列里（可能已经发出）")
+        return {"cancelled": True, "queue_id": queue_id}
+
+
 @app.get("/api/sessions/{sid}/pending")
 def get_pending(sid: str):
     """当前挂起的确认闸口（前端刷新后恢复闸门卡片）。"""
@@ -359,7 +457,8 @@ def get_pending(sid: str):
         # live：running 是否真有回合在跑（残留的 running 为 False，前端等待看门狗据此对账，不再干等）
         return {"status": s.status, "live": s.status != "running" or loop.is_live(sid),
                 "pending": jload(s.pending_json) if s.pending_json else None,
-                "paused": bool(s.paused) or guardrails.is_paused(sid)}
+                "paused": bool(s.paused) or guardrails.is_paused(sid),
+                "queue": loop.queue_snapshot(db, sid)}
 
 
 @app.post("/api/sessions/{sid}/stop")
@@ -1118,6 +1217,10 @@ def edit_story(bid: str, body: StoryEditIn):
             if td <= 0:
                 raise HTTPException(400, "total_duration 需大于 0")
             meta["total_duration"] = td
+    if meta.get("aspect") and not vspec.norm_aspect(meta["aspect"]):
+        # 基础设定里的画幅就是全片出片画幅：不是支持的档位就不落库（与对话改稿 story_update 同口径）
+        raise HTTPException(400, "基础设定的画幅「%s」无法出片，可选: %s"
+                            % (meta["aspect"], "、".join(vspec.ASPECTS)))
     with session_scope() as db:
         b = db.get(Brief, bid)
         if b is None:
@@ -1132,7 +1235,10 @@ def edit_story(bid: str, body: StoryEditIn):
         stale = mark_scripts_stale(db, b.id)   # 界面改故事与对话改稿同口径：已确认剧本回草稿
         p = db.get(Project, b.project_id)
         if p is not None:
-            canon.record_decision(db, p, f"[界面] 故事改稿：现 {len(chapters)} 章，回草稿待重新确认", source="ui")
+            # 基础设定里的画幅变了：项目规格同步（全片出片画幅跟着变，与对话改稿同口径）
+            aspect_changed = "aspect" in meta and vspec.set_aspect(p, c.get("aspect"))
+            canon.record_decision(db, p, f"[界面] 故事改稿：现 {len(chapters)} 章，回草稿待重新确认"
+                               + (f"；画幅改为 {vspec.of(p)['aspect']}" if aspect_changed else ""), source="ui")
         return {"brief_id": b.id, "status": b.status, "chapters": len(chapters), "stale_scripts": stale}
 
 

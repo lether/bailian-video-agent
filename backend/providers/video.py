@@ -66,7 +66,7 @@ def _body(model_id: str, input_dict: dict, parameters: dict) -> dict:
     if media:
         inp["media"] = media
     p = {**parameters, "reference_task_type": task_type}
-    # 画幅：有输入素材时跟随素材（官方建议 adaptive），纯文生用注册表画幅，避免逐镜画幅漂移
+    # 画幅：调用方按项目规格显式传入时不覆盖；没传时有输入素材跟随素材（官方建议 adaptive），纯文生用注册表画幅
     p.setdefault("ratio", "adaptive" if media else m.get("ratio", "16:9"))
     return {"model": model_id, "input": inp, "parameters": p}
 

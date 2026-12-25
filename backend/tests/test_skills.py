@@ -23,15 +23,23 @@ def test_l1_summary_stays_thin():
 
 
 def test_builtin_skills_all_bound():
-    """内置 Skill 必须注入到至少一个 Worker：无人绑定的内置 Skill 只占 System 目录、实际无人使用
-    （九阶段产线地图 longform-pipeline 即因此删除）。用户自定义 Skill 供 Supervisor 按需加载，不受此约束。"""
+    """内置 Skill 必须有明确的 Worker 依赖：无人使用的内置 Skill 只占 System 目录、实际无人使用
+    （九阶段产线地图 longform-pipeline 即因此删除）。依赖有两种：主 Skill 由 Worker 的 skills 全文注入；
+    按需加载的 Skill 不预注入（三层披露），但依赖它的角色主 Skill 必须留有 load_skill 加载入口。
+    用户自定义 Skill 供 Supervisor 按需加载，不受此约束。"""
     from backend.harness import workers
 
     names = {s["name"] for s in skills.list_skills()}
     bound = {name for spec in workers.WORKERS.values() for name in spec["skills"]}
     assert bound <= names, f"Worker 引用了不存在的 Skill: {sorted(bound - names)}"
-    unbound = [s["name"] for s in skills.list_skills() if not s["custom"] and s["name"] not in bound]
+    on_demand = {"happywan-prompt-recipes": "storyboarder"}      # 不预注入的内置 Skill → 依赖它的角色
+    unbound = [s["name"] for s in skills.list_skills()
+               if not s["custom"] and s["name"] not in bound and s["name"] not in on_demand]
     assert not unbound, f"未被任何 Worker 使用的内置 Skill: {unbound}"
+    for name, role in on_demand.items():
+        assert name in names, f"on_demand 声明了不存在的 Skill: {name}"
+        main = "\n".join(skills.load(s) for s in workers.WORKERS[role]["skills"])
+        assert f'load_skill(name="{name}"' in main, f"{role} 的主 Skill 没有指向 {name} 的加载入口"
 
 
 def test_l2_appends_ref_index():

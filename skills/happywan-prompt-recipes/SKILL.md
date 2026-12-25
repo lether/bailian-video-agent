@@ -10,9 +10,9 @@ description: HappyWan 提示词优化模式库（官方《视频生成Prompt指�
 定位：**提示词优化/改写/诊断的模式库**——用户给一条提示词或一个创意，按本 Skill 选模式、补齐写法、修掉常见问题。
 分工：产线切镜工艺与落库约束见 wan-video-prompting（storyboarder 主 Skill）；本 Skill 覆盖官方指南全场景写法
 （参考素材、声音、运镜、节奏、光影、文戏武戏、编辑、调优），两者公式同源，冲突时产线约束优先。
-加载时机：storyboarder Worker 接到 S4 分镜任务时，本 Skill 全文随主 Skill 注入其一次性上下文——写每镜提示词与自检修订轮时
-逐条套用「写作要素与标准」「通用写法规则」与对应模式；其中 references/advanced-craft.md、sound-craft.md、editing-and-fixes.md 由系统一并预注入，
-其余参考文件（reference-materials / example-recipes）按需加载。其他角色改写或诊断提示词时用 load_skill 加载本 Skill。
+加载时机：不随提示词师上下文预注入（三层渐进式披露）——storyboarder Worker 只在 Skill 目录里看到本 Skill 的一行摘要，
+动笔前先用 load_skill 加载本 Skill 全文（必读，一次派发内只加载一次），需要更细的模式再按文末索引加载对应参考文件（references/…）。
+其他角色改写或诊断提示词时同样用 load_skill 加载本 Skill。
 
 ## 写作要素与标准（官方两条公式的逐要素写作标准）
 先写清要生成什么——画面里有谁、在哪里、发生什么；用了参考素材，写明哪些内容沿用、调整或忽略；
@@ -88,14 +88,14 @@ description: HappyWan 提示词优化模式库（官方《视频生成Prompt指�
 音频驱动整片（MV/舞蹈）：「将@音频1 放在零点，以原速原音驱动舞蹈与可见主唱口型」，配时间码与剪辑锚点。
 完整骨架见 references/example-recipes.md；声音写作全量公式见 references/sound-craft.md。
 
-## 其余参考模式（L3 参考；标「预注入」的三份已随提示词师上下文全文给出，其余按需加载）
+## 其余参考模式（L3 参考，均不随上下文给出，按下表按需 load_skill）
 - 视频时序参考 6模式（动作/表情/运镜/剪辑节奏/特效/创意转场）、风格参考 6模式（色彩/光影/非写实/抽象/材质/字体）、
   内容理解参考（动作序列宫格/故事板/商品详情长图/说明书/海报课件）、帧参考与视频延长补齐（含计费规则）、
   白模/结构参考（低精度时序/高精度重渲染/站位图/布局图）、参考控制镜头 4类 → references/reference-materials.md
-- 声音表现全量（特殊字符「」{}「<>」/响度层次/远近声场/进入退出/人声与方言/音效/音乐与演唱/音频时序）→ references/sound-craft.md（预注入）
-- 进阶创作（单镜与复合运镜/特殊运镜与特效/节奏控制拆节拍/光影真实感模板/文戏五维度/武戏三档/非写实风格）→ references/advanced-craft.md（预注入）
+- 声音表现全量（特殊字符「」{}「<>」/响度层次/远近声场/进入退出/人声与方言/音效/音乐与演唱/音频时序）→ references/sound-craft.md（按需加载）
+- 进阶创作（单镜与复合运镜/特殊运镜与特效/节奏控制拆节拍/光影真实感模板/文戏五维度/武戏三档/非写实风格）→ references/advanced-craft.md（按需加载）
 - 提示词要素写作注意要点（动笔顺序与公式升级条件/每类素材能参考什么/镜头编号与时间戳两种写法/负向提示对照表/官方 30 秒完整示例）→ references/prompt-elements.md
-- 视频编辑（指定时段三方式/参考编辑三要点/创意编辑公式）+ 常见问题 12 条调优对策 → references/editing-and-fixes.md（预注入）
+- 视频编辑（指定时段三方式/参考编辑三要点/创意编辑公式）+ 常见问题 12 条调优对策 → references/editing-and-fixes.md（按需加载）
 - 官方大型完整示例骨架（音频参考组合/音频驱动MV/双侧Caption广告/节奏三拍五镜）→ references/example-recipes.md
 
 ## 通用写法规则（优化任何提示词都先过一遍）

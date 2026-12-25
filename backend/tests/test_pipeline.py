@@ -1703,16 +1703,17 @@ def test_advanced_craft_in_screenplay_contract():
 
 
 def test_non_realistic_style_contract():
-    """非写实风格（官方进阶技巧）的落位：它是提示词写法，提示词师必读参考里已有（随 skill_refs 预注入），不重复写；
+    """非写实风格（官方进阶技巧）的落位：它是提示词写法，提示词师按需加载的进阶参考里已有（不预注入），不重复写；
     缺的是画风被锁定的两处——简报风格栏（全片画风只声明一次，色调卡/设定图/分镜提示词都以它为准）与资产准备
     （设定图绑定每镜作参考，参考生成默认延续参考图画风：图画成写实，视频就被带回写实）。剧本侧只留一条防冲突，
     审查在生成前核对设定图画风。"""
     from backend.harness import skills, workers
     registry._ensure_loaded()
-    # 提示词侧（已有）：官方公式在提示词师必读参考里，派发时全文预注入
+    # 提示词侧（已有）：官方公式在按需加载的进阶参考里，主 Skill 写法导航指到它（不预注入）
     adv = skills.load("happywan-prompt-recipes", ref="references/advanced-craft.md")
     assert "## 非写实风格" in adv and "风格词 + 主体动作 + 场景 + 重点视觉特征" in adv
-    assert "happywan-prompt-recipes/references/advanced-craft.md" in workers.WORKERS["storyboarder"]["skill_refs"]
+    assert "非写实风格见 advanced-craft.md" in skills.load("wan-video-prompting")
+    assert "skill_refs" not in workers.WORKERS["storyboarder"]
     # 简报：风格栏写清风格词与看得见的特征，不只写风格名
     story = skills.load("story-craft")
     assert "不只写一个风格名" in story and "看得见的特征" in story
@@ -2253,14 +2254,16 @@ def test_storyboarder_prompt_chain_contract():
     assert "A 组织与覆盖 / B 提示词写法 / C 声音与台词 / D 素材绑定与身份锁 / E 改稿纪律" in critique
     assert "对单按五组检查表逐项过" not in critique
     assert "## 自检流程" in skill and "- [ ] 组织正确" in skill
-    # 写法导航：按动笔步骤指向唯一出处，并标明哪些参考已预注入
+    # 写法导航：按动笔步骤指向唯一出处；官方模式库与参考不预注入，导航写明按需加载
     assert "## 写法导航" in skill and skill.index("## 写法导航") < skill.index("## 拟写流程")
+    assert "已注入" not in skill and "预注入" not in skill
+    assert "load_skill" in role_prompt and "按需加载" in role_prompt
     recipes = skills.load("happywan-prompt-recipes")
-    for ref in ("references/sound-craft.md（预注入）", "references/advanced-craft.md（预注入）",
-                "references/editing-and-fixes.md（预注入）"):
+    for ref in ("references/sound-craft.md（按需加载）", "references/advanced-craft.md（按需加载）",
+                "references/editing-and-fixes.md（按需加载）"):
         assert ref in recipes, ref
-    # 篇幅守卫
-    ctx = "\n".join([role_prompt, workers.WORKER_DISCIPLINE, skill, recipes]
-                    + [skills.load(r.split("/")[0], ref=r.split("/", 1)[1]) for r in spec["skill_refs"]])
+    # 篇幅守卫：派发时注入的只有角色提示词 + 纪律 + 主 Skill + Skill 摘要目录（L1）；
+    # 模式库全文与各份参考按需加载，不计入——加回来等于又一次一次性注入完
+    ctx = "\n".join([role_prompt, workers.WORKER_DISCIPLINE, skill, skills.summary()])
     assert len(role_prompt) <= 2000 and len(critique) <= 1000
-    assert len(ctx) <= 44000, len(ctx)
+    assert len(ctx) <= 24500, len(ctx)

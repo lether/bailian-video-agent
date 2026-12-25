@@ -38,7 +38,7 @@ models:
     capabilities: [t2v, i2v, r2v]
     durations: [2, 45]
     resolutions: [480P, 720P, 1080P]
-    ratio: "16:9"              # t2v 固定画幅防逐镜漂移；i2v/参考模式自动用 adaptive 跟随首帧/参考图
+    ratio: "16:9"              # 兜底画幅：HappyWan 按项目规格（创建项目时选定）由工具层显式传入；旧档模型文生用此值，带素材时 adaptive 跟随
     price_per_second_cents: {480P: 30, 720P: 60, 1080P: 120}
     rpm: 300
     flags: {audio: true, watermark: false}

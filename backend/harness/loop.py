@@ -5,8 +5,10 @@ import asyncio
 import json
 import logging
 
+from sqlalchemy import select
+
 from .. import config
-from ..models import Message, Project, Session, jdump, jload
+from ..models import Message, Project, QueuedMessage, Session, jdump, jload
 from ..providers import errors, llm
 from . import context, events, progress
 from . import guardrails, pipeline, workers
@@ -17,7 +19,8 @@ log = logging.getLogger("bv.loop")
 # 连续自动唤醒计数（进程内）：用户发言/确认后重置，防自动循环失控
 _auto_wakes: dict[str, int] = {}
 
-# 运行中插话队列（进程内）：消息已落库，步边界消费时重建上下文优先响应
+# 运行中即时送达的插话（进程内）：暂停/恢复类发言与系统事件。消息已落库，步边界消费时重建上下文优先响应。
+# 用户在运行中发的其余发言不走这里，而是排队等当前回合结束（见 enqueue / drain_queue）。
 _interrupts: dict[str, list[str]] = {}
 _bg_tasks: set = set()  # 强引用：asyncio 只弱引用任务，不持有会被 GC 静默回收（自动唤醒凭空消失）
 
@@ -42,6 +45,34 @@ def queue_interrupt(session_id: str, text: str):
     """运行中插话：暂停意图立即生效，文本排队等步边界消费。"""
     guardrails.apply_user_intent(session_id, text)
     _interrupts.setdefault(session_id, []).append(text)
+
+
+def queue_snapshot(db, session_id: str) -> list[dict]:
+    """当前排队中的发言（按入队顺序），供接口与 SSE 事件投影到界面。"""
+    rows = db.scalars(select(QueuedMessage).where(QueuedMessage.session_id == session_id)
+                      .order_by(QueuedMessage.id)).all()
+    return [{"id": r.id, "text": r.text, "position": i + 1} for i, r in enumerate(rows)]
+
+
+def enqueue(db, session_id: str, text: str) -> dict:
+    """运行中的普通发言排队：落库（服务重启不丢），当前回合结束后按入队顺序逐条作为新回合发送。
+    返回本条在队列中的信息（id 与位置）。"""
+    db.add(QueuedMessage(session_id=session_id, text=text))
+    db.flush()
+    items = queue_snapshot(db, session_id)
+    events.emit(db, session_id, "queue_changed", {"queued": items})
+    return items[-1]
+
+
+def cancel_queued(db, session_id: str, queue_id: int) -> bool:
+    """撤回一条排队中的发言（只能撤回本会话的）。"""
+    row = db.get(QueuedMessage, queue_id)
+    if row is None or row.session_id != session_id:
+        return False
+    db.delete(row)
+    events.emit(db, session_id, "queue_changed",
+                {"queued": queue_snapshot(db, session_id), "cancelled": queue_id})
+    return True
 
 
 def _save_message(db, session_id: str, role: str, content: dict):
@@ -188,7 +219,11 @@ async def run_turn(db, session_id: str, user_text: str, system_event: bool = Fal
         log.warning("会话 %s 状态为 running 但无存活回合（残留状态），按空闲起回合", session_id)
     if not pre_saved:
         if session_id in _live:
-            # 并发连发/插话竞态（含刚起跑、running 尚未提交的窗口）：落库+排队交给运行中回合步边界消费
+            # 并发连发竞态（含刚起跑、running 尚未提交的窗口）：交给运行中的回合，不另起回合
+            if not system_event and guardrails.user_intent(user_text) is None:
+                enqueue(db, session_id, user_text)  # 普通发言：排队等当前回合结束
+                return
+            # 暂停/恢复指令与系统事件：落库后即时送达，运行中回合在步边界优先响应
             content = {"text": user_text}
             if system_event:
                 content["system_event"] = True
@@ -204,6 +239,7 @@ async def run_turn(db, session_id: str, user_text: str, system_event: bool = Fal
     prior_status = session.status  # 进入本回合前的状态：崩溃兜底据此区分「本回合置 running」与「外部已收尾」
     partial: list[str] = []  # 已上屏但尚未落库的流式正文：停止/报错收尾时随说明一并保留，不被冲掉
     _sweep_idle_sessions(db, session_id)  # 进程内登记项超上限：顺手清掉非运行会话的
+    outcome: dict = {}  # 本回合的收尾方式：ended=True 表示正常说完，可以接着发送排队中的下一条发言
     _live.add(session_id)
     try:
         session.status = "running"
@@ -223,7 +259,7 @@ async def run_turn(db, session_id: str, user_text: str, system_event: bool = Fal
         db.commit()  # 进入长 LLM await（压缩/推理）前释放写事务：pre_saved 路径无 emit，需显式提交
         await context.maybe_compress(db, session)
         messages = context.build(db, session, project)
-        await _continue(db, session, project, messages, partial)
+        await _continue(db, session, project, messages, partial, outcome)
     except TurnStopped:
         _finalize_stop(db, session, project, partial)  # 开场压缩被停止中断：同样收尾，会话不卡在 running
     except Exception as e:
@@ -233,6 +269,8 @@ async def run_turn(db, session_id: str, user_text: str, system_event: bool = Fal
     finally:
         _live.discard(session_id)
     await _drain_follow_up(db, session_id)
+    if outcome.get("ended") and session_id not in _live:
+        await drain_queue(db, session_id)
 
 
 async def _drain_follow_up(db, session_id: str):
@@ -240,6 +278,30 @@ async def _drain_follow_up(db, session_id: str):
     text = _follow_up.pop(session_id, None)
     if text:
         await run_turn(db, session_id, text, pre_saved=True)
+
+
+async def drain_queue(db, session_id: str) -> bool:
+    """发送队首的排队发言：取出来落进消息历史，作为新回合运行（其后排队的发言由这一回合结束时接着发）。
+
+    只在会话可以发言时取：空闲、未暂停、没有回合在跑。停止收尾（即暂停）、出错收尾、闸口挂起时队列原地保留，
+    等用户说「继续」或闸口确认后的回合正常结束再按顺序发送——出错的那一轮不把后面的发言连锁带崩。
+    """
+    if session_id in _live:
+        return False
+    session = db.get(Session, session_id)
+    if (session is None or session.status != "idle" or session.paused
+            or guardrails.is_paused(session_id)):
+        return False
+    row = db.scalars(select(QueuedMessage).where(QueuedMessage.session_id == session_id)
+                     .order_by(QueuedMessage.id)).first()
+    if row is None:
+        return False
+    db.delete(row)
+    _save_message(db, session_id, "user", {"text": row.text})
+    events.emit(db, session_id, "user_message", {"text": row.text, "system_event": False})
+    events.emit(db, session_id, "queue_changed", {"queued": queue_snapshot(db, session_id), "sent": row.id})
+    await run_turn(db, session_id, row.text, pre_saved=True)
+    return True
 
 
 def schedule_auto_wake(session_id: str, text: str):
@@ -339,9 +401,10 @@ async def resume(db, session_id: str, approved: bool):
     session.paused = 0
     events.emit(db, session_id, "confirmation_resolved", {"approved": approved, "call": call["name"]})
     partial: list[str] = []  # 续跑期间已上屏但尚未落库的流式正文（收尾时保留，同 run_turn）
+    outcome: dict = {}      # 收尾方式：闸口确认后的回合正常说完，才接着发送排队中的发言
     _live.add(session_id)
     try:
-        await _resume_pending(db, session, project, pending, approved, partial)
+        await _resume_pending(db, session, project, pending, approved, partial, outcome)
     except TurnStopped:
         _finalize_stop(db, session, project, partial)  # 确认后的执行被停止中断
     except Exception as e:
@@ -349,9 +412,12 @@ async def resume(db, session_id: str, approved: bool):
     finally:
         _live.discard(session_id)
     await _drain_follow_up(db, session_id)
+    if outcome.get("ended") and session_id not in _live:
+        await drain_queue(db, session_id)
 
 
-async def _resume_pending(db, session, project, pending: dict, approved: bool, partial: list[str]):
+async def _resume_pending(db, session, project, pending: dict, approved: bool, partial: list[str],
+                          outcome: dict | None = None):
     """执行挂起的那次调用并把结果交回 Loop；停止与意外异常由 resume 统一收尾。
 
     partial：续跑期间已上屏但尚未落库的流式正文（由 resume 持有，收尾时随说明保留）。
@@ -403,14 +469,17 @@ async def _resume_pending(db, session, project, pending: dict, approved: bool, p
     result_str = _truncate(result_full, call["name"])
     events.emit(db, session_id, "tool_result", {"name": call["name"], "result": result_str[:500]})
     messages = context.build(db, session, project)
-    await _continue(db, session, project, messages, partial)
+    await _continue(db, session, project, messages, partial, outcome)
 
 
-async def _continue(db, session, project, messages: list[dict], partial: list[str]):
+async def _continue(db, session, project, messages: list[dict], partial: list[str],
+                    outcome: dict | None = None):
     """推进回合直到收尾。
 
     partial：已上屏但尚未落库的流式正文（调用方持有）。每步正文落库成功即清空；
     停止/模型失败/异常收尾时把尚未落库的部分随说明一并保留——前端收到 message_done 会整条覆盖流式气泡。
+    outcome：调用方传入的字典，回合正常说完（含步数耗尽、重复失败熔断这类交代后收尾）时置 ended=True，
+    调用方据此接着发送排队中的下一条发言；模型调用失败不置，队列留到用户说「继续」。
     """
     from ..tools import registry
 
@@ -563,6 +632,8 @@ async def _continue(db, session, project, messages: list[dict], partial: list[st
                             events.emit(db, session.id, "message_done", {"text": text, "repeated_failure": True})
                             progress.update(db, project, session)
                             _reschedule_missed(session.id)  # 回合在此结束：忙时错过的终态唤醒补发
+                            if outcome is not None:
+                                outcome["ended"] = True
                             return
                     else:
                         fail_key, fail_count = None, 0
@@ -585,6 +656,8 @@ async def _continue(db, session, project, messages: list[dict], partial: list[st
             events.emit(db, session.id, "message_done", {"text": resp["text"]})
             progress.update(db, project, session)
             _reschedule_missed(session.id)  # 回合期间到达的终态通知：现在空闲了，补发
+            if outcome is not None:
+                outcome["ended"] = True
             return
 
     # 步数耗尽：交代进展，不静默
@@ -594,3 +667,5 @@ async def _continue(db, session, project, messages: list[dict], partial: list[st
     events.emit(db, session.id, "message_done", {"text": text, "steps_exhausted": True})
     progress.update(db, project, session)
     _reschedule_missed(session.id)
+    if outcome is not None:
+        outcome["ended"] = True

@@ -19,7 +19,7 @@ from .. import config
 from ..models import (
     TERMINAL, Asset, Message, Shot, Storyboard, Task, jload,
 )
-from . import canon, guardrails, pipeline, skills
+from . import canon, guardrails, pipeline, skills, spec
 
 SYSTEM_PROMPT = """你是 Bailian Video Manage Agent 的 Supervisor（总导演），基于阿里云百炼模型的视频创作与管理智能体。
 你负责：需求判定与路由、派发专业 Worker、验收交接工件、闸口与用户交互；长视频创作一律 dispatch_worker 派发，你不直接创作。
@@ -48,7 +48,7 @@ SYSTEM_PROMPT = """你是 Bailian Video Manage Agent 的 Supervisor（总导演�
 - 内容审核拦截（CONTENT_BLOCKED）不得原参数重试，参考 Skill 的合规替代方案。
 - 每步只执行一个工具调用（单步单调用约束）；Worker 一律串行派发，一次一个任务，多个任务分步进行。
 - 任务书不得限制 Worker 加载 Skill（禁止写「不要加载skill」「不要load_skill」之类，用户明确要求除外）：Worker 的主 Skill 已全文注入，参考文件（如切镜前必读的 shot-grammar）要靠 Worker 按需加载，这类限制会让它漏读必读参考。
-- 用户插话优先：运行中出现的新用户消息是最新指令，立即优先响应（暂停/修改/终止），不要惯性继续原计划；用户要求暂停生成时不得再派发含生成的任务（系统会硬拦截），等用户明确恢复。
+- 用户插话优先：运行中送达的用户插话是暂停/恢复类最新指令，立即优先响应，不要惯性继续原计划；用户要求暂停生成时不得再派发含生成的任务（系统会硬拦截），等用户明确恢复。用户在运行中发来的其他发言不会中途插入：系统已把它们排队，当前回复结束后逐条送达，回复时不必替尚未送达的发言预留内容或猜测其意图。
 - compose_video 有合成闸门：只有被检查明确判为不合格（pass=false）的入片镜头会被拦下，拦截后向用户说明并等用户决定（重做该镜或确认强制合成）；未检查的镜头不拦。
 - 审查不触发生成：reviewer 只在生成之前把关（素材是否符合标准/提示词质量/可否生成），产物由用户预览定夺；任何重生成（单镜视频或图片素材）都必须有用户的明确要求，不要因为审查结论、自行核查或「效果不佳」就重生成。
 - 创作 Worker（编剧/提示词师）的交接结果带 selfcheck（自检结论 conclusion / 是否修订 revised / 修订后系统检测 warning）：向用户汇报草稿时如实转达自检结论与遗留项，修订后系统检测未清零（warning 非空）的要说明是什么，不替它报成全部通过。
@@ -67,6 +67,8 @@ def _registry_block(db, project) -> str:
         "# 项目注册表",
         f"项目: {project.name} ({project.id})",
         f"{budget}已花费: {project.spent_cents / 100:.2f}元 | 在途预估: {committed / 100:.2f}元",
+        f"视频规格: 画幅 {spec.of(project)['aspect']} | 分辨率 {spec.of(project)['resolution']}"
+        "（项目创建时选定；全片镜头与成片默认按它生成）",
     ]
     reg = config.registry()["models"]
     for kind in ("video", "image"):

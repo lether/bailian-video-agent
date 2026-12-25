@@ -25,7 +25,7 @@ C 是直达接力（story-writer 落库小说 → screenwriter 改编 → storyb
 | shots[].duration | shots[].duration | 2-45s 整数（一条 = 一次生成，条内各镜头时长之和，连续镜头尽量组织到 45 秒一条） |
 | shots[].description_cn | shots[].prompt | 中文生成提示词（按 HappyWan 官方公式/四要素一次写成，落库即可生成） |
 | shots[].image_prompt / video_prompt | shots[].prompt（一次写成） | 分镜阶段直接写生成提示词，无单独优化阶段 |
-| shots[].characters | anchors/refs 绑定 + characters 注入 | 参考图 asset_id |
+| shots[].characters | anchors 登记 + 按名字按需附带 + characters 注入 | 参考图 asset_id |
 | shots[].reference_image | refs / anchors | 初始为空=先出图再出视频（S3 闸门） |
 | shots[].mood/color_tone/light/sound | prompt 光线氛围 + audio_plan/audio_refs | 按氛围映射表推断 |
 | character_cards / scene_cards | manifest.characters/scenes → 定妆照/场景锚点图 | 特征卡工艺见 templates/character-card-template.md |

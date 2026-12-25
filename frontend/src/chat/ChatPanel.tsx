@@ -1,9 +1,9 @@
-/* 右栏：与 harness 对话。会话头（新对话 / 切换会话）+ 消息区 + 待发送队列栏 + 输入区（附件、上下文用量、Skills、暂停、发送）。
+/* 右栏：与 harness 对话。会话头（新对话 / 切换会话）+ 消息区 + 待发送队列栏 + 输入区（附件、上下文用量、Skills、发送 / 停止合一的按钮）。
    消息区的滚动：新条目上屏始终贴底；同一条目的更新（流式输出、轨迹追加、等待指示）只在用户没有往上翻时跟随 */
 import { useEffect, useLayoutEffect, useRef, useState, type ChangeEvent, type MouseEvent } from "react";
 import { ChatItems } from "./ChatItems";
 import { QueueTray } from "./QueueTray";
-import { INPUT_PLACEHOLDER, compactCtx, refreshCtx, sendMessage, togglePause } from "../send";
+import { INPUT_PLACEHOLDER, compactCtx, refreshCtx, resumeGeneration, sendMessage, stopTurn } from "../send";
 import { store } from "../state";
 import { useStore } from "../store";
 import { AutoTextarea } from "../ui/AutoTextarea";
@@ -70,15 +70,20 @@ export function ChatPanel() {
     e.target.value = "";
   };
 
-  const pausedNow = paused && !stopping;
-  const active = !pausedNow && !stopping && (busy || hasGate);
-  const pauseTitle = stopping
-    ? "暂停中：正在中断当前生成"
-    : pausedNow
-      ? "恢复生成：解除暂停并继续推进产线（等同发送「继续」）"
-      : active
-        ? "暂停生成：即时中断当前生成并进入暂停态；在途任务继续归档"
-        : "暂停生成：进入暂停态后改稿、查阅照常进行，图片和视频不会生成";
+  /* 发送 / 停止合一的一个按钮（对标 Qoder）：处理中=圆形转圈、点击停止；已暂停且输入为空=恢复；
+     其余时候只看有没有内容——没有=置灰不可点，有=高亮发送。空闲时不放暂停钮：它看起来像「正在处理」 */
+  const running = stopping || busy || hasGate;
+  const hasDraft = !!draft.trim() || attachments.length > 0;
+  const canResume = !running && paused && !hasDraft;
+  const sendTitle = stopping
+    ? "正在停止：当前步骤执行完即停"
+    : running
+      ? busy
+        ? "处理中：点击停止，中断当前生成并进入暂停态（在途任务继续归档）"
+        : "停止：取消待确认事项并进入暂停态"
+      : canResume
+        ? "恢复生成：解除暂停并继续推进产线（等同发送「继续」）"
+        : "发送";
   const est = ctx ? ctx.est_tokens : 0;
   const limit = ctx ? ctx.limit : 0;
   const pct = ctx ? Math.min(100, Math.round((est / Math.max(1, limit)) * 100)) : 0;
@@ -174,16 +179,30 @@ export function ChatPanel() {
           <span className="spacer" />
           <button
             type="button"
-            className={"pausebtn" + (active ? " on" : "") + (pausedNow ? " paused" : "")}
-            id="btn-pause"
-            title={pauseTitle}
-            disabled={!sid || stopping}
-            onClick={togglePause}
+            className={"send" + (running ? " stop" + (stopping ? " stopping" : "") : canResume ? " resume" : hasDraft ? " ready" : "")}
+            id="btn-send"
+            title={sendTitle}
+            disabled={!sid || stopping || (!running && !canResume && !hasDraft)}
+            onClick={() => {
+              if (running) void stopTurn();
+              else if (canResume) resumeGeneration();
+              else void sendMessage();
+            }}
           >
-            {stopping ? "…" : pausedNow ? "▶" : "⏸"}
-          </button>
-          <button type="button" className="send" id="btn-send" title={busy ? "排队：当前回复结束后按顺序发送" : "发送"} onClick={() => void sendMessage()}>
-            ↵
+            {running ? (
+              <>
+                <span className="send-spin" />
+                <span className="send-stop" />
+              </>
+            ) : canResume ? (
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" stroke="none">
+                <path d="M8 5.6v12.8a1 1 0 0 0 1.5.86l10.4-6.4a1 1 0 0 0 0-1.72L9.5 4.74A1 1 0 0 0 8 5.6z" />
+              </svg>
+            ) : (
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M12 19V5M5 12l7-7 7 7" />
+              </svg>
+            )}
           </button>
         </div>
         <div className={"ctx-pop" + (ctxPop ? "" : " hidden")} id="ctx-pop">

@@ -142,16 +142,26 @@ function PromptBody() {
   const row = (s: any, i: number) => {
     const t = times[i];
     const [cls, label] = shotStatus(s);
-    // 引用 = 本镜生成所依据的素材图：缩略图芯片按素材类型着色环+角标，点击开预览
+    // 引用 = 本镜生成所依据的素材图：缩略图芯片按素材类型着色环+角标，点击开预览；
+    // 按需附带的设定图（auto_refs）不在逐镜引用里，加角点标记区分
+    const autoRefs = new Set<string>(s.auto_refs || []);
     const refs = (s.refs || []).map((id: string) => {
       const rc = refClass(assets, id);
+      const name = assetName(assets, id);
+      const auto = autoRefs.has(id);
       return (
-        <button className={"refchip " + rc.cls} data-aid={id} title={assetName(assets, id)} key={id} onClick={() => openPreview(id)}>
+        <button
+          className={"refchip " + rc.cls + (auto ? " auto" : "")}
+          data-aid={id}
+          title={auto ? `${name} · 按需自动附带：提示词正文提到了对应的角色 / 场景，生成这一镜时才带上` : name}
+          key={id}
+          onClick={() => openPreview(id)}
+        >
           <span className="rc-img">
             <img loading="lazy" src={`/api/assets/${id}/file?thumb=true`} alt="" />
             <i className="rc-b">{rc.icon}</i>
           </span>
-          <span>{assetName(assets, id).slice(0, 10)}</span>
+          <span>{name.slice(0, 10)}</span>
         </button>
       );
     });

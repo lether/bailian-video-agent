@@ -137,7 +137,10 @@ describe("PromptView", () => {
       if (opts && opts.method === "POST") {
         posted.push({ url: String(url), body: JSON.parse(opts.body) });
         return Promise.resolve(
-          new Response(JSON.stringify({ prompt: "新的提示词 @音频1", audio_refs: ["au1"], voice_refs: [], voice_note: "" }), { status: 200 }),
+          new Response(
+            JSON.stringify({ prompt: "新的提示词 @音频1", refs: ["c1", "s1"], auto_refs: ["s1"], audio_refs: ["au1"], voice_refs: [], voice_note: "" }),
+            { status: 200 },
+          ),
         );
       }
       return Promise.resolve(new Response("null", { status: 200 }));
@@ -148,6 +151,9 @@ describe("PromptView", () => {
     });
     expect(posted).toEqual([{ url: "/api/shots/sh1/prompt", body: { prompt: "新的提示词" } }]);
     expect(store.get().sb.shots[0].audio_refs).toEqual(["au1"]);
+    // 正文改了，按名字附带的设定图随之变化：引用素材按服务端回填（refs 为合并口径，auto_refs 标出按需附带的部分）
+    expect(store.get().sb.shots[0].refs).toEqual(["c1", "s1"]);
+    expect(store.get().sb.shots[0].auto_refs).toEqual(["s1"]);
     expect(store.get().promptEdit).toBeNull();
     expect(store.get().toasts.some((t) => t.text === "提示词已保存，可直接生成")).toBe(true);
     // 保存后编辑框按服务端回填重绘
@@ -163,6 +169,23 @@ describe("PromptView", () => {
     });
     expect(posted).toHaveLength(1);
     spy.mockRestore();
+  });
+
+  it("按需自动附带的设定图：引用芯片带角点标记，悬停说明它不在逐镜引用里", () => {
+    reset({
+      sb: { ...SB, shots: SB.shots.map((s, i) => (i === 0 ? { ...s, refs: ["c1", "s1"], auto_refs: ["s1"] } : s)) },
+      script: SCRIPT,
+      assets: ASSETS,
+    });
+    render(<PromptView />);
+    const chips = document.querySelectorAll("#pw-row-0 .refchip");
+    expect(chips).toHaveLength(2);
+    expect(chips[0]).not.toHaveClass("auto");
+    expect(chips[0].getAttribute("title")).toBe("阿满");
+    expect(chips[1]).toHaveClass("auto");
+    expect(chips[1].getAttribute("title")).toBe("老屋客厅 · 按需自动附带：提示词正文提到了对应的角色 / 场景，生成这一镜时才带上");
+    // 没有附带设定图的镜头不出现标记
+    expect(document.querySelector("#pw-row-1 .refchip")).toBeNull();
   });
 
   it("创作直播期间由实时草稿接管：按场分组、光标挂在正在写的镜头、垫后旧稿标「旧稿」", () => {

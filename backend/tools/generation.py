@@ -14,6 +14,7 @@ from sqlalchemy import select
 
 from .. import config
 from ..harness import guardrails, pipeline
+from ..harness.refs import DesignRefs
 from ..harness import spec as vspec
 from ..models import (
     ARCHIVED, CANCELLED, CONTENT_BLOCKED, FAILED, QUEUED, TERMINAL, TIMEOUT,
@@ -283,7 +284,7 @@ async def generate_video(ctx, args):
         duration = args.get("duration") or sp.get("duration", 5)
         resolution = args.get("resolution") or sp.get("resolution") or pspec["resolution"]
         model = args.get("model") or sp.get("model") or config.default_model("video")
-        ref_ids = args.get("refs") or jload(shot.refs_json, [])
+        ref_ids = list(args.get("refs") or jload(shot.refs_json, []))
         audio_ids = list(dict.fromkeys(jload(shot.audio_refs_json, []) + list(args.get("audio_refs") or [])))
         # 全局连续性块：风格+角色设定逐字复用（身份锁，防跨镜头漂移）
         spec_sb = jload(sb.spec_json)
@@ -294,10 +295,7 @@ async def generate_video(ctx, args):
             cont.append(f"[角色设定] {spec_sb['characters']}")
         if cont:
             prompt = "\n".join(cont) + "\n[本镜] " + prompt
-        # 定妆图/场景锚点图自动绑定每镜参考（资产自动重绑）
-        for aid in spec_sb.get("anchors") or []:
-            if aid not in ref_ids:
-                ref_ids.append(aid)
+        anchors = spec_sb.get("anchors") or []
     else:
         prompt = args.get("prompt")
         if not prompt:
@@ -308,8 +306,16 @@ async def generate_video(ctx, args):
         duration = args.get("duration", 5)
         resolution = args.get("resolution") or pspec["resolution"]
         model = args.get("model") or config.default_model("video")
-        ref_ids = args.get("refs", [])
+        ref_ids = list(args.get("refs") or [])
         audio_ids = list(dict.fromkeys(args.get("audio_refs") or []))
+        anchors = []
+
+    # 设定图按需附带（harness.refs）：分镜 anchors 登记的设定图与项目里的角色设定图里，本镜提示词正文出现其角色名 /
+    # 场景地点名的才进本镜参考图，排在显式 refs 之后（显式 refs 的 @图N 编号不受影响）——不再把 anchors 整批绑到每一镜，
+    # 未出镜的角色、不在场的场景不进参考图；素材晚于分镜归档的，生成时同样按名字带上。直接生成（无 shot_id）只认传入的 refs
+    dr = DesignRefs(ctx.db, ctx.project, anchors)
+    auto_refs = [r for r in dr.auto_for(base_prompt) if r not in ref_ids] if shot is not None else []
+    ref_ids = ref_ids + auto_refs
 
     # 首尾帧咬合：上游镜头尾帧作本镜首帧（i2v），接缝像素级对齐
     if args.get("chain_from_shot_id"):
@@ -406,12 +412,26 @@ async def generate_video(ctx, args):
             return {"error": "首帧图不能是角色设定图（多视图排版）：请为本镜绑定单张首帧图，或改用参考模式 r2v。"}
         mode = "r2v"
         warnings.append("本镜首帧图是角色设定图（多视图排版），已改为参考模式：设定图只作角色外观参考，不再作首帧。")
-    sheet_imgs = [i for i, aid in enumerate(ref_ids, 1) if is_sheet(ctx.db.get(Asset, aid))]
-    if sheet_imgs:
-        # 角色设定图（同一角色的多视图排版）作参考：写明只取角色外观，避免把设定图的分格排版带进画面
-        prompt += "\n[参考图说明] " + "、".join(f"@图{i}" for i in sheet_imgs) + (
-            " 是角色设定图（同一角色的多视图排版）：只取其中角色的五官、发型、服装与配色，"
-            "画面里只出现该角色在镜头中的样子。")
+    sheet_imgs = [(i, aid) for i, aid in enumerate(ref_ids, 1) if is_sheet(ctx.db.get(Asset, aid))]
+    # 按名字自动附带的场景图 / 道具图：系统替提示词师点名是哪一处的图（编号接着逐镜 refs 往后排），
+    # 正文里的 @图N 即使数错，模型也知道每张参考图是谁 / 哪处
+    auto_set = set(auto_refs)
+    place_imgs = [(i, aid) for i, aid in enumerate(ref_ids, 1)
+                  if aid in auto_set and aid in dr.assets and not is_sheet(ctx.db.get(Asset, aid))]
+    if sheet_imgs or place_imgs:
+        # 角色设定图（同一角色的多视图排版）作参考：逐张点名是谁的设定图（多角色同镜时才分得清是谁的），
+        # 并写明只取角色外观，避免把设定图的分格排版带进画面
+        def _place_kind(aid: str) -> str:
+            tags = " ".join(str(t) for t in jload(ctx.db.get(Asset, aid).tags_json, []))
+            return "场景图" if "场景" in tags else ("道具图" if "道具" in tags else "参考图")
+
+        notes = {i: f"@图{i} 是「{dr.name_of(aid)}」的{_place_kind(aid)}" for i, aid in place_imgs}
+        notes.update({i: f"@图{i} 是{dr.name_of(aid)}的角色设定图" if dr.name_of(aid) else f"@图{i} 是角色设定图"
+                      for i, aid in sheet_imgs})
+        prompt += "\n[参考图说明] " + "、".join(notes[i] for i in sorted(notes))
+        if sheet_imgs:
+            prompt += ("（同一角色的多视图排版）：只取其中角色的五官、发型、服装与配色，"
+                       "画面里只出现该角色在镜头中的样子。")
     input_dict: dict = {"prompt": prompt}
     if mode == "i2v":
         input_dict["img_url"] = ref_urls[0]
@@ -427,7 +447,8 @@ async def generate_video(ctx, args):
         # 首帧模式不传，跟随首帧图（首帧多来自上一镜尾帧，本身就是项目画幅）
         parameters["ratio"] = pspec["aspect"]
     params = {"input": input_dict, "parameters": parameters, "mode": mode,
-              "prompt": prompt, "refs": sorted(ref_ids), "audio_refs": sorted(audio_ids)}   # refs/prompt 留存供素材精修面板回显
+              "prompt": prompt, "refs": sorted(ref_ids), "auto_refs": sorted(auto_refs),
+              "audio_refs": sorted(audio_ids)}   # refs/prompt 留存供素材精修面板回显；auto_refs 记下当时按名字附带的设定图
 
     attempt = shot.attempts if shot else 0
     spec = {"kind": "video", "project": ctx.project.id, "shot": args.get("shot_id"),
@@ -453,8 +474,9 @@ async def generate_video(ctx, args):
     if shot:
         shot.status = "generating"
         shot.attempts = attempt + 1
-        # 回写本镜实际使用的完整参考列表（显式 refs+锚点+衔接尾帧）：分镜/提示词引用列同源，避免只显示建版时的旧绑定
-        shot.refs_json = jdump(list(dict.fromkeys(ref_ids)))
+        # 回写本镜显式使用的参考列表（显式 refs + 衔接尾帧）：按需附带的设定图不写回——素材换版或之后才归档时，
+        # 下一次生成按名字重新附带；分镜 / 提示词引用列的展示口径与此一致
+        shot.refs_json = jdump([r for r in dict.fromkeys(ref_ids) if r not in set(auto_refs)])
         if sp.get("model") != model or sp.get("mode") != mode:
             # 旧档继任/首帧改参考模式后回写：分镜面板与报价跟实际生成同源
             sp["model"] = model
@@ -512,10 +534,10 @@ async def generate_image(ctx, args):
                 if jload(t.params_json).get("tone_card")), None)
             if pending is not None:
                 return {"waiting_tone_card": True, "task_id": pending.id,
-                        "message": "全片色调卡还在生成中，场景图要等它归档后才能提交（系统届时自动挂它作色彩参考）。"
-                                   "请立即结束本次交接，色调卡归档后系统会再派你续产场景图；等待期间可以先提交角色设定图。"}
+                        "message": "全片色调卡还在生成中，场景图、道具图要等它归档后才能提交（系统届时自动挂它作色彩参考）。"
+                                   "请立即结束本次交接，色调卡归档后系统会再派你续产场景图与道具图；等待期间可以先提交角色设定图。"}
             return {"error": "本项目还没有全片色调卡：请先 generate_image(tone_card=true) 产一张全片色调卡"
-                             "（提示词只写全片色调：影调冷暖、饱和度、主色、辅色、光线氛围），归档后再产场景图。"
+                             "（提示词只写全片色调：影调冷暖、饱和度、主色、辅色、光线氛围），归档后再产场景图与道具图。"
                              "系统会让之后的场景图自动以它为准，防止各场景颜色偏移。"}
         if card is not None:
             # 场景图等其他图自动以全片色调卡为准：色调说明逐字注入 + 色卡挂为参考图（防各场景颜色漂移）
@@ -538,6 +560,9 @@ async def generate_image(ctx, args):
             params[k] = args[k]
     if sheet:
         params["sheet"] = True   # 归档时记入素材 meta.sheet：逐镜生成/生成前素材审查据此把设定图当角色外观参考
+        if str(args.get("character") or "").strip():
+            # 角色名随设定图归档（meta.character）：分镜生成时按它把设定图按需附带给该角色出镜的镜头
+            params["character"] = str(args["character"]).strip()[:30]
     if tone_card:
         params["tone_card"] = True   # 归档时记入素材 meta：之后的场景图自动以它为色彩基准
         params["tone_note"] = raw_prompt.replace(TONE_CARD_BLOCK, "").strip()[:_TONE_NOTE_MAX]
@@ -615,7 +640,9 @@ registry.register(
     {"type": "object", "properties": {
         "shot_id": {"type": "string"}, "prompt": {"type": "string"},
         "mode": {"type": "string", "enum": ["t2v", "i2v", "r2v"]},
-        "refs": {"type": "array", "items": {"type": "string"}, "description": "参考图 asset_id"},
+        "refs": {"type": "array", "items": {"type": "string"},
+                 "description": "参考图 asset_id（shot_id 模式不传则用分镜里该镜的显式 refs；设定图由系统按本镜提示词里的角色名 / "
+                                "场景地点名按需附带，不用在这里重复传）"},
         "audio_refs": {"type": "array", "items": {"type": "string"},
                        "description": "音频参考 asset_id（台词复刻/音效/BGM，须本项目 mp3/wav 音频，提示词里按 @音频N 绑定）；"
                                       "项目已绑定音色的角色出镜时系统自动附带其声音样本，无需在此传"},
@@ -631,7 +658,7 @@ registry.register(
 )
 registry.register(
     "generate_image", "提交图像生成任务（计费）：全片色调卡（tone_card=true，长视频先出，作为全片色彩基准）、"
-    "角色设定图（sheet=true，角色参考图一律用它）、场景锚点图、海报等；完成后自动归档为素材。"
+    "角色设定图（sheet=true，角色参考图一律用它）、场景锚点图、关键道具图、海报等；完成后自动归档为素材。"
     "色调卡归档后，场景图等其他图自动以它为准（注入色调说明并挂为参考图）。",
     {"type": "object", "properties": {
         "prompt": {"type": "string"},
@@ -641,7 +668,10 @@ registry.register(
                                      "长视频 S3 第一步先产一张；之后场景图等其他图自动以它为色彩基准，角色设定图不受影响"},
         "sheet": {"type": "boolean",
                   "description": "角色设定图：true 时系统在提示词后自动追加标准设定图版式（主形象+正面/侧面/背面三视图"
-                                 "+表情+局部细节+道具+色板）。角色参考图一律传 true；场景图、海报不传"},
+                                 "+表情+局部细节+道具+色板）。角色参考图一律传 true，并传 character；场景图、道具图、海报不传"},
+        "character": {"type": "string",
+                      "description": "角色设定图对应的角色名（sheet=true 时必传，与剧本 manifest 的角色名逐字一致）："
+                                     "归档后系统按它把这张设定图按需附带给该角色出镜的镜头，不用逐镜绑定"},
         "refs": {"type": "array", "items": {"type": "string"},
                   "description": "参考图 asset_id（仅限本项目已有素材；没有就不传）"},
         "model": {"type": "string", "description": "图像模型 ID；不传用默认精品档"},

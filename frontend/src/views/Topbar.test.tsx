@@ -66,6 +66,25 @@ describe("Topbar", () => {
     expect(document.getElementById("badge-timeline")).not.toHaveClass("hidden");
   });
 
+  it("分段控件滑块：落在当前页签的位置上，切页签后跟着走", () => {
+    render(<Topbar />);
+    const thumb = document.querySelector<HTMLElement>("#tabgroup .tab-thumb") as HTMLElement;
+    // jsdom 不排版：给页签桩上位置与宽度（轨道自身按从 0 起、无内边距算）
+    const at = (view: string, left: number, width: number) => {
+      const el = document.querySelector<HTMLElement>(`.tab[data-view="${view}"]`) as HTMLElement;
+      el.getBoundingClientRect = () => ({ left, width, right: left + width, top: 0, bottom: 30, height: 30, x: left, y: 0, toJSON: () => ({}) }) as DOMRect;
+    };
+    at("script", 90, 60);
+    at("timeline", 420, 70);
+    act(() => store.set({ view: "script" }));
+    expect(thumb.style.width).toBe("60px");
+    expect(thumb.style.transform).toBe("translateX(90px)");
+    fireEvent.click(document.querySelector('.tab[data-view="timeline"]') as HTMLElement);
+    expect(thumb.style.width).toBe("70px");
+    expect(thumb.style.transform).toBe("translateX(420px)");
+    expect(thumb).toHaveAttribute("aria-hidden", "true"); // 滑块只是装饰，读屏软件只读页签
+  });
+
   it("已花费按元显示；点击打开花费账本", async () => {
     const { calls } = mockFetch(() => ({ spent_cents: 1234, entries: [] }));
     act(() => store.set({ spentCents: 1234 }));

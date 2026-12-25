@@ -22,7 +22,8 @@ export async function savePromptDesc(i: number, text: string): Promise<boolean> 
   }
   try {
     const d = await jpost(`/api/shots/${shot.shot_id}/prompt`, { prompt: val });
-    // 回填服务端落库的提示词（末尾的音色参考句按当前角色音色绑定重写）与随之更新的引用音频
+    // 回填服务端落库的提示词（末尾的音色参考句按当前角色音色绑定重写）、随之更新的引用音频与引用素材
+    // （正文改了，按名字附带的设定图跟着变：refs 为合并口径，auto_refs 标出其中按需附带的部分）
     const cur = store.get().sb;
     const k = cur && cur.shots ? cur.shots.findIndex((x: any) => x.shot_id === shot.shot_id) : -1;
     if (cur && k >= 0) {
@@ -31,6 +32,8 @@ export async function savePromptDesc(i: number, text: string): Promise<boolean> 
         ...shots[k],
         prompt: d.prompt,
         last_review: {},
+        refs: Array.isArray(d.refs) ? d.refs : shots[k].refs,
+        auto_refs: Array.isArray(d.auto_refs) ? d.auto_refs : [],
         audio_refs: d.audio_refs || [],
         voice_refs: d.voice_refs || [],
         voice_note: d.voice_note || "",

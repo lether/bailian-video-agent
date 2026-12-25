@@ -5,7 +5,7 @@ storyboarder 与 Supervisor 按需加载：切镜规则、景别运镜映射与�
 ## 拆解流程（brief → script → 分镜，硬闸门保证顺序）
 1. 前置工件：brief 已确认（S1）、script 已确认（S2）；缺则闸门弹回 missing_stage。
    synopsis/novel 直达简报可与剧本一并确认，但分镜闸门不豁免剧本确认。
-2. 先固化设定（S3）：按 script.manifest 先产全片色调卡（generate_image tone_card=true，全片色彩基准），再产角色设定图（角色图传 sheet=true，一张图内多视图）/场景锚点图（系统自动以色调卡为准）→ asset_tag 角色卡 → 分镜时 anchors 绑定（色调卡不进 anchors）。
+2. 先固化设定（S3）：按 script.manifest 先产全片色调卡（generate_image tone_card=true，全片色彩基准），再产角色设定图（角色图传 sheet=true 与 character=角色名，一张图内多视图）/场景锚点图（系统自动以色调卡为准）/关键道具图（manifest.props 的特殊道具逐件单独出图，不传 sheet）→ asset_tag 角色卡 → 分镜时 anchors 登记全片设定图（色调卡不进 anchors），生成时系统按名字按需附带给各镜。
 3. storyboard_create 一次写成可生成的提示词并落库（载荷示例见 templates/storyboard-template.md）；镜头多时分批（append_to 续写）。
 4. 总预估随分镜向用户展示，确认后执行（storyboard_confirm）；提示词落库即可生成，无单独优化阶段。
 
@@ -13,13 +13,14 @@ storyboarder 与 Supervisor 按需加载：切镜规则、景别运镜映射与�
 - 角色卡要素：外貌（发型/眼/体型/标志性特征）/服装/性格关键词/代表台词/出场镜头统计。
   产线落点：外观逐字描述进 script.manifest.characters（编剧负责）→ 角色设定图 → asset_tag 角色卡（资产管理负责）；
   提示词师核对 characters 逐字块与角色卡一致，缺卡即交接 Supervisor 补 S3。
-- 场景卡要素：地点/时间/氛围/色调方案/光线方案/出场人物。产线落点：manifest.scenes → 场景锚点图 → anchors。
+- 场景卡要素：地点/时间/氛围/色调方案/光线方案/出场人物。产线落点：manifest.scenes → 场景锚点图（描述写地点名）→ anchors。
 - 角色名全链路唯一稳定：小说别名/昵称在 canon 中统一为本名，禁止逐镜换名。
 - 模板与定妆照变体示例见 templates/character-card-template.md。
 
 ## 参考图清单设计
 - 主角：角色设定图一张（generate_image sheet=true：主形象+正/侧/背三视图+表情头像+局部细节+道具+色板，同一光照服装，白色背景）→ 角色卡；不要另出单张单人照。
 - 商品：多视角合成图 + 细节特写；有实拍图优先图生图，不要凭空生。
+- 关键道具：剧本 manifest.props 里的特殊道具逐件单独出道具图（generate_image 不传 sheet/tone_card，等色调卡归档后提交；tags 含「道具」，description 开头写道具名），anchors 登记后系统按道具名按需附带给正文提到它的镜头；角色随身的普通小道具随角色设定图呈现，不单独出图。
 - 场景：先出全片色调卡（generate_image tone_card=true：全片色彩基准，先于场景图产出），再出关键场景气氛图（光照/色调定调，自动以色调卡为准）。
 - 风格：整体影调参考（胶片/3D/手绘）。
 - 参考图先用草稿档验证构图，确认后精品档出正式资产。

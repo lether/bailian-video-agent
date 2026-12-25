@@ -1,5 +1,5 @@
 /* 顶栏：左侧为当前项目名（点击打开项目弹窗：新建 / 切换 / 修改），中间六个视图页签（带待办角标），右侧已花费与「+」 */
-import { type ReactElement } from "react";
+import { type ReactElement, useEffect, useLayoutEffect, useRef } from "react";
 import { go } from "../nav";
 import { openLedger } from "../preview";
 import { openProjectModal } from "../project";
@@ -83,6 +83,29 @@ export function Topbar() {
     prompt: !!(s.sb && s.sb.status === "draft"),
     timeline: s.gateTurnId != null,
   }));
+  const groupRef = useRef<HTMLDivElement | null>(null);
+  const thumbRef = useRef<HTMLSpanElement | null>(null);
+  /* 分段控件的白色滑块：量出当前页签在轨道里的位置与宽度写进滑块，之后切页签只改这两个数，由 CSS 过渡滑过去。
+     首次落位不播过渡（首帧只落位，轨道挂上 live 类之后才启用过渡）；轨道尺寸变了（缩放、换字体）重量一次 */
+  useLayoutEffect(() => {
+    const g = groupRef.current;
+    const th = thumbRef.current;
+    if (!g || !th) return;
+    const place = () => {
+      const t = g.querySelector<HTMLElement>(".tab.on");
+      if (!t) return;
+      const pad = parseFloat(getComputedStyle(g).paddingLeft) || 0;
+      th.style.width = t.getBoundingClientRect().width + "px";
+      th.style.transform = "translateX(" + (t.getBoundingClientRect().left - g.getBoundingClientRect().left - pad) + "px)";
+    };
+    place();
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(place) : null;
+    ro?.observe(g);
+    return () => ro?.disconnect();
+  }, [view]);
+  useEffect(() => {
+    groupRef.current?.classList.add("live");
+  }, []);
   const pillTitle = project
     ? `当前项目：${project.name}（画幅 ${project.aspect} · ${project.resolution}）。点击新建项目、切换项目或修改设置`
     : "新建项目 / 切换项目";
@@ -97,13 +120,16 @@ export function Topbar() {
           <path d="m6 9 6 6 6-6" />
         </svg>
       </button>
-      <div className="tabgroup" id="tabgroup">
+      <div className="tabgroup" id="tabgroup" ref={groupRef}>
+        <span className="tab-thumb" ref={thumbRef} aria-hidden="true" />
         {TABS.map((t) => {
           const n = t.badge ? badges[t.badge] : false;
           return (
             <button type="button" key={t.view} className={"tab" + (view === t.view ? " on" : "")} data-view={t.view} onClick={() => go(t.view)}>
               {t.icon}
-              {t.label}
+              <span className="tab-lb" data-lb={t.label}>
+                {t.label}
+              </span>
               {t.badge && (
                 <span className={"badge" + (n ? "" : " hidden")} id={`badge-${t.badge}`}>
                   {n ? "1" : ""}

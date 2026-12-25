@@ -330,6 +330,7 @@ class TaskEngine:
                     description=params.get("description", ""),
                     meta={"task_id": t.id, "model": t.model_id,
                           **({"sheet": True} if params.get("sheet") else {}),   # 角色设定图：逐镜生成/核查据此只取角色外观
+                          **({"character": params["character"]} if params.get("character") else {}),   # 设定图对应的角色名：按需附带给该角色出镜的镜头
                           # 全片色调卡：之后出的场景图自动以它为色彩基准，色调说明逐字注入场景图与每镜提示词
                           **({"tone_card": True,
                               **({"tone_note": params["tone_note"]} if params.get("tone_note") else {})}

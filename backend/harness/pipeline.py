@@ -108,7 +108,7 @@ def stage_of(db, project) -> dict:
             # 故事改稿后剧本被同步回草稿：需按新故事修订，而不是原样重新确认
             return st("S2", "剧本修订", "故事已改稿：script_update 按新故事修订剧本，展示后 script_confirm")
         return st("S2", "剧本生成", "向用户展示剧本，获同意后 script_confirm")
-    # S3 资产先行：剧本 manifest 要求设定图且项目尚无图片素材 → 先产全片色调卡，再产角色设定图/场景锚点图
+    # S3 资产先行：剧本 manifest 要求设定图且项目尚无图片素材 → 先产全片色调卡，再产角色设定图/场景锚点图（及关键道具图）
     manifest = jload(script.content_json).get("manifest") or {}
     needs_assets = bool(manifest.get("characters") or manifest.get("scenes"))
     from ..tools import generation   # 延迟导入：工具层依赖 harness，避免模块级循环
@@ -120,19 +120,21 @@ def stage_of(db, project) -> dict:
             has_image = a
             break
     if needs_assets and has_image is None:
-        nxt = ("全片色调卡已就绪：继续产角色设定图（sheet=true，多视图排版）与场景锚点图（自动以色调卡为准）"
+        nxt = ("全片色调卡已就绪：继续产角色设定图（sheet=true，多视图排版）与场景锚点图（自动以色调卡为准），"
+               "剧本列了关键道具的逐件出道具图"
                if generation.tone_card_of(db, project.id) is not None else
-               "先产全片色调卡（generate_image tone_card=true，全片色彩基准），再产角色设定图（sheet=true）/场景锚点图")
+               "先产全片色调卡（generate_image tone_card=true，全片色彩基准），再产角色设定图（sheet=true）/场景锚点图"
+               "/关键道具图（剧本 manifest 的 props）")
         return st("S3", "资产准备", nxt)
     if sb is None:
-        return st("S4", "分镜", "storyboard_create 按剧本 beats 切镜并一次写成可直接生成的提示词，anchors 绑定设定图（填景别/运镜/接缝预设）")
+        return st("S4", "分镜", "storyboard_create 按剧本 beats 切镜并一次写成可直接生成的提示词，anchors 登记设定图（填景别/运镜/接缝预设）")
     if sb.status == "draft":
         if jload(sb.spec_json).get("stale"):
             # 剧本改稿后分镜被同步回草稿：需按新剧本调整后再确认
             return st("S4", "分镜修订", "剧本已改稿：storyboard_update 按新剧本调整分镜提示词，展示后 storyboard_confirm")
         return st("S4", "分镜", "向用户展示分镜提示词与总预估，获同意后 storyboard_confirm")
     if not jload(sb.spec_json).get("anchors"):
-        return st("S4", "分镜", "绑定设定图回填 anchors（尚无设定图则先 generate_image）")
+        return st("S4", "分镜", "登记设定图回填 anchors（尚无设定图则先 generate_image）")
 
     pending = [s.idx for s in shots if s.status != "done"]
     if pending:

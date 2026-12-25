@@ -46,9 +46,12 @@ def _session_of(db, project):
     return s
 
 
-async def test_continuity_block_and_anchor_binding(db, project, session, monkeypatch):
+async def test_continuity_block_and_design_refs_on_demand(db, project, session, monkeypatch):
+    """anchors 只登记全片设定图，逐镜按需引用：正文写到设定图名字（场景地点名 / 角色名）的镜头才带上它，
+    没写到的镜头不引用——提示词先于素材出完时落库的分镜，不再把当时可见的设定图整批绑到每一镜。"""
     await _fake_resolve(monkeypatch)
-    anchor = Asset(project_id=project.id, kind="image", source="upload", path="/tmp/anchor.png")
+    anchor = Asset(project_id=project.id, kind="image", source="generated", path="/tmp/anchor.png",
+                   tags_json=jdump(["场景", "锚点"]), description="街道")
     db.add(anchor)
     db.flush()
     voice = Asset(project_id=project.id, kind="audio", source="upload", path="/tmp/voice.mp3")
@@ -56,29 +59,41 @@ async def test_continuity_block_and_anchor_binding(db, project, session, monkeyp
     db.flush()
     r = await registry.dispatch(db, session, _call("storyboard_create", {
         "style": "赛博朋克霓虹，冷色调", "characters": "女主：黑色齐刘海短发，红色皮夹克",
-        "anchors": [anchor.id], "shots": [{"prompt": "女主走过街道", "audio_refs": [voice.id]}],
+        "anchors": [anchor.id],
+        "shots": [{"prompt": "女主走过街道，停在霓虹招牌下", "audio_refs": [voice.id]},
+                  {"prompt": "空镜：雨滴落进积水"}],
     }))
     sb_id, shot_id = r["storyboard_id"], r["shots"][0]["shot_id"]
-    assert r["shots"][0]["refs"] == [anchor.id]   # 锚点创建时即绑定每镜 refs（前端引用列事实源）
+    empty_id = r["shots"][1]["shot_id"]
+    assert r["shots"][0]["refs"] == [anchor.id]   # 正文写到「街道」：按需附带场景图（前端引用列事实源）
+    assert r["shots"][1]["refs"] == []            # 没写到「街道」的镜头不引用
     assert r["shots"][0]["audio_refs"] == [voice.id]  # 音频参考独立字段（引用音频列事实源）
     bad = await registry.dispatch(db, session, _call("storyboard_create", {
         "shots": [{"prompt": "x", "audio_refs": [anchor.id]}]}))
     assert "音频参考" in bad["error"]  # 音频质量门：图片不得混入音频参考
     await registry.dispatch(db, session, _call("storyboard_confirm", {"storyboard_id": sb_id}, "c2"))
     ru = await registry.dispatch(db, session, _call("storyboard_update", {
-        "storyboard_id": sb_id, "shots": [{"idx": 0, "prompt": "女主回头望向霓虹招牌"}]}))
-    assert ru["shots"][0]["refs"] == [anchor.id]   # 改稿新版本不丢锚点绑定
+        "storyboard_id": sb_id, "shots": [{"idx": 0, "prompt": "女主回头望向街道尽头的霓虹招牌"}]}))
+    assert ru["shots"][0]["refs"] == [anchor.id]   # 改稿后按新正文重新附带：登记不丢
     assert ru["shots"][0]["audio_refs"] == [voice.id]  # 改稿不丢音频参考
     r2 = await registry.dispatch(db, session, _call("generate_video", {"shot_id": shot_id}, "c3"))
     assert "task_id" in r2, r2
     params = jload(db.get(Task, r2["task_id"]).params_json)
-    # 身份锁：角色设定逐字注入；锚点图自动绑定并升级 r2v
+    # 身份锁：角色设定逐字注入；正文写到「街道」，场景图按需附带并升级 r2v
     assert "女主：黑色齐刘海短发，红色皮夹克" in params["input"]["prompt"]
     assert "[全局风格] 赛博朋克霓虹，冷色调" in params["input"]["prompt"]
     assert params["mode"] == "r2v"
     assert len(params["input"]["ref_images_url"]) == 1
-    # 后补锚点：生成时自动并入并回写 refs_json，分镜/提示词引用列不再只显示建版时的旧绑定
-    anchor2 = Asset(project_id=project.id, kind="image", source="upload", path="/tmp/anchor2.png")
+    assert params["refs"] == [anchor.id]
+    assert "[参考图说明] @图1 是「街道」的场景图" in params["prompt"]   # 自动附带的场景图由系统点名是哪一处
+    # 没写到「街道」的空镜：登记了也不引用，保持纯文生
+    r2b = await registry.dispatch(db, session, _call("generate_video", {"shot_id": empty_id}, "c5"))
+    p2b = jload(db.get(Task, r2b["task_id"]).params_json)
+    assert p2b["mode"] == "t2v" and "ref_images_url" not in p2b["input"]
+    # 设定图晚于分镜归档：登记进 anchors 后下一次生成按名字自动带上，不用改稿；
+    # 自动附带的不写回逐镜 refs_json（素材换版 / 之后才归档时重新按名字附带）
+    anchor2 = Asset(project_id=project.id, kind="image", source="generated", path="/tmp/anchor2.png",
+                    tags_json=jdump(["场景", "锚点"]), description="霓虹招牌")
     db.add(anchor2)
     db.flush()
     sb = db.get(Storyboard, sb_id)
@@ -88,7 +103,10 @@ async def test_continuity_block_and_anchor_binding(db, project, session, monkeyp
     db.flush()
     r3 = await registry.dispatch(db, session, _call("generate_video", {"shot_id": shot_id}, "c4"))
     assert "task_id" in r3, r3
-    assert jload(db.get(Shot, shot_id).refs_json) == [anchor.id, anchor2.id]
+    p3 = jload(db.get(Task, r3["task_id"]).params_json)
+    assert len(p3["input"]["ref_images_url"]) == 2
+    assert "[参考图说明] @图1 是「街道」的场景图、@图2 是「霓虹招牌」的场景图" in p3["prompt"]
+    assert jload(db.get(Shot, shot_id).refs_json) == []
 
 
 async def test_anchor_quality_gate(db, project, session):
@@ -99,27 +117,30 @@ async def test_anchor_quality_gate(db, project, session):
 
 
 async def test_character_sheet_as_reference(db, project, session, monkeypatch):
-    """角色设定图（同一角色多视图排版）作参考：逐镜生成在提示词里写明只取角色外观，不把分格排版带进画面；
-    被当作首帧（i2v）时改走参考模式；普通锚点图不加这段说明。"""
+    """角色设定图（同一角色多视图排版）作参考：按角色名附带给该角色出镜的镜头（显式引用时沿用显式位置），
+    逐镜生成在提示词里逐张点名是谁的设定图、只取角色外观，不把分格排版带进画面；
+    被当作首帧（i2v）时改走参考模式；普通参考图不加这段说明。"""
     await _fake_resolve(monkeypatch)
     sheet = Asset(project_id=project.id, kind="image", source="generated", path="/tmp/sheet.png",
-                  meta_json=jdump({"sheet": True}))
+                  meta_json=jdump({"sheet": True, "character": "女主"}))
     plain = Asset(project_id=project.id, kind="image", source="generated", path="/tmp/scene.png")
     db.add_all([sheet, plain])
     db.flush()
     r = await registry.dispatch(db, session, _call("storyboard_create", {
         "anchors": [sheet.id, plain.id],
-        "shots": [{"prompt": "女主走过街道"}, {"prompt": "女主回头", "mode": "i2v", "refs": [sheet.id]}],
+        "shots": [{"prompt": "女主走过街道", "refs": [plain.id]},
+                  {"prompt": "女主回头", "mode": "i2v", "refs": [sheet.id]}],
     }))
     assert "storyboard_id" in r, r
+    assert r["shots"][0]["refs"] == [plain.id, sheet.id]   # 显式 refs 在前（@图N 编号不变），按角色名附带的设定图排在后面
     await registry.dispatch(db, session, _call("storyboard_confirm", {"storyboard_id": r["storyboard_id"]}, "c2"))
 
     r1 = await registry.dispatch(db, session, _call("generate_video", {"shot_id": r["shots"][0]["shot_id"]}, "c3"))
     assert "task_id" in r1, r1
     p1 = jload(db.get(Task, r1["task_id"]).params_json)
     assert p1["mode"] == "r2v" and "warnings" not in r1
-    assert "[参考图说明] @图1 是角色设定图" in p1["prompt"]   # 只点名设定图（图1），场景锚点（图2）不提
-    assert "@图1、@图2" not in p1["prompt"]
+    assert "[参考图说明] @图2 是女主的角色设定图" in p1["prompt"]   # 逐张点名是谁的设定图；普通参考图（图1）不提
+    assert "@图1、" not in p1["prompt"] and "是角色设定图" not in p1["prompt"]
 
     # 设定图被当首帧：不能作首帧（否则成片第一帧就是设定图），改走参考模式并如实告知
     r2 = await registry.dispatch(db, session, _call("generate_video", {"shot_id": r["shots"][1]["shot_id"]}, "c4"))
@@ -127,19 +148,21 @@ async def test_character_sheet_as_reference(db, project, session, monkeypatch):
     p2 = jload(db.get(Task, r2["task_id"]).params_json)
     assert p2["mode"] == "r2v" and "img_url" not in p2["input"]
     assert any("角色设定图" in w for w in r2["warnings"])
-    assert "[参考图说明] @图1 是角色设定图" in p2["prompt"]
+    assert "[参考图说明] @图1 是女主的角色设定图" in p2["prompt"]
 
-    # 普通锚点图（非设定图）：不加参考图说明
+    # 普通参考图（非设定图）：显式引用进参考图，但不加参考图说明
     r3 = await registry.dispatch(db, session, _call("storyboard_create", {
-        "anchors": [plain.id], "shots": [{"prompt": "空镜：街灯亮起"}]}, "c5"))
+        "anchors": [plain.id], "shots": [{"prompt": "空镜：街灯亮起", "refs": [plain.id]}]}, "c5"))
     await registry.dispatch(db, session, _call("storyboard_confirm", {"storyboard_id": r3["storyboard_id"]}, "c6"))
     r4 = await registry.dispatch(db, session, _call(
         "generate_video", {"shot_id": r3["shots"][0]["shot_id"]}, "c7"))
-    assert "[参考图说明]" not in jload(db.get(Task, r4["task_id"]).params_json)["prompt"]
+    p4 = jload(db.get(Task, r4["task_id"]).params_json)
+    assert p4["mode"] == "r2v" and len(p4["input"]["ref_images_url"]) == 1
+    assert "[参考图说明]" not in p4["prompt"]
 
 
 async def test_tone_card_not_sent_to_video(db, project, session, monkeypatch):
-    """全片色调卡是色彩基准，不是画面参考：误进 anchors/refs 时逐镜生成把它从参考图里剔除并如实告知，
+    """全片色调卡是色彩基准，不是画面参考：误进逐镜 refs 时逐镜生成把它从参考图里剔除并如实告知，
     色调以文字说明逐镜注入提示词（色卡排版不会被画进画面）；首帧是色调卡时直接拦下。"""
     await _fake_resolve(monkeypatch)
     note = "全片色调：暖黄色调，琥珀橙主色，青灰辅色"
@@ -149,7 +172,7 @@ async def test_tone_card_not_sent_to_video(db, project, session, monkeypatch):
     db.add_all([tone, plain])
     db.flush()
     r = await registry.dispatch(db, session, _call("storyboard_create", {
-        "anchors": [tone.id, plain.id], "shots": [{"prompt": "女主走过街道"}],
+        "anchors": [tone.id, plain.id], "shots": [{"prompt": "女主走过街道", "refs": [tone.id, plain.id]}],
     }))
     assert "storyboard_id" in r, r
     await registry.dispatch(db, session, _call("storyboard_confirm", {"storyboard_id": r["storyboard_id"]}, "c2"))
@@ -168,6 +191,46 @@ async def test_tone_card_not_sent_to_video(db, project, session, monkeypatch):
     r3 = await registry.dispatch(db, session, _call(
         "generate_video", {"shot_id": r2["shots"][0]["shot_id"]}, "c6"))
     assert "task_id" not in r3 and "全片色调卡" in r3["error"], r3
+
+
+async def test_design_refs_on_demand(db, project, session):
+    """设定图按需附带的判定（harness.refs）：角色设定图按 meta.character 的角色名、场景图按描述首段的地点名
+    （去掉「场景锚点图：」这类开头标签），名字出现在本镜提示词正文才附带；长名字命中时不带被它包含的短名字
+    （「小美妈妈」出镜不带「小美」），同一名字多张取最新；名字对不上的设定图登记了也不附带，并提示显式引用。"""
+    from backend.harness.refs import DesignRefs
+
+    def img(aid, **kw):
+        return Asset(id=aid, project_id=project.id, kind="image", source="generated", path=f"/tmp/{aid}.png", **kw)
+
+    db.add_all([img("mom", meta_json=jdump({"sheet": True, "character": "小美妈妈"})),
+                img("mei-old", created_at=100.0, meta_json=jdump({"sheet": True, "character": "小美"}))])
+    db.flush()
+    db.add_all([img("mei-new", created_at=200.0, meta_json=jdump({"sheet": True, "character": "小美"})),
+                img("anon", meta_json=jdump({"sheet": True})),            # 对不上角色名的设定图：只能显式引用
+                img("pier", tags_json=jdump(["场景", "锚点"]), description="场景锚点图：海边码头"),
+                img("sword", tags_json=jdump(["道具"]), description="青铜古剑"),
+                img("tone", meta_json=jdump({"tone_card": True, "tone_note": "冷蓝"}))])
+    db.flush()
+    anchors = ["mom", "mei-old", "mei-new", "anon", "pier", "sword", "tone"]
+    dr = DesignRefs(db, project, anchors)
+    assert dr.auto_for("小美妈妈站在海边码头") == ["mom", "pier"]    # 长名字命中时不带「小美」；色调卡不作参考
+    assert dr.auto_for("小美在沙滩上奔跑") == ["mei-new"]             # 同名多张取最新
+    assert dr.auto_for("少年拔出青铜古剑") == ["sword"]
+    assert dr.auto_for("空镜：月亮") == []
+    assert dr.with_auto(["upload-1"], "小美回头") == ["upload-1", "mei-new"]   # 显式 refs 在前，附带的排在后面
+    assert dr.with_auto(["mei-new"], "小美回头") == ["mei-new"]                 # 已显式引用的不重复
+    # 多张之间按 anchors 登记顺序排（提示词师按这个顺序数本镜用到的那几张）：登记顺序反过来，编号跟着反过来
+    rev = DesignRefs(db, project, list(reversed(anchors)))
+    assert rev.auto_for("小美妈妈站在海边码头，少年拔出青铜古剑") == ["sword", "pier", "mom"]
+    assert rev.auto_for("小美在沙滩上奔跑") == ["mei-new"]   # 同名多张取最新：不因登记顺序（新版在前）而换成旧版
+    r = await registry.dispatch(db, session, _call("storyboard_create", {
+        "anchors": anchors,
+        "shots": [{"prompt": "小美妈妈站在海边码头，少年拔出青铜古剑"}, {"prompt": "小美在沙滩上奔跑"}]}))
+    assert "storyboard_id" in r, r
+    assert [s["refs"] for s in r["shots"]] == [["mom", "pier", "sword"], ["mei-new"]]
+    warn = r["warning"]
+    assert "设定图未被任何分镜引用" in warn and "anon" in warn   # 对不上名字的设定图：提示显式引用
+    assert "mei-old" not in warn and "mom" not in warn and "tone" not in warn   # 同名有一张用上即算；色调卡不判
 
 
 async def test_chain_requires_upstream(db, project, session):

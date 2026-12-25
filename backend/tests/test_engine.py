@@ -68,7 +68,7 @@ async def test_image_sheet_marked_on_asset(db, project, fake_provider):
     engine = TaskEngine()
     t = Task(project_id=project.id, idempotency_key=uuid.uuid4().hex, model_id="qwen-image-3.0-pro",
              kind="image", params_json=jdump({"prompt": "林小满 角色设定图", "sheet": True,
-                                              "ref_urls": [], "parameters": {"n": 1}}),
+                                              "character": "林小满", "ref_urls": [], "parameters": {"n": 1}}),
              status=QUEUED, cost_est_cents=100)
     db.add(t)
     db.flush()
@@ -77,7 +77,8 @@ async def test_image_sheet_marked_on_asset(db, project, fake_provider):
     for _ in range(3):
         await _tick(engine, db, t)          # 提交 → 成功 → 下载归档
     assert t.status == ARCHIVED
-    assert jload(db.get(Asset, t.result_asset_id).meta_json)["sheet"] is True
+    meta = jload(db.get(Asset, t.result_asset_id).meta_json)
+    assert meta["sheet"] is True and meta["character"] == "林小满"   # 角色名随设定图归档：按需附带给该角色出镜的镜头
 
 
 async def test_image_tone_card_marked_on_asset(db, project, fake_provider):

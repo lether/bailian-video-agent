@@ -1,4 +1,4 @@
-/* 发送、暂停钮、上下文用量 */
+/* 发送、停止 / 恢复、上下文用量 */
 import { api, jpost } from "./api";
 import { addUser, clearGate, removeChat, restoreGate } from "./chat";
 import { store } from "./state";
@@ -72,7 +72,7 @@ export async function sendMessage(fixed?: string): Promise<void> {
     if (!duringRun) store.set({ busy: false, stopping: false });
     // 固定指令不动输入框；输入框里已写了新草稿时只还回附件
     if (!cmd) store.set({ draft: s.draft || sentText, attachments: sentAtt });
-    else void refreshPause(); // 固定指令发送失败：按后端状态重新对齐暂停钮
+    else void refreshPause(); // 固定指令发送失败：按后端状态重新对齐暂停态
     toast("发送失败：" + err.message, "err");
   }
 }
@@ -90,9 +90,9 @@ export function sendAgent(text: string): void {
   void sendMessage(text);
 }
 
-/* ---------- 暂停钮（常驻输入框底栏）---------- */
-/* 一个按钮三种形态：空闲=描边「⏸」（点击把会话置为暂停态）；运行中/待确认=红色「⏸」（点击即时中断并进入暂停态）；
-   已暂停=琥珀色「▶」（点击恢复）。暂停态落在会话上（随 /pending 对齐），按钮只是它的开关。 */
+/* ---------- 停止 / 恢复（由输入框底栏发送 / 停止合一的按钮触发）---------- */
+/* 同一个按钮按会话状态决定动作：生成中 / 待确认=停止（即时中断并进入暂停态；会话空闲时调用不中断任何回合，
+   只把会话置为暂停态）；已暂停且输入框为空=恢复。暂停态落在会话上（随 /pending 对齐），按钮只是它的开关。 */
 export async function stopTurn(): Promise<void> {
   const s = store.get();
   if (!s.sid || s.stopping) return;
@@ -102,7 +102,7 @@ export async function stopTurn(): Promise<void> {
     const r: any = await jpost(`/api/sessions/${s.sid}/stop`, {});
     if (store.get().sid !== s.sid) return;
     if (r.stopping) {
-      // 即时反馈：流内中断毫秒级生效，message_done 到达前按钮先置「…」防重复点击
+      // 即时反馈：流内中断毫秒级生效，message_done 到达前按钮先进入停止收尾形态（转圈、不可点）防重复点击
       // 工具执行中途不硬取消（避免半成品副作用）：有工具在跑就如实说要等它执行完，不让用户以为停止无效
       const cur = store.get();
       const run = cur.toolRun || Object.values(cur.workerCalls)[0];
@@ -138,14 +138,8 @@ export async function refreshPause(): Promise<void> {
   }
   if (store.get().sid === sid) store.set({ paused: !!p.paused });
 }
-/* 暂停钮点击：未暂停 → 暂停（运行中即时中断 / 待确认取消闸门 / 空闲直接置暂停态）；已暂停 → 恢复 */
-export function togglePause(): void {
-  const s = store.get();
-  if (s.paused) resumeGeneration();
-  else void stopTurn();
-}
 /* 恢复：转为一句「继续」走正常对话流程——harness 识别为恢复意图并接着推进产线；不动输入框里正在写的草稿 */
-function resumeGeneration(): void {
+export function resumeGeneration(): void {
   const s = store.get();
   if (s.gateTurnId != null) {
     toast("请先处理上方的确认事项：确认后会继续推进", "err");

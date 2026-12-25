@@ -22,6 +22,7 @@ from .. import config
 from ..models import TERMINAL, Asset, Shot, Task, jdump, jload
 from ..providers import errors, llm
 from . import canon, context, events, guardrails, pipeline, skills
+from .refs import DesignRefs
 from . import spec as vspec
 from .guardrails import ConfirmationRequired, TurnStopped
 
@@ -105,26 +106,31 @@ WORKERS: dict[str, dict] = {
         "max_steps": 16,     # 长剧本分批落库（每批 ≤20 镜：画面写足后单批输出更长，再大批会被截断）后再走一轮自检修订，8 步不够
     },
     "asset-manager": {
-        "title": "资产管理员（S3 全片色调卡/角色设定图/场景锚点 + 角色卡）",
-        "system": "你是资产管理 Worker：按剧本 manifest 产全片色调卡、角色设定图与场景锚点图，按下面的顺序。"
+        "title": "资产管理员（S3 全片色调卡/角色设定图/场景锚点/关键道具图 + 角色卡）",
+        "system": "你是资产管理 Worker：按剧本 manifest 产全片色调卡、角色设定图、场景锚点图与关键道具图，按下面的顺序。"
                   "① 全片色调卡（全片统一的色彩基准，防止各场景颜色各走各的）：工件快照的 tone_card 为空时先产一张，"
                   "generate_image 传 tone_card=true；提示词只写全片色调（影调冷暖、饱和度、主色、辅色、光线氛围，"
                   "取自简报风格与剧本情绪，不写具体场景），系统会追加色卡版式并留存这段色调说明；快照里已有色调卡时跳过这一步。"
-                  "② 角色设定图：角色图一律是角色设定图（同一角色的多视图排版），不是单张单人照片：generate_image 传 sheet=true，"
+                  "② 角色设定图：角色图一律是角色设定图（同一角色的多视图排版），不是单张单人照片：generate_image 传 sheet=true 与 character=角色名"
+                  "（与剧本 manifest 的角色名逐字一致——系统按它把设定图按需附带给该角色出镜的镜头），"
                   "系统会在提示词后追加标准设定图版式（主形象+正面/侧面/背面三视图+表情+局部细节+道具+色板）；"
                   "角色图提示词只写角色外观与画风，逐字携带 canon 角色设定（身份锁），"
-                  "不写场景、景别（半身/特写）或「单人照」之类的描述。"
+                  "不写场景、景别（半身/特写）或「单人照」之类的描述；角色随身的普通小道具随设定图里的道具栏呈现，不单独出图。"
                   "③ 场景锚点图：必须等色调卡归档后才能提交——工具返回 waiting_tone_card 表示色调卡还在生成，"
                   "此时立即结束交接，系统会在色调卡归档后再派你续产；场景图提示词只写地点、时间与光线氛围，"
                   "不传 sheet、不传 tone_card，系统自动挂上色调卡作参考并注入色调说明，不用自己找它的 asset_id。"
+                  "④ 关键道具图：剧本 manifest 的 props（伏笔、兵器等要单独给特写或跨镜反复出现的关键道具）逐件单独出图——"
+                  "只画在角色设定图的道具栏里锁不住细节；generate_image 同样不传 sheet、不传 tone_card，等色调卡归档后再提交；"
+                  "提示词只写道具本身（形制、材质、颜色、尺寸比例、磨损或标志细节），道具完整入画、背景简洁，不写人物与场景。"
                   "画风跟着简报走：简报风格是非写实画风时（水墨、水彩、赛璐璐、三维动画、定格、像素等），"
-                  "色调卡、角色设定图、场景锚点图的提示词开头都写同一组风格词，再补一两项看得见的特征"
+                  "色调卡、角色设定图、场景锚点图、道具图的提示词开头都写同一组风格词，再补一两项看得见的特征"
                   "（线条轮廓、上色笔触、材质、造型比例），不写照片级、真实皮肤纹理这类与画风冲突的词——"
-                  "设定图会绑定到每一镜作参考，图画成了写实，视频也会被带回写实。"
-                  "简报没有定非写实画风的，三类图仍按上面的写法出图，不自行往非写实画风上靠。"
+                  "设定图会作为对应角色、场景、道具出镜的镜头的参考图，图画成了写实，视频也会被带回写实。"
+                  "简报没有定非写实画风的，各图仍按上面的写法出图，不自行往非写实画风上靠。"
                   "产物归档后 asset_tag 打标签"
                   "（角色设定图 tags 含『角色』，description 逐字复制角色设定；场景锚点图 tags 含『场景』，description 写场景地点名；"
-                  "道具图 tags 含『道具』；色调卡 tags 含『色调卡』）。"
+                  "道具图 tags 含『道具』，description 开头写道具名（与 manifest.props 逐字一致——系统按它把道具图按需附带给正文提到这件道具的镜头）；"
+                  "色调卡 tags 含『色调卡』）。"
                   "异步任务提交后查一次进度即可结束交接。"
                   "每步只调用一个工具：一轮里并行发多个调用时只有第一个会执行，其余会被顺延，请下一步逐个重发。"
                   "角色参考语音由系统在交接时按剧本 manifest 自动生成并绑定，你不用调用 voice_design。",
@@ -132,7 +138,8 @@ WORKERS: dict[str, dict] = {
                   "task_status", "estimate_cost", "load_skill"],
         "skills": ["bailian-pitfalls"],
         "model": "fast",
-        "max_steps": 8,
+        # 色调卡之外每张图各占一步（单步单调用），归档后逐张打标签又各占一步：多一类关键道具图后，8 步常在出完前耗尽
+        "max_steps": 10,
     },
     "storyboarder": {
         "title": "提示词师（S4 分镜提示词）",
@@ -159,9 +166,10 @@ WORKERS: dict[str, dict] = {
                   "台词按约4.5字/秒核算，核算过程只写交接摘要严禁入提示词（指令式写法与算式入提示词会被工具拦截）；规格只放 duration（分辨率不填，系统按项目设定统一填入）；"
                   "逐条写法（素材绑定与引用带 @、声音特殊字符、排除项、镜头与动作、光影风格）一律按已注入上下文的 wan-video-prompting，这里不重复；"
                   "官方写法模式库 happywan-prompt-recipes 不随上下文给出，动笔前先用 load_skill 加载一次全文，各份参考再按主 Skill「写法导航」按需加载。"
-                  "style/characters 逐字复用 canon 身份锁、不在每镜重复外观；anchors 绑定全片设定图且不只绑人物——人物定妆照、场景锚点图与关键道具图都要填进去"
-                  "（有场景图的条在提示词里写清场景参考@图N 对应哪个场景），漏绑时用 storyboard_update 传 anchors 整体重设补绑；"
-                  "（全片色调卡除外：它的色调说明由系统逐镜注入提示词，不进 anchors）；"
+                  "style/characters 逐字复用 canon 身份锁、不在每镜重复外观；anchors 登记全片设定图（角色设定图、场景锚点图、道具图；全片色调卡除外），"
+                  "漏登用 storyboard_update 重设 anchors；"
+                  "设定图按需附带：系统只把正文里出现其角色名 / 场景地点名的设定图带给该镜（不占逐镜 refs 的 @图N 编号），"
+                  "正文用设定图登记的名字称呼；逐镜 refs 只放上传图、首帧与要写 @图N 的素材；"
                   "角色固定音色（快照 voices）由系统写进提示词：说话的角色要用角色名称呼，且与快照 voices 里绑定的角色名逐字一致——"
                   "哪条提示词正文里出现了已绑定音色的角色名，系统落库时就会在这条提示词末尾追加"
                   "「[声音参考] 某某的说话音色参考@音频N，只借用音色…」并在生成时带上该角色的声音样本（改稿时这一句由系统按当前绑定重写，提示词里带回或省略它都可以）。"
@@ -307,11 +315,11 @@ STORYBOARD_CRITIQUE_PROMPT = (
     "跨镜服装道具不一致、空间方位、动作衔接、群像难区分）。最容易失分的几项重点看："
     f"连续的剧本镜头是否尽量组织进了同一次生成（单条尽量接近 {config.max_video_duration()} 秒，不是一个剧本镜头一条），转场写了叠化/黑场/白场的那一镜之后是否断开成条；"
     "每条是否可直接提交视频模型，规格与核算算式没有混进提示词；引用是否一律带 @、素材绑定三态（沿用/调整/排除）齐全，排除项写清排除什么与保留什么；"
-    "人物定妆照、场景锚点图与关键道具图是否都绑进了 anchors；"
+    "角色设定图、场景锚点图与道具图是否都登记进 anchors、正文称呼对得上设定图名字；"
     "说话人的角色名是否写进了提示词正文、与快照 voices 里绑定的角色名逐字一致（没有手写 @音频N 指定固定音色，没有把音色样本挂进逐镜 audio_refs）；"
     "剧本写了 BGM 的条配乐写进了【声音】、没写的没有自行加配乐。"
     "工具结果带 warning（分批未写完）时先用 storyboard_create(append_to=…) 续写覆盖全部剧本镜头再自检；"
-    "系统检测到设定图漏绑（场景锚点图不在 anchors 里）时，用 storyboard_update 传 anchors 整体重设补绑。"
+    "设定图漏登或未被引用时，按检测提示用 storyboard_update 重设 anchors，或在用到的镜头 refs 里显式列出。"
     "有硬伤：用 storyboard_update 修订一次（只改有问题的镜头，未涉及的逐字保留；要把几条并成一条时，改写保留的那条，再把被并入的镜头 idx 放进 remove）；"
     "修订后读工具结果：[系统检测] 是否清零；本轮已修订过仍有问题的记入遗留，不再循环修订。"
     "最后直接输出交接摘要（附总镜数与总预估），末尾单独一行写「自检结论：A/B/C/D/E 共 N 项，通过 X 项；已修订 …；遗留：无」，一次通过写「自检结论：全部通过，未修订」。"
@@ -428,13 +436,15 @@ def snapshot(db, project, full_story: bool = False) -> dict:
         # 长视频分镜可达上百镜：上限 30 会只给 Worker 前 30 镜，第 31 镜起看不到自己的提示词与参考
         shots = db.scalars(select(Shot).where(Shot.storyboard_id == sb.id)
                            .order_by(Shot.idx).limit(120)).all()
+        # 各镜引用 = 显式 refs + 系统按名字按需附带的设定图（与生成时提交给模型的参考图同一口径，harness.refs）
+        dr = DesignRefs(db, project, spec.get("anchors") or [])
         out["storyboard"] = {
             "storyboard_id": sb.id, "version": sb.version, "status": sb.status,
             "style": spec.get("style"), "characters": spec.get("characters"),
             "anchors": spec.get("anchors") or [],
             "seam_reviewed": bool(spec.get("continuity_review")),
             "shots": [{"shot_id": s.id, "idx": s.idx, "prompt": s.prompt,
-                       "params": jload(s.params_json), "refs": jload(s.refs_json, []),
+                       "params": jload(s.params_json), "refs": dr.with_auto(jload(s.refs_json, []), s.prompt),
                        "audio_refs": jload(s.audio_refs_json, []),
                        "status": s.status,
                        "chosen_asset_id": s.chosen_asset_id,
@@ -443,15 +453,17 @@ def snapshot(db, project, full_story: bool = False) -> dict:
         }
     assets = db.scalars(select(Asset).where(Asset.project_id == project.id)
                         .order_by(Asset.created_at.desc()).limit(15)).all()
-    # 最近 15 个之外补齐全片设定图：它们是全片参考基准（anchors 的来源），长项目里会被之后生成的
-    # 视频与语音样本挤出前 15——Worker 看不到场景锚点图就不会把它绑进 anchors
+    # 最近 15 个之外补齐全片设定图：它们是全片参考基准（anchors 登记的来源），长项目里会被之后生成的
+    # 视频与语音样本挤出前 15——Worker 看不到场景锚点图就不会把它登记进 anchors
     seen = {a.id for a in assets}
     extra = [a for a in db.scalars(select(Asset).where(Asset.project_id == project.id, Asset.kind == "image")
                                    .order_by(Asset.created_at.desc()).limit(SNAPSHOT_IMAGE_SCAN)).all()
              if a.id not in seen and _is_design_asset(a)]
     assets = assets + extra[:SNAPSHOT_DESIGN_EXTRA]
+    # character：设定图 / 音色样本登记的角色名（提示词师据此在正文里用设定图登记的名字称呼角色）
     out["assets"] = [{"asset_id": a.id, "kind": a.kind, "source": a.source,
-                      "description": a.description[:80], "tags": jload(a.tags_json, [])} for a in assets]
+                      "description": a.description[:80], "tags": jload(a.tags_json, []),
+                      "character": jload(a.meta_json).get("character") or ""} for a in assets]
     tasks = db.scalars(select(Task).where(Task.project_id == project.id,
                                           Task.status.not_in(TERMINAL))
                        .order_by(Task.created_at.desc()).limit(10)).all()

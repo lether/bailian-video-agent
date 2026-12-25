@@ -914,7 +914,7 @@ async def test_selfcheck_relayed_with_handoff(db, project, session, monkeypatch)
         if state["n"] == 1:
             return {"text": "", "usage": {}, "tool_calls": [
                 {"id": "c1", "name": "storyboard_create", "arguments": json.dumps({
-                    "shots": [{"prompt": "海浪推上沙滩又缓缓退去，远景固定机位",
+                    "shots": [{"prompt": "海边全景：海浪推上沙滩又缓缓退去，远景固定机位",
                                "duration": 4, "beat_idx": 0}]})}]}
         if state["n"] == 2:      # 自检修订轮：按系统检测续写后续剧本镜头
             sbid = json.loads([m for m in messages if m["role"] == "tool"][-1]["content"])["storyboard_id"]
@@ -940,7 +940,8 @@ async def test_selfcheck_relayed_with_handoff(db, project, session, monkeypatch)
     assert [a["tool"] for a in r["artifacts"]] == ["storyboard_create", "storyboard_create", "storyboard_update"]
     assert "场景锚点图未绑" in r["artifacts"][1]["warning"] and "尚未写完" not in r["artifacts"][1]["warning"]
     assert r["artifacts"][2]["anchors"] == [scene.id]
-    assert [s["refs"] for s in r["artifacts"][2]["shots"]] == [[scene.id]] * 2   # 补绑后每条分镜的参考素材带上场景图
+    # 补登后场景图按需附带：只有正文写到「海边」的那一镜带上，另一镜（礁石 / 海面，没写「海边」）不引用
+    assert [s["refs"] for s in r["artifacts"][2]["shots"]] == [[scene.id], []]
     assert r["selfcheck"] == {"conclusion": "A/B/C/D/E 共 24 项，通过 22 项；已修订 续写 2 镜、补绑场景锚点图；遗留：无",
                               "revised": True, "warning": ""}      # 修订后系统检测清零
     ev = db.scalars(select(Event).where(Event.session_id == session.id, Event.type == "worker_done")).all()[-1]
@@ -1228,6 +1229,21 @@ def test_asset_manager_requires_character_sheet():
     sys_prompt = workers.WORKERS["asset-manager"]["system"]
     assert "sheet=true" in sys_prompt and "不是单张单人照片" in sys_prompt
     assert "sheet" in registry._TOOLS["generate_image"]["parameters"]["properties"]
+
+
+def test_asset_manager_key_prop_images():
+    """特殊道具单独出道具图：角色设定图的道具栏只带得动随身的普通小道具，要单独给特写、跨镜反复出现的
+    关键道具（剧本 manifest.props）由资产管理 Worker 逐件单独出图（排在场景锚点图之后，不传 sheet）；
+    描述开头写道具名——设定图按需附带据此把道具图带给正文提到这件道具的镜头。"""
+    sys_prompt = workers.WORKERS["asset-manager"]["system"]
+    assert "④ 关键道具图" in sys_prompt and "props" in sys_prompt
+    assert sys_prompt.index("③ 场景锚点图") < sys_prompt.index("④ 关键道具图")
+    assert "不单独出图" in sys_prompt                       # 随身小道具仍随角色设定图，不逐件出图
+    assert "道具图 tags 含『道具』，description 开头写道具名" in sys_prompt
+    desc = registry._TOOLS["generate_image"]["description"]
+    assert "关键道具图" in desc
+    sheet_desc = registry._TOOLS["generate_image"]["parameters"]["properties"]["sheet"]["description"]
+    assert "道具图、海报不传" in sheet_desc
 
 
 def test_asset_manager_tone_card_first(db, project):

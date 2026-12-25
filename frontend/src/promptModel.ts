@@ -104,7 +104,7 @@ export function boardMentions(assets: any[], script: any): Mention[] {
 }
 const escRe = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 /* 编号引用：提示词里的「图1 / 图片2 / @图3」按本镜参考图的提交顺序对应，与生成入口同一规则——
-   本镜引用在前、分镜锚点在后（落库时已按此顺序合并进 refs），全片色调卡不进视频参考（编号顺延） */
+   逐镜引用在前、按名字附带的设定图在后（接口返回的 refs 已按此顺序合并，与生成入口同一顺序），全片色调卡不进视频参考（编号顺延） */
 export function numberedRefs(assets: any[], refs: string[] | null | undefined): string[] {
   const out: string[] = [];
   (refs || []).forEach((id) => {

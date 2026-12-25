@@ -174,11 +174,11 @@ async def test_generate_image_character_sheet(db, session, project):
     assert pj["prompt"] == "石屋 场景图" and "sheet" not in pj
 
     r = await registry.dispatch(db, session, _call(
-        "generate_image", {"prompt": "林小满：黑色短发，红色围巾", "sheet": True}, "c2"))
+        "generate_image", {"prompt": "林小满：黑色短发，红色围巾", "sheet": True, "character": "林小满"}, "c2"))
     pj = jload(db.get(Task, r["task_id"]).params_json)
     assert pj["prompt"].startswith("林小满：黑色短发，红色围巾\n\n")
     assert pj["prompt"].endswith(generation.CHARACTER_SHEET_BLOCK)   # 角色外观在前，版式在后
-    assert pj["sheet"] is True
+    assert pj["sheet"] is True and pj["character"] == "林小满"   # 角色名随任务留存，归档时记进素材 meta
 
     # 按素材原提示词重新生成（已带版式）：不重复追加
     again = await registry.dispatch(db, session, _call(
@@ -238,7 +238,7 @@ async def test_generate_image_tone_card(db, session, project, monkeypatch):
     assert pj["refs"] == [] and pj["tone_note"] == note2 and again["tone_card"] is True
 
 
-async def test_scene_image_waits_for_tone_card(db, session, project):
+async def test_scene_image_waits_for_tone_card(db, session, project, monkeypatch):
     """长视频 S3 顺序闸门：资产管理 Worker 按剧本 manifest 出场景图之前必须先有全片色调卡——
     没有时返回可自纠的错误（不建任务）；色调卡在途时返回 waiting_tone_card（非 error，不计失败熔断），
     Worker 结束交接，等色调卡归档后系统唤醒续产；角色设定图与 Supervisor 直接出图不受闸门限制。"""
@@ -262,3 +262,21 @@ async def test_scene_image_waits_for_tone_card(db, session, project):
         "generate_image", {"prompt": "石屋内景 场景图"}, "c5"), worker_role="asset-manager")
     assert wait.get("waiting_tone_card") is True and wait["task_id"] == card["task_id"], wait
     assert "error" not in wait and "结束本次交接" in wait["message"]
+    # 关键道具图与场景图同一道闸：色调卡在途时同样等待；色调卡归档后单独出道具图（不追加设定图版式）
+    from pathlib import Path
+
+    async def fake_resolve(asset, model_id):
+        return Path(asset.path).as_uri()
+
+    monkeypatch.setattr(upload, "resolve_asset_url", fake_resolve)
+    prop_wait = await registry.dispatch(db, session, _call(
+        "generate_image", {"prompt": "青铜古剑，剑身有裂纹", "description": "青铜古剑"}, "c6"), worker_role="asset-manager")
+    assert prop_wait.get("waiting_tone_card") is True, prop_wait
+    db.add(Asset(project_id=project.id, kind="image", source="generated", path="/tmp/tone-archived.png",
+                 meta_json=jdump({"tone_card": True, "tone_note": "暖黄色调"})))
+    db.flush()
+    prop = await registry.dispatch(db, session, _call(
+        "generate_image", {"prompt": "青铜古剑，剑身有裂纹", "description": "青铜古剑"}, "c7"), worker_role="asset-manager")
+    pj = jload(db.get(Task, prop["task_id"]).params_json)
+    assert pj["description"] == "青铜古剑" and "sheet" not in pj
+    assert "[全片色调] 暖黄色调" in pj["prompt"] and prop["tone_card_asset_id"]

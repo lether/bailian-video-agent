@@ -193,21 +193,23 @@ async def test_storyboard_update_remove_reindexes(db, session, project):
 async def test_storyboard_update_anchors_and_binding_notes(db, session, project):
     """全片设定图整体重设 + 绑定检测（确定性检查，随自检修订轮下达）：
     ① 场景锚点图漏绑：打了「场景」标签的图片不在 anchors 里，创建/改稿结果都提示补绑（色调卡不算）；
-       storyboard_update 传 anchors 整体重设后每条分镜的参考素材跟着变——旧 anchors 摘得掉、显式参考保留、
-       未改动镜头保留产物，传回同一组 anchors 是空操作；
-    ② 音色落空：剧本镜头里有已绑定音色的角色说话，提示词正文却没有这个角色名；
-    ③ 音色样本被挂进逐镜 audio_refs。"""
+       storyboard_update 传 anchors 整体重设后登记跟着变——旧 anchors 摘得掉、显式参考保留、
+       设定图按名字按需附带（正文写到才引用），未改动镜头保留产物，传回同一组 anchors 是空操作；
+    ② 设定图未被任何分镜引用：登记进 anchors 但正文对不上它的名字；
+    ③ 音色落空：剧本镜头里有已绑定音色的角色说话，提示词正文却没有这个角色名；
+    ④ 音色样本被挂进逐镜 audio_refs。"""
     bid = await _brief(db, session)
     r = await registry.dispatch(db, session, _call("script_create", {
         "brief_id": bid,
         "beats": [{"idx": i, "scene": f"场{i}", "duration_sec": 4,
                    "speaker": "林拾", "dialogue_or_narration": "爷爷。"} for i in range(3)],
-        "manifest": {"characters": ["林拾"], "scenes": ["窗台"], "props": []}}))
+        "manifest": {"characters": ["林拾"], "scenes": ["废弃工厂"], "props": []}}))
     await registry.dispatch(db, session, _call("script_confirm", {"script_id": r["script_id"]}))
     sheet = Asset(project_id=project.id, kind="image", source="generated", path="/tmp/sheet.png",
-                  tags_json=jdump(["角色", "定妆照"]), meta_json=jdump({"sheet": True}))
+                  tags_json=jdump(["角色", "定妆照"]), description="林拾：十五岁少年，瘦削，旧棉布衬衫",
+                  meta_json=jdump({"sheet": True}))   # 旧设定图没记 meta.character：按剧本角色名在描述里对
     scene = Asset(project_id=project.id, kind="image", source="generated", path="/tmp/scene.png",
-                  tags_json=jdump(["场景", "锚点"]), description="废弃工厂")
+                  tags_json=jdump(["场景", "锚点"]), description="傍晚的废弃工厂，锈蚀铁架与半掩的铁门")   # 按剧本场景名对
     extra = Asset(project_id=project.id, kind="image", source="upload", path="/tmp/ref.png")
     tone = Asset(project_id=project.id, kind="image", source="generated", path="/tmp/tone.png",
                  tags_json=jdump(["色调卡"]), meta_json=jdump({"tone_card": True}))
@@ -221,11 +223,13 @@ async def test_storyboard_update_anchors_and_binding_notes(db, session, project)
         "shots": [
             {"prompt": "【主体】窗台上的少年。【声音】少年低声说：「爷爷。」", "duration": 4, "beat_idx": 0,
              "refs": [extra.id], "audio_refs": [voice.id]},
-            {"prompt": "林拾把搪瓷缸放回桌上，说：「爷爷。」", "duration": 8, "beat_idx": 1, "beat_idx_end": 2},
+            {"prompt": "废弃工厂里，林拾把搪瓷缸放回桌上，说：「爷爷。」", "duration": 8,
+             "beat_idx": 1, "beat_idx_end": 2},
         ]}))
     sb_id = r["storyboard_id"]
     assert r["anchors"] == [sheet.id]
-    assert r["shots"][0]["refs"] == [extra.id, sheet.id]
+    assert r["shots"][0]["refs"] == [extra.id]       # 设定图按需附带：本镜正文没出现「林拾」，不带角色设定图
+    assert r["shots"][1]["refs"] == [sheet.id]       # 正文写到「林拾」的分镜才带上他的设定图
     warn = r["warning"]
     assert "场景锚点图未绑" in warn and scene.id in warn and tone.id not in warn   # ①
     assert "音色落空" in warn and "分镜 0（林拾）" in warn                        # ② 正文用「少年」代称
@@ -243,7 +247,7 @@ async def test_storyboard_update_anchors_and_binding_notes(db, session, project)
                    "audio_refs": []}]}))
     assert ru["version"] == 2 and ru["anchors"] == [sheet.id, scene.id]
     assert "anchors 已重设为 2 张设定图" in ru["note"] and "warning" not in ru   # 三项检测全部清零
-    assert [s["refs"] for s in ru["shots"]] == [[extra.id, sheet.id, scene.id], [sheet.id, scene.id]]
+    assert [s["refs"] for s in ru["shots"]] == [[extra.id, sheet.id], [sheet.id, scene.id]]
     assert ru["shots"][1]["chosen_asset_id"] == clip.id                            # 未改动镜头保留产物
     ru2 = await registry.dispatch(db, session, _call("storyboard_update", {
         "storyboard_id": ru["storyboard_id"], "anchors": [sheet.id]}))
@@ -255,8 +259,35 @@ async def test_storyboard_update_anchors_and_binding_notes(db, session, project)
     bad = await registry.dispatch(db, session, _call("storyboard_update", {
         "storyboard_id": ru2["storyboard_id"], "anchors": [voice.id]}))
     assert "设定参考图" in bad["error"]
+    ru3 = await registry.dispatch(db, session, _call("storyboard_update", {
+        "storyboard_id": ru2["storyboard_id"], "anchors": [sheet.id, scene.id],
+        "shots": [{"idx": 1, "prompt": "林拾把搪瓷缸放回桌上，说：「爷爷。」"}]}))
+    assert ru3["anchors"] == [sheet.id, scene.id]
+    assert "设定图未被任何分镜引用" in ru3["warning"] and scene.id in ru3["warning"]   # ② 登记了但正文对不上名字
+    assert "场景锚点图未绑" not in ru3["warning"]
     uprops = registry.openai_schemas(["storyboard_update"])[0]["function"]["parameters"]["properties"]
     assert "anchors" in uprops
+
+
+async def test_unreferenced_design_refs_checked_after_completion(db, session, project):
+    """「设定图未被任何分镜引用」只在分镜写完后判：分批落库的中途（尚未写完）后续批次还会用到，不报。"""
+    bid = await _brief(db, session)
+    r = await registry.dispatch(db, session, _call("script_create", {
+        "brief_id": bid, "beats": [{"idx": i, "scene": f"场{i}", "duration_sec": 4} for i in range(3)],
+        "manifest": {"characters": ["路人甲"], "scenes": ["巷口"], "props": []}}))
+    await registry.dispatch(db, session, _call("script_confirm", {"script_id": r["script_id"]}))
+    sheet = Asset(project_id=project.id, kind="image", source="generated", path="/tmp/sheet.png",
+                  meta_json=jdump({"sheet": True, "character": "路人甲"}))
+    db.add(sheet)
+    db.flush()
+    part = await registry.dispatch(db, session, _call("storyboard_create", {
+        "anchors": [sheet.id], "shots": [{"prompt": "少年走过巷口", "duration": 4, "beat_idx": 0}]}))
+    assert "尚未写完" in part["warning"] and "设定图未被任何分镜引用" not in part["warning"]
+    done = await registry.dispatch(db, session, _call("storyboard_create", {
+        "append_to": part["storyboard_id"],
+        "shots": [{"prompt": "少年在巷口摆摊", "duration": 8, "beat_idx": 1, "beat_idx_end": 2}]}))
+    assert "尚未写完" not in done["warning"]
+    assert "设定图未被任何分镜引用" in done["warning"] and sheet.id in done["warning"]
 
 
 # ---- 剪辑计划校验与 compose v2 ----
@@ -672,6 +703,38 @@ async def test_storyboard_refs_merge_latest_task(db, session, project):
     rows = TestClient(app).get(f"/api/projects/{project.id}/storyboards").json()
     assert rows[0]["shots"][0]["refs"] == ["a-old", "a-frame", "a-anchor"]
     assert rows[0]["shots"][1]["refs"] == ["a-url"]
+
+
+async def test_storyboard_list_marks_auto_refs(db, session, project):
+    """分镜列表的引用列与生成同源：显式 refs 在前，按名字附带的设定图排在后面并单列 auto_refs（前端据此标记）；
+    上次生成任务的 refs 里也有按名字附带的设定图，仍算按需附带，不混进显式引用；
+    正文改过后不再提到该角色的，上次生成附带过的设定图也不再出现在引用列（下一次生成不会带上它）。"""
+    from fastapi.testclient import TestClient
+    from backend.app import app
+    from backend.models import Task
+    sheet = Asset(project_id=project.id, kind="image", source="generated", path="/tmp/sheet.png",
+                  meta_json=jdump({"sheet": True, "character": "女主"}))
+    plain = Asset(project_id=project.id, kind="image", source="generated", path="/tmp/scene.png")
+    db.add_all([sheet, plain])
+    db.flush()
+    sb = Storyboard(project_id=project.id, version=1, status="confirmed", spec_json=jdump({"anchors": [sheet.id]}))
+    db.add(sb)
+    db.flush()
+    db.add_all([Shot(storyboard_id=sb.id, idx=0, prompt="女主走过街道", refs_json=jdump([plain.id]), status="done"),
+               Shot(storyboard_id=sb.id, idx=1, prompt="空镜：街灯亮起", refs_json=jdump([]), status="done")])
+    db.flush()
+    sh = db.scalar(select(Shot).where(Shot.storyboard_id == sb.id, Shot.idx == 0))
+    db.add(Task(project_id=project.id, idempotency_key="k-auto-refs", model_id="m", kind="video",
+                shot_id=sh.id, created_at=100.0, params_json=jdump({"refs": [plain.id, sheet.id], "auto_refs": [sheet.id]})))
+    db.commit()
+    s0, s1 = TestClient(app).get(f"/api/projects/{project.id}/storyboards").json()[0]["shots"]
+    assert s0["refs"] == [plain.id, sheet.id] and s0["auto_refs"] == [sheet.id]
+    assert s1["refs"] == [] and s1["auto_refs"] == []
+    # 改稿后正文不再提到「女主」：上次生成附带过的设定图不再附带，也不因留在任务 refs 里而被当成显式引用
+    sh.prompt = "空镜：街灯亮起"
+    db.commit()
+    s0 = TestClient(app).get(f"/api/projects/{project.id}/storyboards").json()[0]["shots"][0]
+    assert s0["refs"] == [plain.id] and s0["auto_refs"] == []
 
 
 async def test_subtitles_plan_and_compose(db, session, project, monkeypatch, fake_provider):

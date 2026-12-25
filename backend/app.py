@@ -23,6 +23,7 @@ from .db import init_db, session_scope
 from .engine import archive, voices
 from .engine.worker import engine
 from .harness import canon, context, events, guardrails, loop, pipeline, skills
+from .harness.refs import DesignRefs
 from .harness import spec as vspec
 from .media import ffmpeg
 from .providers import llm
@@ -1136,38 +1137,60 @@ def _shot_audio_view(prj, s, used_audio=()) -> tuple:
     return listed, refs, note, (f"{body}\n{note}" if note else body)
 
 
+def _latest_shot_usage(db, pid, shot_id=None):
+    """每镜最新生成任务实际用到的参考图 / 其中按名字附带的设定图 / 附带的音频（分镜列表与提示词直改共用）。
+    历史镜头 refs_json 可能缺生成时并入的参考图/尾帧：展示时按它补齐；
+    更早的任务未留存 refs id，从参考图 URL 文件名反解（仅限本项目现存资产）。"""
+    from urllib.parse import unquote, urlparse
+    asset_ids = {a.id for a in db.scalars(select(Asset).where(Asset.project_id == pid)).all()}
+    cond = [Task.project_id == pid] + ([Task.shot_id == shot_id] if shot_id else [])
+    latest_refs: dict = {}
+    latest_auto: dict = {}   # 当时按名字附带的设定图（生成时记在任务参数的 auto_refs）
+    latest_audio: dict = {}  # 实际附带的音频（含当时自动附带的角色音色样本）
+    for t in db.scalars(select(Task).where(*cond).order_by(Task.created_at.desc())).all():
+        if t.shot_id and t.shot_id not in latest_refs:
+            tp = jload(t.params_json, {})
+            refs = list(tp.get("refs") or [])
+            if not refs:
+                inp = tp.get("input") or {}
+                urls = list(inp.get("ref_images_url") or [])
+                if inp.get("img_url"):
+                    urls.append(inp["img_url"])
+                for u in urls:
+                    aid = unquote(urlparse(u).path).rsplit("/", 1)[-1].rsplit(".", 1)[0]
+                    if aid in asset_ids:
+                        refs.append(aid)
+            latest_refs[t.shot_id] = refs
+            latest_auto[t.shot_id] = list(tp.get("auto_refs") or [])
+            latest_audio[t.shot_id] = list(tp.get("audio_refs") or [])
+    return latest_refs, latest_auto, latest_audio
+
+
+def _shot_refs(dr, shot, latest_refs=(), latest_auto=()):
+    """本镜引用列（与生成同源，harness.refs），返回（全部引用, 其中按名字附带的设定图）：
+    显式 refs（含上次生成并入的衔接尾帧）在前，当前正文命中其角色名 / 场景地点名的设定图排在后面。
+    上次生成按名字附带的设定图也留在任务 refs 里，不算显式引用——其中正文改过后已不再附带的
+    （下一次生成不会再带上）不展示。"""
+    stored = list(jload(shot.refs_json, []))
+    auto = [r for r in dr.auto_for(strip_voice_note(shot.prompt)) if r not in set(stored)]
+    was_auto = set(auto) | set(latest_auto)
+    own = list(dict.fromkeys(stored + [r for r in latest_refs if r not in was_auto]))
+    return own + auto, auto
+
+
 @app.get("/api/projects/{pid}/storyboards")
 def list_storyboards(pid: str):
     with session_scope() as db:
         sbs = db.scalars(select(Storyboard).where(Storyboard.project_id == pid)
                          .order_by(Storyboard.version.desc())).all()
-        # 历史镜头 refs_json 可能缺生成时并入的锚点/尾帧：按每镜最新任务的 refs 补齐展示；
-        # 更早的任务未留存 refs id，从参考图 URL 文件名反解（仅限本项目现存资产）
-        from urllib.parse import unquote, urlparse
-        asset_ids = {a.id for a in db.scalars(select(Asset).where(Asset.project_id == pid)).all()}
-        latest_refs: dict = {}
-        latest_audio: dict = {}   # 每镜最新任务实际附带的音频（含当时自动附带的角色音色样本）
-        for t in db.scalars(select(Task).where(Task.project_id == pid)
-                            .order_by(Task.created_at.desc())).all():
-            if t.shot_id and t.shot_id not in latest_refs:
-                tp = jload(t.params_json, {})
-                refs = list(tp.get("refs") or [])
-                if not refs:
-                    inp = tp.get("input") or {}
-                    urls = list(inp.get("ref_images_url") or [])
-                    if inp.get("img_url"):
-                        urls.append(inp["img_url"])
-                    for u in urls:
-                        aid = unquote(urlparse(u).path).rsplit("/", 1)[-1].rsplit(".", 1)[0]
-                        if aid in asset_ids:
-                            refs.append(aid)
-                latest_refs[t.shot_id] = refs
-                latest_audio[t.shot_id] = list(tp.get("audio_refs") or [])
+        latest_refs, latest_auto, latest_audio = _latest_shot_usage(db, pid)
         prj = db.get(Project, pid)
         out = []
         for sb in sbs:
             shots = db.scalars(select(Shot).where(Shot.storyboard_id == sb.id).order_by(Shot.idx)).all()
             spec = jload(sb.spec_json)
+            # 设定图按需附带：与生成时同一判定（harness.refs）——本镜正文里出现其角色名 / 场景地点名的设定图才进引用列
+            dr = DesignRefs(db, prj, spec.get("anchors") or [])
             est_total = 0
             shot_out = []
             for s in shots:
@@ -1182,10 +1205,13 @@ def list_storyboards(pid: str):
                 # 展示的提示词按当前绑定与本镜提示词现算，让提示词页看到的与实际提交给模型的一致
                 audio_refs, voice_refs, voice_note, shown_prompt = _shot_audio_view(
                     prj, s, latest_audio.get(s.id, []))
+                # 引用列：显式 refs + 当前按名字附带的设定图（看到的与再生成时提交的一致）
+                refs, auto_refs = _shot_refs(dr, s, latest_refs.get(s.id, []), latest_auto.get(s.id, []))
                 shot_out.append({"shot_id": s.id, "idx": s.idx, "prompt": shown_prompt,
                                  "params": params, "status": s.status,
                                  "chosen_asset_id": s.chosen_asset_id,
-                                 "refs": list(dict.fromkeys(jload(s.refs_json, []) + latest_refs.get(s.id, []))),
+                                 "refs": refs,
+                                 "auto_refs": auto_refs,
                                  "audio_refs": audio_refs,
                                  "voice_refs": voice_refs,
                                  "voice_note": voice_note,   # 写在提示词末尾的音色参考句（生成时提交的原句）
@@ -1647,8 +1673,13 @@ def save_shot_prompt(shot_id: str, body: ShotPromptIn):
             shot.prompt = text
             shot.last_review_json = jdump({})
         _, voice_refs, voice_note, shown = _shot_audio_view(prj, shot)
+        # 正文改了，按名字附带的设定图随之变化：引用列与刷新后提示词页同一算法（harness.refs）
+        dr = DesignRefs(db, prj, (jload(sb.spec_json).get("anchors") or []) if sb is not None else [])
+        usage = _latest_shot_usage(db, sb.project_id, shot_id=shot.id) if sb is not None else ({}, {}, {})
+        refs, auto_refs = _shot_refs(dr, shot, usage[0].get(shot.id, []), usage[1].get(shot.id, []))
         return {"shot_id": shot.id, "changed": changed, "status": shot.status,
-                "prompt": shown, "audio_refs": jload(shot.audio_refs_json, []),
+                "prompt": shown, "refs": refs, "auto_refs": auto_refs,
+                "audio_refs": jload(shot.audio_refs_json, []),
                 "voice_refs": voice_refs, "voice_note": voice_note}
 
 

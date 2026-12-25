@@ -259,6 +259,13 @@ export function connectSSE(): void {
         scheduleRefresh();
       }),
       asset_created: on("asset_created", () => scheduleRefresh()),
+      // 暂停 / 恢复（发言里的意图、停止、闸口确认）：状态即时对齐。发言里说了暂停 / 恢复词才提示——
+      // 意图按文字判定，可能和用户想的不一样（例如剧情描述里的「停止」），让用户当场看见，说「继续」即可恢复
+      pause_changed: on("pause_changed", (d) => {
+        store.set({ paused: !!d.paused });
+        if (d.why === "intent")
+          toast(d.paused ? "已暂停生成：改稿、查阅照常进行，图片和视频不会生成；发送「继续」恢复" : "已恢复生成", "ok");
+      }),
       confirmation_request: on("confirmation_request", (d) => {
         renderGate(d);
         for (const r of Object.keys(store.get().workerCalls)) settleWorkerCall(r, "", "等待确认"); // Worker 内层闸口：调用挂起等确认

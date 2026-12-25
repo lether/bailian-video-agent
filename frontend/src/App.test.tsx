@@ -152,4 +152,26 @@ describe("App", () => {
     expect(store.get().pm).toBeTruthy();
     expect(document.getElementById("project-modal")).toBeTruthy();
   });
+
+  it("运行中按 Esc 即停止；焦点在输入框里或弹层打开时，Esc 不停止", async () => {
+    const { calls } = mockFetch(() => ({}));
+    stubEventSource();
+    render(<App />);
+    const stops = () => calls.filter((c) => c.url === "/api/sessions/s1/stop" && c.method === "POST");
+    act(() => store.set({ sid: "s1", busy: true }));
+    fireEvent.keyDown(document, { key: "Escape" });
+    await act(async () => {
+      await vi.waitFor(() => expect(stops()).toHaveLength(1));
+    });
+    // 焦点在输入框里：Esc 属于编辑操作，不停止
+    act(() => store.set({ busy: true }));
+    fireEvent.keyDown(document.getElementById("input") as HTMLElement, { key: "Escape" });
+    expect(stops()).toHaveLength(1);
+    // 弹层打开：Esc 先关弹层，不停止
+    act(() => store.set({ busy: true, pm: PM }));
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(store.get().pm).toBeNull();
+    expect(store.get().busy).toBe(true);
+    expect(stops()).toHaveLength(1);
+  });
 });

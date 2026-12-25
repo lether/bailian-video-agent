@@ -698,10 +698,8 @@ textarea.sp-in { display: block; resize: none; overflow: hidden; min-height: 1.8
 .send:disabled { cursor: not-allowed }
 .send.ready, .send.stop { background: var(--black); cursor: pointer }
 .send.ready:hover, .send.stop:hover { background: #000 }
-.send.resume { background: #b7791f; cursor: pointer }
-.send.resume:hover { background: #96610f }
 .send.stop { border-radius: 50% }
-.send.ready:active, .send.resume:active, .send.stop:not(.stopping):active { transform: scale(.92) }
+.send.ready:active, .send.stop:not(.stopping):active { transform: scale(.92) }
 .send-stop { width: 10px; height: 10px; border-radius: 2px; background: currentColor }
 .send-spin { position: absolute; inset: 3px; border-radius: 50%; border: 2px solid rgba(247,248,250,.22); border-top-color: currentColor; border-right-color: currentColor; animation: send-spin .9s linear infinite }
 .send.stop.stopping { cursor: default }

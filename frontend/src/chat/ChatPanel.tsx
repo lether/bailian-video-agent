@@ -3,7 +3,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ChangeEvent, type MouseEvent } from "react";
 import { ChatItems } from "./ChatItems";
 import { QueueTray } from "./QueueTray";
-import { INPUT_PLACEHOLDER, compactCtx, refreshCtx, resumeGeneration, sendMessage, stopTurn } from "../send";
+import { INPUT_PLACEHOLDER, compactCtx, refreshCtx, sendMessage, stopTurn } from "../send";
 import { store } from "../state";
 import { useStore } from "../store";
 import { AutoTextarea } from "../ui/AutoTextarea";
@@ -12,7 +12,7 @@ import { waitText, waitWatchdog } from "../wait";
 import { newSession, switchSession } from "../project";
 import { openSkills } from "../skills";
 
-export const PAUSED_PLACEHOLDER = "生成已暂停：改稿、查阅照常进行；点 ▶ 或发送「继续」恢复后才会生成图片和视频";
+export const PAUSED_PLACEHOLDER = "生成已暂停：改稿、查阅照常进行；发送「继续」恢复后才会生成图片和视频";
 
 export function ChatPanel() {
   const bodyRef = useRef<HTMLDivElement | null>(null);
@@ -70,20 +70,18 @@ export function ChatPanel() {
     e.target.value = "";
   };
 
-  /* 发送 / 停止合一的一个按钮（对标 Qoder）：处理中=圆形转圈、点击停止；已暂停且输入为空=恢复；
-     其余时候只看有没有内容——没有=置灰不可点，有=高亮发送。空闲时不放暂停钮：它看起来像「正在处理」 */
+  /* 发送 / 停止合一的一个按钮（对标 Qoder）：处理中=圆形转圈、点击停止；其余时候只看有没有内容——
+     没有=置灰的发送键、不可点，有=高亮发送。暂停态不另设「▶ 恢复」形态（空输入点一下就发出「继续」太容易误触）：
+     要恢复就发送「继续」这句话，占位文案有提示 */
   const running = stopping || busy || hasGate;
   const hasDraft = !!draft.trim() || attachments.length > 0;
-  const canResume = !running && paused && !hasDraft;
   const sendTitle = stopping
     ? "正在停止：当前步骤执行完即停"
     : running
       ? busy
-        ? "处理中：点击停止，中断当前生成并进入暂停态（在途任务继续归档）"
-        : "停止：取消待确认事项并进入暂停态"
-      : canResume
-        ? "恢复生成：解除暂停并继续推进产线（等同发送「继续」）"
-        : "发送";
+        ? "处理中：点击或按 Esc 停止，中断当前生成并进入暂停态（在途任务继续归档）"
+        : "停止：点击或按 Esc 取消待确认事项并进入暂停态"
+      : "发送";
   const est = ctx ? ctx.est_tokens : 0;
   const limit = ctx ? ctx.limit : 0;
   const pct = ctx ? Math.min(100, Math.round((est / Math.max(1, limit)) * 100)) : 0;
@@ -179,13 +177,12 @@ export function ChatPanel() {
           <span className="spacer" />
           <button
             type="button"
-            className={"send" + (running ? " stop" + (stopping ? " stopping" : "") : canResume ? " resume" : hasDraft ? " ready" : "")}
+            className={"send" + (running ? " stop" + (stopping ? " stopping" : "") : hasDraft ? " ready" : "")}
             id="btn-send"
             title={sendTitle}
-            disabled={!sid || stopping || (!running && !canResume && !hasDraft)}
+            disabled={!sid || stopping || (!running && !hasDraft)}
             onClick={() => {
               if (running) void stopTurn();
-              else if (canResume) resumeGeneration();
               else void sendMessage();
             }}
           >
@@ -194,10 +191,6 @@ export function ChatPanel() {
                 <span className="send-spin" />
                 <span className="send-stop" />
               </>
-            ) : canResume ? (
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" stroke="none">
-                <path d="M8 5.6v12.8a1 1 0 0 0 1.5.86l10.4-6.4a1 1 0 0 0 0-1.72L9.5 4.74A1 1 0 0 0 8 5.6z" />
-              </svg>
             ) : (
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
                 <path d="M12 19V5M5 12l7-7 7 7" />

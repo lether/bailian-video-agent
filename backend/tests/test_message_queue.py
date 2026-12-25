@@ -289,6 +289,60 @@ async def test_queue_kept_while_gate_pending(db, project, session, monkeypatch):
     assert session.status == "idle" and not _queue_texts(db, session.id)
 
 
+# ---- 闸口退回后的修改意见 ----
+
+async def test_feedback_after_gate_reject_not_queued(db, session, project):
+    """闸口退回后，用户紧接着输入的修改意见不排队：立即送达运行中的回合（下一步边界优先响应）。
+    旧实现把它排到本轮之后——模型没看到意见，就先按自己的理解把本轮跑完了。只让首条说明插队。"""
+    session.status = "running"
+    db.commit()
+    loop._live.add(session.id)
+    loop.expect_feedback(session.id)                         # 模拟刚点了「退回」
+    client = TestClient(app_module.app)
+    r = client.post(f"/api/sessions/{session.id}/messages", data={"text": "第三镜色彩偏暗，重点修这一镜"})
+    assert r.status_code == 200, r.text
+    assert r.json()["interrupt"] is True and r.json()["feedback"] is True
+    r2 = client.post(f"/api/sessions/{session.id}/messages", data={"text": "再补一句"})
+    assert r2.json().get("queued") is True and "feedback" not in r2.json()
+    r3 = client.post(f"/api/sessions/{session.id}/messages", data={"text": "先别生图"})  # 暂停指令照旧即时送达
+    assert r3.json()["interrupt"] is True and r3.json()["feedback"] is False
+    db.expire_all()
+    assert _user_texts(db, session.id) == ["第三镜色彩偏暗，重点修这一镜", "先别生图"]
+    assert _queue_texts(db, session.id) == ["再补一句"]
+    assert loop._interrupts.get(session.id) == ["第三镜色彩偏暗，重点修这一镜", "先别生图"]
+
+
+async def test_feedback_flag_lives_only_in_post_reject_turn(db, project, session, monkeypatch):
+    """「退回后的首条说明」标记只在退回后的那一轮回合里有效：挂起时没有，本轮结束即作废。"""
+    flags = []
+    real_dispatch = registry.dispatch
+
+    async def gated(db_, session_, call, **kw):
+        if call["name"] == "asset_list" and not kw.get("confirm_override"):
+            raise ConfirmationRequired("budget", {"est_cents": 100})
+        return await real_dispatch(db_, session_, call, **kw)
+
+    calls = []
+
+    async def fake_chat(messages, **kw):
+        calls.append(1)
+        if len(calls) == 1:
+            return {"text": "", "tool_calls": [{"id": "c1", "name": "asset_list", "arguments": "{}"}],
+                    "usage": {}}
+        flags.append(loop.take_feedback(session.id))         # 退回后的回合里：用户的首条说明可插队
+        return {"text": "好的，请说明要怎么改", "tool_calls": [], "usage": {}}
+
+    monkeypatch.setattr(registry, "dispatch", gated)
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    await loop.run_turn(db, session.id, "第一句")
+    assert session.status == "awaiting_confirmation" and not loop.take_feedback(session.id)
+
+    await loop.resume(db, session.id, False)
+    assert flags == [True]                                    # 退回后的那一轮：标记生效
+    assert not loop.take_feedback(session.id)                 # 本轮结束即作废：之后的发言照常排队
+    assert session.status == "idle"
+
+
 # ---- 编辑 / 拖动排序 ----
 
 async def test_edit_queued_api(db, session, project):

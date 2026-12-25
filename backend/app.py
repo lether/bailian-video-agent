@@ -417,8 +417,12 @@ async def post_message(sid: str, text: str = Form(""), files: Optional[list[Uplo
             raise HTTPException(400, "消息为空")
         if s.status == "running" and loop.is_live(sid):
             # 残留的 running（无存活回合）不在此列：照常起回合，不让发言排进无人消费的队列
-            if guardrails.user_intent(user_text) in ("pause", "resume"):
-                # 暂停/恢复指令不排队：立即落库并送入运行中的回合（暂停闸即时生效、收尾时保住恢复指令）
+            intent = guardrails.user_intent(user_text)
+            feedback = intent is None and loop.take_feedback(sid)  # 闸口退回后的首条修改意见
+            if intent in ("pause", "resume") or feedback:
+                # 暂停/恢复指令与退回后的修改意见不排队：立即落库并送入运行中的回合——
+                # 暂停闸即时生效、收尾时保住恢复指令；修改意见在下一步边界优先响应，
+                # 不让模型在没看到意见的情况下先把本轮跑完
                 msg = Message(session_id=sid, role="user", content_json=jdump({"text": user_text}))
                 db.add(msg)
                 db.flush()
@@ -426,8 +430,9 @@ async def post_message(sid: str, text: str = Form(""), files: Optional[list[Uplo
                 events.emit(db, sid, "user_message",
                             {"text": user_text, "system_event": False, "via": "interrupt", "id": msg.id})
                 loop.queue_interrupt(sid, user_text)
-                guardrails.sync_session_paused(s)   # 「暂停/继续」立即落库，刷新页面后状态一致
-                return {"accepted": True, "session_id": sid, "interrupt": True, "message_id": msg.id}
+                loop.sync_paused(db, s, "intent")   # 「暂停/继续」立即落库，刷新页面后状态一致
+                return {"accepted": True, "session_id": sid, "interrupt": True, "message_id": msg.id,
+                        "feedback": feedback}
             # 其余发言排队：不中途打断当前回合，回复结束后按先后顺序逐条作为新回合发送（落库，重启不丢）
             item = loop.enqueue(db, sid, user_text)
             return {"accepted": True, "session_id": sid, "queued": True,
@@ -499,7 +504,7 @@ def send_queued(sid: str, queue_id: int):
         live = loop.is_live(sid)
         if live:
             loop.queue_interrupt(sid, item["text"])
-            guardrails.sync_session_paused(s)   # 插话里的暂停/恢复意图立即落库
+            loop.sync_paused(db, s, "intent")   # 插话里的暂停/恢复意图立即落库并通知界面
     if not live:
         _spawn(lambda db, text=item["text"]: loop.run_turn(db, sid, text, pre_saved=True))
     return {"sent": True, "queue_id": queue_id, "interrupt": live, "message_id": item["message_id"]}
@@ -533,7 +538,7 @@ def stop_session(sid: str):
             s.pending_json = ""
             s.status = "idle"
             guardrails.set_paused(sid)
-            s.paused = 1
+            loop.sync_paused(db, s, "stop")
             if call.get("id"):
                 # 补上挂起调用的回执：上下文里这次调用不能没有结果，下一轮对话才对得上号
                 db.add(Message(session_id=sid, role="tool", content_json=jdump({
@@ -552,7 +557,7 @@ def stop_session(sid: str):
             # 残留的 running（进程重启/收尾失败）：没有回合可停，直接回空闲，否则前端会一直等停止收尾
             log.warning("会话 %s 状态为 running 但无存活回合（残留状态），停止时直接回空闲", sid)
         guardrails.set_paused(sid)
-        s.paused = 1
+        loop.sync_paused(db, s, "stop")
         s.status = "idle"
         return {"stopped": True, "note": "会话空闲：已置暂停态，自动唤醒不会续跑"}
 

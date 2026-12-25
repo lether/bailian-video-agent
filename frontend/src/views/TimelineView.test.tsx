@@ -189,6 +189,30 @@ describe("TimelineView", () => {
     expect(document.getElementById("tl-total")).toHaveTextContent("总时长 00:13.00");
   });
 
+  it("拉片段边缘时缩放固定：片段条随拖动直接伸缩，画布随片长延长，「适配」后回到铺满", () => {
+    render(<TimelineView />);
+    const wOf = (sel: string) => parseFloat(q(sel).style.width);
+    expect(store.get().tl.zoom).toBeNull();
+    expect(wOf('.tl-clip[data-idx="1"]')).toBeCloseTo(8 * Z, 3);
+    expect(wOf("#tl-canvas")).toBeCloseTo(13 * Z + 32, 3);
+    fireEvent.pointerDown(q('.tl-clip[data-idx="1"] .tl-th.r'), { clientX: 300 });
+    fireEvent.pointerMove(window, { clientX: 300 - 2 * Z }); // 出点 8s → 6s：片长 13s → 11s
+    // 缩放不再跟着片长重算：片段条直接窄了 2 秒的宽度，画布随片长变短
+    expect(store.get().tl.zoom).toBeCloseTo(Z, 5);
+    expect(wOf('.tl-clip[data-idx="1"]')).toBeCloseTo(6 * Z, 3);
+    expect(wOf("#tl-canvas")).toBeCloseTo(11 * Z + 32, 3);
+    fireEvent.pointerUp(window);
+    fireEvent.pointerDown(q('.tl-clip[data-idx="1"] .tl-th.r'), { clientX: 300 });
+    fireEvent.pointerMove(window, { clientX: 300 + Z }); // 再往外拖 1 秒：片段条变宽，画布随之延长
+    expect(store.get().tl.trims[1]).toEqual({ in_sec: 0, out_sec: 7 });
+    expect(wOf('.tl-clip[data-idx="1"]')).toBeCloseTo(7 * Z, 3);
+    expect(wOf("#tl-canvas")).toBeCloseTo(12 * Z + 32, 3);
+    fireEvent.pointerUp(window);
+    fireEvent.click(document.getElementById("tl-zoomfit")!); // 「适配」：缩放交回自动，片长重新铺满
+    expect(store.get().tl.zoom).toBeNull();
+    expect(wOf("#tl-canvas")).toBeCloseTo(640, 3);
+  });
+
   it("把素材库的「其他视频」拖到视频轨：悬停时高亮轨道与插入位置，落轨后加为独立片段并选中", () => {
     render(<TimelineView />);
     const seg = q('.tl-seg[data-aid="v3"]');

@@ -51,3 +51,18 @@ export function stubEventSource(): void {
   }
   vi.stubGlobal("EventSource", FakeEventSource);
 }
+
+/* 可触发事件的 EventSource 桩：fire 按事件名回放一条事件（事件流投影的测试用） */
+export function fakeEventSource(): { fire: (type: string, data: any) => void } {
+  const handlers: Record<string, (e: MessageEvent) => void> = {};
+  class FakeEventSource {
+    onopen: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+    addEventListener(type: string, fn: EventListener) {
+      handlers[type] = fn as (e: MessageEvent) => void;
+    }
+    close() {}
+  }
+  vi.stubGlobal("EventSource", FakeEventSource);
+  return { fire: (type, data) => handlers[type]?.({ data: JSON.stringify(data) } as MessageEvent) };
+}

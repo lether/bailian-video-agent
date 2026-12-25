@@ -715,6 +715,34 @@ async def test_interrupt_rebuilds_context(db, project, session, monkeypatch):
     guardrails.clear_paused(session.id)
 
 
+async def test_pause_changed_event(db, project, session, monkeypatch):
+    """暂停 / 恢复状态变化推 pause_changed：界面即时对齐，发言里的意图生效时给出提示（why=intent）。
+    状态没变的发言不推；停止引起的变化同样推事件（why=stop，界面只对齐不提示）。"""
+    async def fake_chat(messages, **kw):
+        return {"text": "好的", "tool_calls": [], "usage": {}}
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+
+    def changes():
+        return [jload(e.payload_json) for e in db.scalars(select(Event).where(
+            Event.session_id == session.id, Event.type == "pause_changed").order_by(Event.id)).all()]
+
+    await loop.run_turn(db, session.id, "先别生图")             # 空闲时的发言带暂停意图
+    assert changes() == [{"paused": True, "why": "intent"}]
+    await loop.run_turn(db, session.id, "把第三场改得紧凑一些")  # 中性发言：状态没变，不推
+    assert len(changes()) == 1
+    await loop.run_turn(db, session.id, "继续")                # 恢复
+    assert changes()[-1] == {"paused": False, "why": "intent"}
+
+    session.status = "running"                                 # 停止收尾：置暂停并通知（why=stop）
+    loop._live.add(session.id)
+    loop._finalize_stop(db, session, project)
+    assert changes()[-1] == {"paused": True, "why": "stop"}
+    assert session.status == "idle"
+    loop._live.discard(session.id)
+    guardrails.clear_paused(session.id)
+
+
 async def test_running_message_interrupt_api(db, session, project, monkeypatch):
     """running 时 POST 不再 409：插话立即落库不丢，暂停意图即时生效。"""
     from fastapi.testclient import TestClient

@@ -36,6 +36,8 @@ _cap_notified: set[str] = set()
 _live: set[str] = set()
 # 停止收尾时保住的恢复指令：收尾落库后立即起回合续跑（消息已落库，不重复保存）
 _follow_up: dict[str, str] = {}
+# 闸口「退回」后的那一轮回合：用户紧接着输入的修改意见不等本轮结束，按插话在步边界优先响应（见 take_feedback）
+_feedback_first: set[str] = set()
 # 进程内每会话登记项（上面的字典/集合 + guardrails 的暂停态）的会话数上限：
 # 超过即清掉非运行会话的登记项，否则随会话数只增不减，长期运行缓慢泄漏
 _MAX_TRACKED_SESSIONS = 512
@@ -45,6 +47,30 @@ def queue_interrupt(session_id: str, text: str):
     """运行中插话：暂停意图立即生效，文本排队等步边界消费。"""
     guardrails.apply_user_intent(session_id, text)
     _interrupts.setdefault(session_id, []).append(text)
+
+
+def sync_paused(db, session, why: str) -> None:
+    """暂停态落库并同步界面：内存态写回会话行（重启后仍生效），有变化时推 pause_changed。
+
+    why：intent=发言里的暂停/恢复意图；stop=停止；gate=闸口确认。界面据 why 决定是否提示用户。
+    """
+    before = bool(session.paused)
+    guardrails.sync_session_paused(session)
+    if bool(session.paused) != before:
+        events.emit(db, session.id, "pause_changed", {"paused": bool(session.paused), "why": why})
+
+
+def expect_feedback(session_id: str):
+    """闸口退回：用户接下来要说明怎么改，退回后的那一轮里首条说明按插话送达（不等本轮结束）。"""
+    _feedback_first.add(session_id)
+
+
+def take_feedback(session_id: str) -> bool:
+    """取走「退回后的首条说明」标记：只在退回后的那一轮回合里有效，回合结束即作废。"""
+    if session_id not in _feedback_first:
+        return False
+    _feedback_first.discard(session_id)
+    return True
 
 
 def _queue_rows(db, session_id: str) -> list[QueuedMessage]:
@@ -178,6 +204,7 @@ def forget_session(session_id: str):
     for holder in (_auto_wakes, _interrupts, _missed_wakes, _follow_up):
         holder.pop(session_id, None)
     _cap_notified.discard(session_id)
+    _feedback_first.discard(session_id)
     guardrails.forget_session(session_id)
 
 
@@ -214,7 +241,7 @@ def _finalize_stop(db, session, project, partial=()):
         guardrails.clear_paused(session.id)  # 恢复意图优先于「停止即暂停」
     else:
         guardrails.set_paused(session.id)  # 停止即暂停：防任务终态自动唤醒违背用户意图续跑
-    session.paused = 1 if guardrails.is_paused(session.id) else 0  # 暂停态落库：服务重启后仍生效，说「继续」解除
+    sync_paused(db, session, "stop")  # 暂停态落库：服务重启后仍生效，说「继续」解除
     note = ("[已停止] 本轮已按你的要求停止。在途生成任务不受影响（平台侧继续完成并归档），"
             "收到你随后发来的继续指令，随即恢复推进。" if resume_text is not None else
             "[已停止] 本轮已按你的要求停止。在途生成任务不受影响（平台侧继续完成并归档），说「继续」可恢复推进。")
@@ -279,7 +306,7 @@ async def run_turn(db, session_id: str, user_text: str, system_event: bool = Fal
                         {"text": user_text, "system_event": system_event, "id": m.id})
             if not system_event:
                 queue_interrupt(session_id, user_text)
-                guardrails.sync_session_paused(session)  # 插话中的暂停/恢复意图同步落库
+                sync_paused(db, session, "intent")  # 插话中的暂停/恢复意图同步落库并通知界面
             return
         if session.status == "awaiting_confirmation":
             raise RuntimeError("会话有待确认事项，请先调用确认接口")
@@ -297,7 +324,7 @@ async def run_turn(db, session_id: str, user_text: str, system_event: bool = Fal
             _missed_wakes.pop(session_id, None)  # 用户已亲自介入：忙时错过的系统事件唤醒作废
             guardrails.clear_stop(session_id)  # 新发言即新意图：解除上次停止旗标
             guardrails.apply_user_intent(session_id, user_text)  # 暂停/恢复意图确定性生效
-            guardrails.sync_session_paused(session)  # 暂停态落库：重启后仍生效
+            sync_paused(db, session, "intent")  # 暂停态落库（重启后仍生效），有变化时通知界面
         if not pre_saved:
             content = {"text": user_text}
             if system_event:
@@ -468,19 +495,23 @@ async def resume(db, session_id: str, approved: bool):
     _cap_notified.discard(session_id)
     _missed_wakes.pop(session_id, None)
     guardrails.clear_paused(session_id)  # 确认即同意推进：解除暂停态
-    session.paused = 0
+    sync_paused(db, session, "gate")
     events.emit(db, session_id, "confirmation_resolved", {"approved": approved, "call": call["name"]})
     partial: list[str] = []  # 续跑期间已上屏但尚未落库的流式正文（收尾时保留，同 run_turn）
     outcome: dict = {}      # 收尾方式：闸口确认后的回合正常说完，才接着发送排队中的发言
     _live.add(session_id)
     try:
+        if not approved:
+            # 退回：用户接着会说明怎么改——不让模型在没看到意见的情况下先把本轮跑完（见 take_feedback）
+            expect_feedback(session_id)
         await _resume_pending(db, session, project, pending, approved, partial, outcome)
     except TurnStopped:
         _finalize_stop(db, session, project, partial)  # 确认后的执行被停止中断
     except Exception as e:
         _finalize_crash(db, session_id, e, partial=partial)  # 挂起调用的执行/续跑意外异常：会话不卡在 running
     finally:
-        _live.discard(session_id)
+        _live.discard(session.id)
+        _feedback_first.discard(session_id)  # 退回后的回合已结束：之后的发言照常排队
     await _drain_follow_up(db, session_id)
     if outcome.get("ended") and session_id not in _live:
         if not await drain_queue(db, session_id):

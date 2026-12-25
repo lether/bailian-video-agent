@@ -139,7 +139,7 @@ describe("ChatPanel", () => {
     expect(btn).toBeDisabled();
   });
 
-  it("处理中按钮变成圆形并显示正在处理，点击即停止；停止后进入暂停态，输入为空时同一个按钮变成恢复", async () => {
+  it("处理中按钮变成圆形并显示正在处理，点击即停止；停止后进入暂停态，输入为空时按钮置灰，发送「继续」即恢复", async () => {
     let stopReply: any = { stopping: true };
     const { calls } = mockFetch((url) => (tail(url) === "stop" ? stopReply : {}));
     render(<ChatPanel />);
@@ -164,24 +164,46 @@ describe("ChatPanel", () => {
     expect(calls.some((c) => c.url === "/api/sessions/s1/stop" && c.method === "POST")).toBe(true);
     expect(btn).toHaveClass("stopping");
     expect(btn).toBeDisabled();
+    // 暂停态且输入为空：按钮就是置灰的发送键，没有「恢复」形态，点了不发出任何东西（占位文案提示发送「继续」恢复）
     act(() => store.set({ busy: false, stopping: false, paused: true }));
-    expect(btn).toHaveClass("resume");
-    expect(btn).toBeEnabled();
+    expect(btn).not.toHaveClass("stop");
+    expect(btn).not.toHaveClass("ready");
+    expect(btn).toBeDisabled();
     expect(input).toHaveAttribute("placeholder", PAUSED_PLACEHOLDER);
-    // 暂停中写了草稿：按钮是把草稿发出去，不会误触发恢复（恢复后才会生成图片和视频）
+    const sent = calls.length;
+    fireEvent.click(btn);
+    expect(calls).toHaveLength(sent);
+    // 暂停中写了草稿：按钮高亮，把草稿发出去
     act(() => store.set({ draft: "改一下第三段" }));
     expect(btn).toHaveClass("ready");
-    expect(btn).not.toHaveClass("resume");
-    // 草稿清空后点按钮 = 恢复：发一句「继续」
-    act(() => store.set({ draft: "" }));
+    expect(btn).toBeEnabled();
+    // 直接发送「继续」这句话 = 恢复生成
+    act(() => store.set({ draft: "继续" }));
     fireEvent.click(btn);
     await act(async () => {
-      await vi.waitFor(() => expect(store.get().paused).toBe(false));
+      await vi.waitFor(() => expect(calls.filter((c) => c.url === "/api/sessions/s1/messages")).toHaveLength(2));
     });
     const resume = calls.filter((c) => c.url === "/api/sessions/s1/messages").pop()!;
     expect((resume.body as FormData).get("text")).toBe("继续");
     expect(store.get().busy).toBe(true);
     expect(btn).toHaveClass("stop");
+  });
+
+  it("闸口退回后发出的修改意见被即时送达：提示下一步就处理，气泡上屏，不改变运行中状态", async () => {
+    const { calls } = mockFetch((url) => (tail(url) === "messages" ? { interrupt: true, feedback: true, message_id: 9 } : {}));
+    render(<ChatPanel />);
+    const input = document.getElementById("input") as HTMLTextAreaElement;
+    act(() => store.set({ busy: true }));
+    fireEvent.change(input, { target: { value: "第三镜色彩偏暗，重点修这一镜" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await act(async () => {
+      await vi.waitFor(() => expect(calls.some((c) => c.url === "/api/sessions/s1/messages")).toBe(true));
+    });
+    await act(async () => {
+      await vi.waitFor(() => expect(store.get().toasts.some((t) => t.text.includes("修改意见已送达"))).toBe(true));
+    });
+    expect(document.querySelector(".msg.user")).toHaveTextContent("第三镜色彩偏暗，重点修这一镜");
+    expect(store.get().busy).toBe(true); // 送达运行中的回合：当前这一轮仍在跑
   });
 
   it("有待确认事项时按钮也是停止形态：点击取消闸门并进入暂停态", async () => {

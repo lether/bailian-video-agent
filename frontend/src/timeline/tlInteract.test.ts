@@ -1,10 +1,11 @@
+import { fireEvent } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { initialTl, store } from "../state";
-import { addBgm, closeSeamPop, ensureTl, openSeamPop, resetTlState, tlRuntime, undoStep } from "./tlActions";
-import { tlAddSub, tlApplyZoomAnchor, tlBgmTouchReset, tlDrop, tlKeys, tlSetBgm, tlSetZoom, tlZoomPx } from "./tlInteract";
+import { addBgm, closeSeamPop, ensureTl, openSeamPop, resetTlState, tlRuntime, tlTotal, undoStep } from "./tlActions";
+import { tlAddSub, tlApplyZoomAnchor, tlBgmTouchReset, tlDragTrim, tlDrop, tlKeys, tlSetBgm, tlSetZoom, tlZoomPx } from "./tlInteract";
 import { tlHud } from "./tlLive";
 
-/* 视图侧动作：字幕新增、配乐编辑的撤销粒度、拖放落点、快捷键、缩放锚点 */
+/* 视图侧动作：字幕新增、配乐编辑的撤销粒度、拖放落点、片段边缘拖动、快捷键、缩放锚点 */
 const SB = {
   storyboard_id: "sb1",
   shots: [
@@ -88,6 +89,33 @@ describe("tlInteract", () => {
     tlDrop(drop(0), "video");
     expect(store.get().tl.order).toEqual(["a:v3", 1, 0]);
     expect(store.get().tl.sel).toEqual({ type: "clip", idx: "a:v3" });
+  });
+
+  it("拖出点到轨道可视区边缘：轨道跟着横滚，滚过的距离并入位移，可以继续往外拖", () => {
+    const z = 60; // 放大后的固定缩放（px/s）：片长超出轨道可视宽度时轨道可横滚
+    store.set({ tl: { ...store.get().tl, zoom: z } });
+    const sc = document.createElement("div");
+    const at = { left: 0 };
+    const maxScroll = () => Math.max(0, Math.max(608, tlTotal() * z + 32) - 608); // 可滚距离 = 画布宽 - 可视宽度
+    Object.defineProperty(sc, "clientWidth", { value: 608 });
+    Object.defineProperty(sc, "scrollWidth", { get: () => 608 + maxScroll() });
+    Object.defineProperty(sc, "scrollLeft", { get: () => at.left, set: (v: number) => { at.left = Math.max(0, Math.min(maxScroll(), v)); } });
+    sc.getBoundingClientRect = () => ({ left: 100, top: 0, right: 708, bottom: 300, width: 608, height: 300, x: 100, y: 0, toJSON: () => ({}) }) as DOMRect;
+    tlRuntime.scrollEl = sc;
+
+    tlDragTrim(drop(660), 1, "out"); // 先把镜 2 的出点从 8s 拖到 2s：片长 7s，画布短于可视宽度，轨道滚不动
+    fireEvent.pointerMove(window, { clientX: 660 - 6 * z });
+    fireEvent.pointerUp(window);
+    expect(store.get().tl.trims[1]).toEqual({ in_sec: 0, out_sec: 2 });
+
+    tlDragTrim(drop(660), 1, "out");
+    fireEvent.pointerMove(window, { clientX: 900 }); // 位移 240px = 4s；指针越过右缘 216px，但轨道此时还滚不动
+    expect(at.left).toBe(0);
+    expect(store.get().tl.trims[1].out_sec).toBe(6); // 片长 11s：画布 692px，超出可视宽度 84px
+    fireEvent.pointerMove(window, { clientX: 930 }); // 位移 270px；越出 246px → 轨道滚到底 84px 并入位移：354px = 5.9s
+    expect(at.left).toBeCloseTo(84, 5);
+    expect(store.get().tl.trims[1].out_sec).toBeCloseTo(7.9, 5);
+    fireEvent.pointerUp(window);
   });
 
   it("快捷键：空格播放、方向键定位、0 适配、Delete 删除所选；输入框里不响应；Esc 关闭转场弹层", () => {

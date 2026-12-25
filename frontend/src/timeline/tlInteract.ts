@@ -147,19 +147,40 @@ export function tlSetBgm(key: "vol" | "fi" | "fo", val: number): void {
 }
 
 /* ---------- 指针拖动手势 ---------- */
-/* 剪切：片段左右拖柄改入/出点；头部剪切时该片段的字幕随画面平移 */
+/* 适配缩放下拖动片段边缘：片长一变，适配缩放就跟着重算——结果片段条在屏幕上几乎不变，整条时间轴反而在缩放。
+   所以拖动开始时把缩放固定为当前比例：片段条随拖动直接伸缩，片长超出轨道时轨道向右延长（「适配」可回到自动） */
+const freezeZoomOnDrag = (): void => {
+  const t = store.get().tl;
+  if (t.zoom) return;
+  store.set({ tl: { ...t, zoom: tlZoomPx() } });
+};
+
+/* 剪切：片段左右拖柄改入/出点；头部剪切时该片段的字幕随画面平移。
+   拖动期间缩放固定（见 freezeZoomOnDrag）：片段条直接伸缩；拖出点越过轨道可视区边缘时轨道跟着横滚，可以一直往外拖 */
 export function tlDragTrim(e: DragE, idx: ClipKey, side: "in" | "out"): void {
   const t = store.get().tl, src = tlSrc();
   const dur = M.tlDur(src, idx);
   const oIn = (t.trims[idx] || {}).in_sec || 0, oOut = (t.trims[idx] || {}).out_sec ?? dur;
   const zoom = tlZoomPx();
   store.set({ tl: { ...t, sel: { type: "clip", idx } } });
+  const sc = side === "out" ? tlRuntime.scrollEl : null;
+  const sl0 = sc ? sc.scrollLeft : 0;
   tlPointerDrag(
     e,
-    (dx) => {
+    (dx, ev) => {
+      // 指针越过轨道可视区左右边缘：轨道横滚同样的距离，片段右缘始终跟在指针下；滚过的距离并入位移
+      let mv = dx;
+      if (sc && sc.clientWidth) {
+        const r = sc.getBoundingClientRect(), m = 24;
+        const out = ev.clientX > r.right - m ? ev.clientX - (r.right - m) : ev.clientX < r.left + m ? ev.clientX - (r.left + m) : 0;
+        if (out) {
+          sc.scrollLeft = Math.max(0, Math.min(sc.scrollWidth - sc.clientWidth, sl0 + out));
+          mv += sc.scrollLeft - sl0;
+        }
+      }
       let ni = oIn, no = oOut;
-      if (side === "in") ni = r2(Math.max(0, Math.min(oOut - 0.2, oIn + dx / zoom)));
-      else no = r2(Math.min(dur, Math.max(oIn + 0.2, oOut + dx / zoom)));
+      if (side === "in") ni = r2(Math.max(0, Math.min(oOut - 0.2, oIn + mv / zoom)));
+      else no = r2(Math.min(dur, Math.max(oIn + 0.2, oOut + mv / zoom)));
       edit((c) => {
         const shift = ni - ((c.trims[idx] || {}).in_sec || 0);
         if (side === "in" && shift) {
@@ -179,7 +200,10 @@ export function tlDragTrim(e: DragE, idx: ClipKey, side: "in" | "out"): void {
       // 出点前移后再收字幕：拖动过程不改字幕（拖回去不丢），松手时把伸到已剪掉画面里的字幕截到片尾
       if (side === "out") clampSubs(idx);
     },
-    pushUndoStep,
+    () => {
+      freezeZoomOnDrag();
+      pushUndoStep();
+    },
   );
 }
 

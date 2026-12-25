@@ -1,4 +1,4 @@
-/* 发送、停止 / 恢复、上下文用量 */
+/* 发送、停止、上下文用量 */
 import { api, jpost } from "./api";
 import { addUser, clearGate, removeChat, restoreGate } from "./chat";
 import { store } from "./state";
@@ -8,7 +8,7 @@ import { markActivity } from "./wait";
 export const INPUT_PLACEHOLDER = "输入想法，Agent 会推进产线并把中间产物写入左侧工作区";
 
 /* ---------- 发送 ---------- */
-/* fixed：按钮带入的固定指令（如暂停钮恢复用的「继续」）——不读取、不清空输入框里的草稿与附件 */
+/* fixed：界面便捷操作带入的固定指令——不读取、不清空输入框里的草稿与附件 */
 export async function sendMessage(fixed?: string): Promise<void> {
   const cmd = typeof fixed === "string" ? fixed : "";
   const s0 = store.get();
@@ -53,14 +53,17 @@ export async function sendMessage(fixed?: string): Promise<void> {
       }
       toast(`已排队：当前回复结束后按顺序发送（第 ${r.position} 位）`, "ok");
     } else if (r.interrupt) {
-      // 暂停/继续指令即时送达：气泡随事件上屏（via=interrupt）。echoed=事件已先到并上屏：
+      // 暂停/继续指令、闸口退回后的修改意见即时送达（r.feedback）：气泡随事件上屏（via=interrupt）。echoed=事件已先到并上屏：
       // 发送时界面以为空闲、气泡已先上屏的，撤掉本地那条避免重复；事件流断开又没有本地气泡的，按回执补上
       const echoed = !!(r.message_id && s.seenMsg.has(r.message_id));
       if (r.message_id) s.seenMsg.add(r.message_id); // 这条发言已有气泡代表（本地的或事件先到的），之后到达的事件不再上屏
       if (sentId != null) {
         if (echoed) removeChat(sentId);
       } else if (!s.esOpen && !echoed) addUser(label);
-      toast("暂停/继续指令已送达：Agent 会在当前步骤结束后优先响应", "ok");
+      toast(
+        r.feedback ? "修改意见已送达：Agent 会在当前步骤结束后优先处理" : "暂停/继续指令已送达：Agent 会在当前步骤结束后优先响应",
+        "ok",
+      );
     } else if (sentId == null) {
       addUser(label); // 发送时界面还在运行中、后端恰好已空闲：这条直接起了新回合，补上气泡
     }
@@ -90,9 +93,22 @@ export function sendAgent(text: string): void {
   void sendMessage(text);
 }
 
-/* ---------- 停止 / 恢复（由输入框底栏发送 / 停止合一的按钮触发）---------- */
+/* Esc = 停止（对标 Claude Code 的中断键）：没有弹层挡着、焦点不在文本控件里时，运行中 / 待确认按 Esc 即停。
+   输入框、文本域、下拉里按 Esc 属于编辑操作（退出编辑、收起输入法候选），不当作停止；停止收尾中不重复触发 */
+export function escStop(e: KeyboardEvent): void {
+  if (e.isComposing || e.repeat) return;
+  const t = e.target;
+  if (t instanceof Element && t.closest("input, textarea, select, [contenteditable]")) return;
+  const s = store.get();
+  if (s.preview || s.ad || !s.sid || s.stopping || !(s.busy || s.gateTurnId != null)) return;
+  e.preventDefault();
+  void stopTurn();
+}
+
+/* ---------- 停止（由发送 / 停止合一的按钮或 Esc 触发）---------- */
 /* 同一个按钮按会话状态决定动作：生成中 / 待确认=停止（即时中断并进入暂停态；会话空闲时调用不中断任何回合，
-   只把会话置为暂停态）；已暂停且输入框为空=恢复。暂停态落在会话上（随 /pending 对齐），按钮只是它的开关。 */
+   只把会话置为暂停态）；其余时候只是发送键。暂停态落在会话上（随 /pending 对齐）；暂停后要恢复生成，发送「继续」
+   这句话即可（harness 识别为恢复意图），不另设恢复按钮。 */
 export async function stopTurn(): Promise<void> {
   const s = store.get();
   if (!s.sid || s.stopping) return;
@@ -116,7 +132,7 @@ export async function stopTurn(): Promise<void> {
     } else {
       clearGate();
       store.set({ busy: false, stopping: false });
-      toast(wasIdle ? "已暂停生成：改稿、查阅照常进行，图片和视频不会生成" : r.note || "已暂停", "ok");
+      toast(wasIdle ? "已暂停生成：改稿、查阅照常进行，图片和视频不会生成；发送「继续」恢复" : r.note || "已暂停", "ok");
     }
     store.set({ paused: true }); // 停止即暂停：在途中断、待确认取消、空闲置暂停三种收尾都会进入暂停态
     refreshCtx();
@@ -125,8 +141,8 @@ export async function stopTurn(): Promise<void> {
   }
 }
 
-/* ---------- 暂停态：常驻暂停钮 + 输入框占位提示（不单设横幅） ---------- */
-/* 暂停态没有独立事件：按需向 /pending 对齐（会话加载、发言、停止、回合结束、闸口处理后） */
+/* ---------- 暂停态：只有输入框占位提示（不设恢复按钮，也不单设横幅） ---------- */
+/* 暂停 / 恢复的变化另有 pause_changed 事件即时对齐；这里按需向 /pending 对齐兜底（会话加载、发言、停止、回合结束、闸口处理后） */
 export async function refreshPause(): Promise<void> {
   const sid = store.get().sid;
   if (!sid) return;
@@ -138,18 +154,6 @@ export async function refreshPause(): Promise<void> {
   }
   if (store.get().sid === sid) store.set({ paused: !!p.paused });
 }
-/* 恢复：转为一句「继续」走正常对话流程——harness 识别为恢复意图并接着推进产线；不动输入框里正在写的草稿 */
-export function resumeGeneration(): void {
-  const s = store.get();
-  if (s.gateTurnId != null) {
-    toast("请先处理上方的确认事项：确认后会继续推进", "err");
-    return;
-  }
-  if (!s.sid) return;
-  store.set({ paused: false }); // 乐观解除：恢复意图在回合启动时生效，按钮先回到运行形态；随后仍以 /pending 对齐为准
-  void sendMessage("继续");
-}
-
 /* ---------- 上下文用量指示 + 手动压缩 ---------- */
 export async function refreshCtx(): Promise<void> {
   const sid = store.get().sid;

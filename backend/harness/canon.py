@@ -39,7 +39,7 @@ def record_decision(db, project, text: str, source: str = "user"):
 
 
 # 序章·基础设定：标签行 ↔ 结构化字段。与前端 PROLOGUE_LABELS / prologueSerialize / prologueParse
-# 同口径（web/app.js），改一处须同步另一处。
+# 同口径（frontend/src/storyModel.ts），改一处须同步另一处。
 PROLOGUE_LABELS = (("一句话故事", "logline"), ("风格", "style"), ("声音", "audio_plan"),
                    ("总时长", "total_duration"), ("画幅", "aspect"))
 

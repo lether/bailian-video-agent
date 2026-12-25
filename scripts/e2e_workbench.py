@@ -7,6 +7,7 @@
 """
 import json
 import os
+import re
 import socket
 import time
 import urllib.error
@@ -137,8 +138,11 @@ def run_direct():
 def check_frontend_and_sse():
     with urllib.request.urlopen(BASE + "/", timeout=10) as r:
         html = r.read().decode()
-    assert "片语" in html and "v-timeline" in html, "工作台首页缺失"
-    with urllib.request.urlopen(BASE + "/app.js", timeout=10) as r:
+    # 工作台由 React 客户端渲染：入口页只有标题、根节点与入口脚本，视图随脚本挂载
+    assert "片语" in html and 'id="root"' in html, "工作台首页缺失（或前端尚未构建）"
+    entry = re.search(r'<script[^>]+src="([^"]+)"', html)
+    assert entry, "工作台首页缺少入口脚本"
+    with urllib.request.urlopen(BASE + entry.group(1), timeout=10) as r:
         assert r.status == 200
     # SSE 通道可达（headers 正确；无事件时读超时属正常）
     pid = req("GET", "/api/projects")[0]["project_id"]

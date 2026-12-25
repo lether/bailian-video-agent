@@ -1935,18 +1935,9 @@ def ui_compose_preview_file(plan_id: str):
     return FileResponse(path, media_type="video/mp4", headers={"Cache-Control": "no-store"})
 
 
-# ---------- 前端静态托管（零构建，放在所有 API 路由之后） ----------
-_WEB_DIR = config.ROOT / "web"
+# ---------- 前端静态托管（React 构建产物 frontend/dist，放在所有 API 路由之后） ----------
+_WEB_DIR = config.ROOT / "frontend" / "dist"
 if _WEB_DIR.exists():
-    @app.get("/", include_in_schema=False)
-    def index():
-        # css/js 注入 mtime 版本号：前端改动后浏览器自动拉新，无需手动强刷
-        html = (_WEB_DIR / "index.html").read_text(encoding="utf-8")
-        for name in ("style.css", "app.js"):
-            v = int((_WEB_DIR / name).stat().st_mtime)
-            html = html.replace(f'/{name}"', f'/{name}?v={v}"')
-        return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
-
     _CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
             "img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; "
             "font-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'")
@@ -1955,13 +1946,27 @@ if _WEB_DIR.exists():
     async def _no_cache_frontend(request, call_next):
         resp = await call_next(request)
         p = request.url.path
+        # 入口页与脚本、样式每次都向服务端确认：重新构建后浏览器即拿到新文件
         if p == "/" or p.endswith((".html", ".js", ".css")):
             resp.headers["Cache-Control"] = "no-cache"
-        # 安全响应头：页面启用 CSP（前端无内联脚本与外链资源，样式内联是现有写法故放行）；
+        # 安全响应头：页面启用 CSP（构建产物无内联脚本与外链资源，行内样式是现有写法故放行）；
         # 全部响应禁止 MIME 嗅探（素材接口按扩展名返回，防被当脚本执行）
         resp.headers["X-Content-Type-Options"] = "nosniff"
         if p == "/" or p.endswith(".html"):
             resp.headers["Content-Security-Policy"] = _CSP
         return resp
 
+    # 资源文件名带内容哈希，入口页由 StaticFiles 直接返回（html=True）
     app.mount("/", StaticFiles(directory=str(_WEB_DIR), html=True), name="web")
+else:
+    @app.get("/", include_in_schema=False)
+    def _frontend_not_built():
+        return HTMLResponse(
+            "<!doctype html><html lang='zh-CN'><meta charset='utf-8'>"
+            "<title>片语 · 前端尚未构建</title>"
+            "<body style='font-family: sans-serif; padding: 48px'>"
+            "<h1>片语工作台尚未构建</h1>"
+            "<p>请在 frontend 目录执行 <code>npm install &amp;&amp; npm run build</code>，"
+            "生成 frontend/dist 后重启服务。</p></body></html>",
+            headers={"Cache-Control": "no-cache"},
+        )

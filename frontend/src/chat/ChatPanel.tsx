@@ -1,0 +1,248 @@
+/* 右栏：与 harness 对话。会话头（新对话 / 切换会话）+ 消息区 + 待发送队列栏 + 输入区（附件、上下文用量、Skills、暂停、发送）。
+   消息区的滚动：新条目上屏始终贴底；同一条目的更新（流式输出、轨迹追加、等待指示）只在用户没有往上翻时跟随 */
+import { useEffect, useLayoutEffect, useRef, useState, type ChangeEvent, type MouseEvent } from "react";
+import { ChatItems } from "./ChatItems";
+import { QueueTray } from "./QueueTray";
+import { INPUT_PLACEHOLDER, compactCtx, refreshCtx, sendMessage, togglePause } from "../send";
+import { store } from "../state";
+import { useStore } from "../store";
+import { AutoTextarea } from "../ui/AutoTextarea";
+import { copyText } from "../util";
+import { waitText, waitWatchdog } from "../wait";
+import { newSession, switchSession } from "../project";
+import { openSkills } from "../skills";
+
+export const PAUSED_PLACEHOLDER = "生成已暂停：改稿、查阅照常进行；点 ▶ 或发送「继续」恢复后才会生成图片和视频";
+
+export function ChatPanel() {
+  const bodyRef = useRef<HTMLDivElement | null>(null);
+  const stick = useRef(true); // 消息区是否贴着底部（贴底时流式更新才跟随滚动）
+  const lastLen = useRef(0);
+  const attachRef = useRef<HTMLInputElement | null>(null);
+  const sessions = useStore(store, (s) => s.sessions);
+  const sid = useStore(store, (s) => s.sid);
+  const chat = useStore(store, (s) => s.chat);
+  const draft = useStore(store, (s) => s.draft);
+  const attachments = useStore(store, (s) => s.attachments);
+  const paused = useStore(store, (s) => s.paused);
+  const stopping = useStore(store, (s) => s.stopping);
+  const busy = useStore(store, (s) => s.busy);
+  const hasGate = useStore(store, (s) => s.gateTurnId != null);
+  const ctx = useStore(store, (s) => s.ctx);
+  const ctxPop = useStore(store, (s) => s.ctxPop);
+  const ctxPending = useStore(store, (s) => s.ctxCompactPending);
+
+  const scrollToBottom = () => {
+    const el = bodyRef.current;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+  };
+  useLayoutEffect(() => {
+    const el = bodyRef.current;
+    if (!el) return;
+    const grew = chat.length !== lastLen.current;
+    lastLen.current = chat.length;
+    if (grew) stick.current = true; // 新消息上屏：贴底
+    if (grew || stick.current) el.scrollTop = el.scrollHeight;
+  }, [chat]);
+
+  // 点击上下文面板外关闭
+  useEffect(() => {
+    if (!ctxPop) return;
+    const on = (e: globalThis.MouseEvent) => {
+      const t = e.target as HTMLElement;
+      if (!t.closest("#ctx-pop") && !t.closest("#ctx-pill")) store.set({ ctxPop: false });
+    };
+    document.addEventListener("click", on);
+    return () => document.removeEventListener("click", on);
+  }, [ctxPop]);
+
+  const onBodyClick = (e: MouseEvent<HTMLDivElement>) => {
+    const cb = (e.target as HTMLElement).closest(".cb-copy");
+    if (!cb) return;
+    const code = cb.closest(".codeblock")?.querySelector("code");
+    if (code) void copyText(code.textContent || "");
+  };
+  const onAttach = (e: ChangeEvent<HTMLInputElement>) => {
+    // 追加而非覆盖：多次选择文件不丢已选附件
+    const files = Array.from(e.target.files || []);
+    if (files.length) store.set({ attachments: [...store.get().attachments, ...files] });
+    e.target.value = "";
+  };
+
+  const pausedNow = paused && !stopping;
+  const active = !pausedNow && !stopping && (busy || hasGate);
+  const pauseTitle = stopping
+    ? "暂停中：正在中断当前生成"
+    : pausedNow
+      ? "恢复生成：解除暂停并继续推进产线（等同发送「继续」）"
+      : active
+        ? "暂停生成：即时中断当前生成并进入暂停态；在途任务继续归档"
+        : "暂停生成：进入暂停态后改稿、查阅照常进行，图片和视频不会生成";
+  const est = ctx ? ctx.est_tokens : 0;
+  const limit = ctx ? ctx.limit : 0;
+  const pct = ctx ? Math.min(100, Math.round((est / Math.max(1, limit)) * 100)) : 0;
+  const compactRunning = ctxPending || !!(ctx && ctx.status === "running");
+
+  return (
+    <div className="panel chat">
+      <div className="chat-head">
+        <span className="spacer" />
+        <button type="button" className="newchat" id="btn-new-session" onClick={() => void newSession()}>
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+            <rect x="3" y="4" width="18" height="16" rx="2" />
+            <path d="M12 9v6M9 12h6" />
+          </svg>
+          新对话
+        </button>
+        <select
+          id="session-select"
+          className="session-select"
+          title="切换会话"
+          value={sid || ""}
+          onChange={(e) => void switchSession(e.target.value)}
+        >
+          {sessions.map((s: any) => (
+            <option key={s.session_id} value={s.session_id}>
+              {s.title}
+            </option>
+          ))}
+        </select>
+      </div>
+      <div
+        className="chat-body"
+        id="chat-body"
+        ref={bodyRef}
+        onClick={onBodyClick}
+        onScroll={(e) => {
+          stick.current = e.currentTarget.scrollHeight - e.currentTarget.scrollTop - e.currentTarget.clientHeight < 160;
+        }}
+      >
+        <ChatItems items={chat} />
+        <WaitLine stick={stick} scroll={scrollToBottom} />
+      </div>
+      <QueueTray />
+      <div className="chat-input">
+        <AutoTextarea
+          id="input"
+          rows={1}
+          title="Enter 发送 · Shift+Enter 换行"
+          placeholder={paused ? PAUSED_PLACEHOLDER : INPUT_PLACEHOLDER}
+          value={draft}
+          onChange={(e) => store.set({ draft: e.target.value })}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+              e.preventDefault();
+              void sendMessage();
+            }
+          }}
+        />
+        <div className="ci-foot">
+          <label className="attach" title="上传附件">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+              <path d="m21 12-8.5 8.5a5 5 0 0 1-7-7L14 5a3.5 3.5 0 0 1 5 5l-8.5 8.5a2 2 0 0 1-3-3L16 7" />
+            </svg>
+            <input type="file" id="attach-input" multiple hidden ref={attachRef} onChange={onAttach} />
+          </label>
+          <span id="attach-list" className="attach-list">
+            {attachments.map((f, i) => (
+              <span key={i + ":" + f.name}>📎 {f.name}</span>
+            ))}
+          </span>
+          <button
+            type="button"
+            className={"ctx-pill" + (pct >= 90 ? " danger" : pct >= 70 ? " warn" : "")}
+            id="ctx-pill"
+            title={ctx ? `上下文约 ${est} / ${limit} tokens（${pct}%），点击查看与压缩` : "上下文用量：点击查看与压缩"}
+            onClick={(e) => {
+              e.stopPropagation();
+              store.set({ ctxPop: !ctxPop });
+              void refreshCtx();
+            }}
+          >
+            <span className="ctx-bar">
+              <i id="ctx-fill" style={{ width: pct + "%" }} />
+            </span>
+            <span id="ctx-text">{ctx ? `${(est / 1000).toFixed(1)}k` : "–"}</span>
+          </button>
+          <button type="button" className="headbtn" id="btn-skills" title="Skills 工艺库：内置工艺 + 自定义上传/启停" onClick={() => void openSkills()}>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+              <path d="M12 2 2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5" />
+            </svg>
+            Skills
+          </button>
+          <span className="spacer" />
+          <button
+            type="button"
+            className={"pausebtn" + (active ? " on" : "") + (pausedNow ? " paused" : "")}
+            id="btn-pause"
+            title={pauseTitle}
+            disabled={!sid || stopping}
+            onClick={togglePause}
+          >
+            {stopping ? "…" : pausedNow ? "▶" : "⏸"}
+          </button>
+          <button type="button" className="send" id="btn-send" title={busy ? "排队：当前回复结束后按顺序发送" : "发送"} onClick={() => void sendMessage()}>
+            ↵
+          </button>
+        </div>
+        <div className={"ctx-pop" + (ctxPop ? "" : " hidden")} id="ctx-pop">
+          <div className="cp-detail" id="ctx-detail">
+            {ctx && (
+              <>
+                {`估算 `}
+                <b>{ctx.est_tokens}</b>
+                {` / ${ctx.limit} tokens（${pct}%）`}
+                <br />
+                {`在场 ${ctx.active ?? ctx.messages} 条 · 已压缩 ${ctx.compressed || 0} 条 → 摘要 ${ctx.summary_chars} 字`}
+                <br />
+                {`会话累计 ${ctx.tokens_used} tokens · 缓存命中 ${ctx.cached_tokens || 0}/${ctx.input_tokens || 0}`}
+                {ctx.input_tokens ? `（${Math.round((ctx.cached_tokens / ctx.input_tokens) * 100)}%）` : ""}
+                <br />
+                <span style={{ color: "var(--dim)" }}>重传历史是无状态 API 的必需；命中平台缓存的部分按折扣计费，压缩后旧历史不再重传</span>
+              </>
+            )}
+          </div>
+          <details className="cp-sum">
+            <summary>压缩摘要（窗口外旧消息的结构化记忆）</summary>
+            <div id="ctx-summary">{ctx ? ctx.summary || "（暂无摘要：超阈值自动或手动压缩后生成）" : ""}</div>
+          </details>
+          <div className="cp-actions">
+            <button
+              type="button"
+              className="gbtn pri"
+              id="btn-compact"
+              disabled={compactRunning}
+              title={ctx && ctx.status === "running" ? "回合运行中：步边界会自动压缩，手动压缩请先停止" : ""}
+              onClick={() => void compactCtx()}
+            >
+              ⇲ 压缩上下文
+            </button>
+            <span className="cp-hint">旧消息压成五节摘要，全文在消息库可恢复；运行中由步边界自动压缩</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* 等待指示（消息区末尾那一行）+ 状态看门狗：每秒按当前状态算一次文案；
+   模型动笔前长时间没有输出时如实说明后台在做什么；长时间没有任何事件时与后端对账（见 wait.ts） */
+function WaitLine({ stick, scroll }: { stick: { current: boolean }; scroll: () => void }) {
+  const [, setTick] = useState(0);
+  const last = useRef("");
+  useEffect(() => {
+    const t = window.setInterval(() => {
+      setTick((x) => x + 1);
+      waitWatchdog();
+    }, 1000);
+    return () => window.clearInterval(t);
+  }, []);
+  const text = waitText();
+  useLayoutEffect(() => {
+    if (text === last.current) return;
+    last.current = text;
+    if (text && stick.current) scroll(); // 贴着底部看才跟随滚动
+  }, [text]);
+  return <div id="wait-line" className={"wait-line" + (text ? "" : " hidden")}>{text}</div>;
+}

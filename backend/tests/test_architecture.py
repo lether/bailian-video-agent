@@ -924,3 +924,31 @@ def test_content_filter_finish_reason_raises():
         assert ei.value.code == errors.CONTENT_BLOCKED and not ei.value.retryable
     for fr in (None, "stop", "length", "tool_calls"):
         llm._check_finish_reason(fr)   # 不抛错
+
+
+# ---- 前端托管（React 构建产物 frontend/dist）----
+
+async def test_frontend_entry_or_build_hint(db, session, project):
+    """已构建：首页是工作台入口页（根节点 + 入口脚本），带安全响应头，入口资源可取；
+    未构建：首页给出构建提示而不是 404。托管分支在导入时按 dist 是否存在决定，这里按实际分支核对。"""
+    import re
+
+    from fastapi.testclient import TestClient
+
+    from backend import app as app_module
+
+    client = TestClient(app_module.app)
+    r = client.get("/")
+    assert r.status_code == 200, r.text
+    if hasattr(app_module, "_frontend_not_built"):             # 导入时 frontend/dist 不存在
+        assert "前端尚未构建" in r.text and "npm run build" in r.text
+        return
+    assert "片语" in r.text and 'id="root"' in r.text          # 页面结构由 React 挂载
+    assert r.headers["cache-control"] == "no-cache"
+    assert "script-src 'self'" in r.headers["content-security-policy"]
+    assert r.headers["x-content-type-options"] == "nosniff"
+    entries = re.findall(r'(?:src|href)="(/assets/[^"]+)"', r.text)
+    assert entries, r.text
+    for path in entries:
+        res = client.get(path)
+        assert res.status_code == 200, path

@@ -50,10 +50,10 @@
 │  Provider 层：百炼 LLM(OpenAI兼容) / DashScope 异步视频 / 图像    │
 │  临时上传(oss://) · 统一异步任务协议                          │
 └────────────────────────────────────────────────────────────────┘
-         FastAPI REST + SSE  ←→  Web 前端（零构建）/ CLI
+         FastAPI REST + SSE  ←→  Web 前端（React）/ CLI
 ```
 
-**技术栈**：Python · FastAPI · SQLAlchemy 2.x (SQLite WAL) · httpx · asyncio · ffmpeg (imageio-ffmpeg) · 原生 JS 前端。自研 Loop，不依赖 LangChain。
+**技术栈**：Python · FastAPI · SQLAlchemy 2.x (SQLite WAL) · httpx · asyncio · ffmpeg (imageio-ffmpeg) · React + TypeScript 前端（Vite 构建）。自研 Loop，不依赖 LangChain。
 
 ## 🎬 长视频阶段产线
 
@@ -92,12 +92,15 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 
+# 构建工作台前端（需要 Node.js 20.19+ 或 22.12+；产物 frontend/dist 由后端托管，改了前端要重新构建）
+cd frontend && npm install && npm run build && cd ..
+
 # 配置 API Key 与业务空间 ID（必填）后启动服务
 cp .env.example .env   # 填入 DASHSCOPE_API_KEY=sk-xxx 与 BV_WORKSPACE_ID（百炼控制台获取；HappyWan 只认业务空间专属域名）
 python -m uvicorn backend.app:app --port 8000
 ```
 
-打开 **http://127.0.0.1:8000** 即可使用 Web 创作台。
+打开 **http://127.0.0.1:8000** 即可使用 Web 创作台。工作台页面来自 `frontend/dist`：首次部署、以及每次改动前端源码后，都要先在 `frontend` 目录执行 `npm run build`，否则首页会提示「前端尚未构建」。
 
 ### 体验流程
 
@@ -131,6 +134,8 @@ docker compose up -d   # 数据持久化在 ./data
 ```bash
 pip install -r requirements-dev.txt
 python -m pytest -v
+
+cd frontend && npm install && npm test   # 工作台前端单测（vitest）；只做类型检查用 npm run typecheck
 ```
 
 261 个单测全部离线运行（假 Provider，不调用真实接口、零计费），覆盖关键承诺：任务全生命周期、崩溃恢复不重复扣费、限流退避、内容审核终态、幂等拦截、预算闸门挂起、分镜确认闸口、改稿保留未改动镜头产物、schema 类型校验、合成闸门、生成前素材审查、审查不触发生成、单步单调用、进度档案、token 监控、子代理上下文隔离；长视频一致性：身份锁注入/锚点绑定、首尾帧咬合与级联保护、换产物作废旧检查结论、批量候选幂等、叠化合成、接缝核查；阶段产线：跳阶段硬闸门/直接模式豁免、分镜提示词一次写成（指令式写法与时长核算算式拦截、分批续写）、剪辑计划校验、compose v2 计划透传、阶段推导、剧本扩写（append 旧拍/manifest 逐字保留）、synopsis 直达闸门（确认不绕过）、ffmpeg concat_plan 真实集成（trim+逐缝转场+J-cut 时长/音轨断言）；架构对标优化：稳定前缀/尾部状态注入、滞回窗口、可恢复截断、自动唤醒守护与上限、工具生命周期钩子；Supervisor-Worker：一次性上下文/canon 逐字注入与截断保护、工具面隔离、挂起信封穿透与双重闸口断点重入、暂停让位、计费归属、只读并行扇出与计费硬拦截、编剧故事/剧本草稿自检修订轮；加固回归：回合异常收尾、生成失败后镜头复位、调度瞬时异常重试、改稿后下游工件过期标记、落库前质量校验、接缝分批核查、本地访问保护与上传限量、花费对账、暂停态持久化。
@@ -153,7 +158,8 @@ python -m pytest -v
 │   ├── app.py               FastAPI REST + SSE + 前端托管
 │   ├── cli.py               命令行对话入口
 │   └── tests/               单测
-└── web/                     零构建前端（对话流/故事/剧本/分镜提示词/素材/时间线/账本/Trace）
+└── frontend/                 React + TypeScript 工作台（对话流/故事/剧本/分镜提示词/素材/时间线/账本/Trace）
+    └── dist/                 构建产物（npm run build；由后端托管，不入库）
 ```
 
 ## 🗺️ 路线图

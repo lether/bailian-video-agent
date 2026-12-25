@@ -66,6 +66,7 @@ _MIGRATIONS = [
     ("sessions", "paused", "INTEGER DEFAULT 0"),
     ("projects", "voices_json", "TEXT DEFAULT '{}'"),
     ("projects", "spec_json", "TEXT DEFAULT '{}'"),
+    ("queued_messages", "sort", "INTEGER DEFAULT 0"),
 ]
 
 

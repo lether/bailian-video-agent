@@ -103,6 +103,7 @@ async def test_subagent_isolated_context(db, session, monkeypatch):
     async def fake_chat(messages, **kw):
         seen["messages"] = messages
         seen["tools"] = [t["function"]["name"] for t in kw.get("tools") or []]
+        seen["thinking"] = kw.get("thinking")
         return {"text": "核查结论：全部通过", "tool_calls": [], "usage": {}}
 
     monkeypatch.setattr(llm, "chat", fake_chat)
@@ -118,3 +119,4 @@ async def test_subagent_isolated_context(db, session, monkeypatch):
     assert "generate_video" not in seen["tools"]
     assert "compose_video" not in seen["tools"]
     assert "review_video" in seen["tools"]
+    assert seen["thinking"] is not True  # 深度思考：子代理不开启（未显式开启，llm.chat 缺省关闭）

@@ -47,21 +47,26 @@ def queue_interrupt(session_id: str, text: str):
     _interrupts.setdefault(session_id, []).append(text)
 
 
+def _queue_rows(db, session_id: str) -> list[QueuedMessage]:
+    """本会话排队中的发言，按发送顺序：先比 sort（拖动可调），同值按入队先后。"""
+    return db.scalars(select(QueuedMessage).where(QueuedMessage.session_id == session_id)
+                      .order_by(QueuedMessage.sort, QueuedMessage.id)).all()
+
+
 def queue_snapshot(db, session_id: str) -> list[dict]:
-    """当前排队中的发言（按入队顺序），供接口与 SSE 事件投影到界面。"""
-    rows = db.scalars(select(QueuedMessage).where(QueuedMessage.session_id == session_id)
-                      .order_by(QueuedMessage.id)).all()
-    return [{"id": r.id, "text": r.text, "position": i + 1} for i, r in enumerate(rows)]
+    """当前排队中的发言（按发送顺序），供接口与 SSE 事件投影到界面。"""
+    return [{"id": r.id, "text": r.text, "position": i + 1} for i, r in enumerate(_queue_rows(db, session_id))]
 
 
 def enqueue(db, session_id: str, text: str) -> dict:
-    """运行中的普通发言排队：落库（服务重启不丢），当前回合结束后按入队顺序逐条作为新回合发送。
+    """运行中的普通发言排队：落库（服务重启不丢），当前回合结束后按队列顺序逐条作为新回合发送。
     返回本条在队列中的信息（id 与位置）。"""
-    db.add(QueuedMessage(session_id=session_id, text=text))
+    row = QueuedMessage(session_id=session_id, text=text, sort=len(_queue_rows(db, session_id)))
+    db.add(row)
     db.flush()
     items = queue_snapshot(db, session_id)
     events.emit(db, session_id, "queue_changed", {"queued": items})
-    return items[-1]
+    return next(it for it in items if it["id"] == row.id)
 
 
 def cancel_queued(db, session_id: str, queue_id: int) -> bool:
@@ -75,9 +80,51 @@ def cancel_queued(db, session_id: str, queue_id: int) -> bool:
     return True
 
 
-def _save_message(db, session_id: str, role: str, content: dict):
-    db.add(Message(session_id=session_id, role=role, content_json=jdump(content)))
+def update_queued(db, session_id: str, queue_id: int, text: str) -> bool:
+    """编辑一条排队中的发言（只改文字，位置不变）。"""
+    row = db.get(QueuedMessage, queue_id)
+    if row is None or row.session_id != session_id:
+        return False
+    row.text = text
+    events.emit(db, session_id, "queue_changed", {"queued": queue_snapshot(db, session_id)})
+    return True
+
+
+def reorder_queue(db, session_id: str, order: list[int]) -> bool:
+    """拖动调整发送顺序：order 是本会话全部排队发言的新顺序，编号必须恰好覆盖队列（不多不少不重复）。"""
+    rows = _queue_rows(db, session_id)
+    by_id = {r.id: r for r in rows}
+    if len(order) != len(by_id) or sorted(order) != sorted(by_id):
+        return False
+    for i, qid in enumerate(order):
+        by_id[qid].sort = i
+    events.emit(db, session_id, "queue_changed", {"queued": queue_snapshot(db, session_id)})
+    return True
+
+
+def interject_queued(db, session_id: str, queue_id: int) -> dict | None:
+    """插话：把一条排队中的发言立即发出——移出队列、落进消息历史（事件让界面撤下队列行并上屏气泡）。
+    怎么送达由调用方决定（见 app.send_queued）：有回合在跑→步边界优先响应；否则直接起新回合。"""
+    row = db.get(QueuedMessage, queue_id)
+    if row is None or row.session_id != session_id:
+        return None
+    item = {"id": row.id, "text": row.text}
+    db.delete(row)
     db.flush()
+    item["message_id"] = _save_message(db, session_id, "user", {"text": item["text"]}).id
+    # via=queue：这条由队列发出，聊天记录里还没有它，界面收到事件才上屏（本页直接发送的发言在发送时已上屏，
+    # 事件不带 via）；id=消息编号：事件与发送回执谁先到，同一条发言都只上屏一次（drain_queue、app 的指令送达同此）
+    events.emit(db, session_id, "user_message",
+                {"text": item["text"], "system_event": False, "via": "queue", "id": item["message_id"]})
+    events.emit(db, session_id, "queue_changed", {"queued": queue_snapshot(db, session_id), "sent": item["id"]})
+    return item
+
+
+def _save_message(db, session_id: str, role: str, content: dict) -> Message:
+    m = Message(session_id=session_id, role=role, content_json=jdump(content))
+    db.add(m)
+    db.flush()
+    return m   # 已落库的消息（编号已生成）：需要时把编号写进事件或接口回执
 
 
 def is_live(session_id: str) -> bool:
@@ -227,8 +274,9 @@ async def run_turn(db, session_id: str, user_text: str, system_event: bool = Fal
             content = {"text": user_text}
             if system_event:
                 content["system_event"] = True
-            _save_message(db, session_id, "user", content)
-            events.emit(db, session_id, "user_message", {"text": user_text, "system_event": system_event})
+            m = _save_message(db, session_id, "user", content)
+            events.emit(db, session_id, "user_message",
+                        {"text": user_text, "system_event": system_event, "id": m.id})
             if not system_event:
                 queue_interrupt(session_id, user_text)
                 guardrails.sync_session_paused(session)  # 插话中的暂停/恢复意图同步落库
@@ -254,8 +302,9 @@ async def run_turn(db, session_id: str, user_text: str, system_event: bool = Fal
             content = {"text": user_text}
             if system_event:
                 content["system_event"] = True
-            _save_message(db, session_id, "user", content)
-            events.emit(db, session_id, "user_message", {"text": user_text, "system_event": system_event})
+            m = _save_message(db, session_id, "user", content)
+            events.emit(db, session_id, "user_message",
+                        {"text": user_text, "system_event": system_event, "id": m.id})
         db.commit()  # 进入长 LLM await（压缩/推理）前释放写事务：pre_saved 路径无 emit，需显式提交
         await context.maybe_compress(db, session)
         messages = context.build(db, session, project)
@@ -270,7 +319,8 @@ async def run_turn(db, session_id: str, user_text: str, system_event: bool = Fal
         _live.discard(session_id)
     await _drain_follow_up(db, session_id)
     if outcome.get("ended") and session_id not in _live:
-        await drain_queue(db, session_id)
+        if not await drain_queue(db, session_id):
+            await _answer_late_interrupt(db, session_id)  # 队列已空：看有没有赶在收尾空档到达、没人消费的插话
 
 
 async def _drain_follow_up(db, session_id: str):
@@ -292,16 +342,36 @@ async def drain_queue(db, session_id: str) -> bool:
     if (session is None or session.status != "idle" or session.paused
             or guardrails.is_paused(session_id)):
         return False
-    row = db.scalars(select(QueuedMessage).where(QueuedMessage.session_id == session_id)
-                     .order_by(QueuedMessage.id)).first()
-    if row is None:
+    rows = _queue_rows(db, session_id)
+    if not rows:
         return False
+    row = rows[0]
     db.delete(row)
-    _save_message(db, session_id, "user", {"text": row.text})
-    events.emit(db, session_id, "user_message", {"text": row.text, "system_event": False})
+    mid = _save_message(db, session_id, "user", {"text": row.text}).id
+    # via=queue：这条由队列发出，界面收到事件才上屏；id=消息编号用于与发送回执去重（说明见 interject_queued）
+    events.emit(db, session_id, "user_message",
+                {"text": row.text, "system_event": False, "via": "queue", "id": mid})
     events.emit(db, session_id, "queue_changed", {"queued": queue_snapshot(db, session_id), "sent": row.id})
     await run_turn(db, session_id, row.text, pre_saved=True)
     return True
+
+
+async def _answer_late_interrupt(db, session_id: str):
+    """插话恰好落在回合收尾的空档（步边界已过，运行中的回合来不及消费）：会话空闲且未暂停时
+    补起一个回合响应，不让这条发言石沉大海（消息已在历史里）。系统事件与暂停中的会话不补——
+    暂停类插话的意图已经生效，停止后也不自动续跑。"""
+    if session_id in _live:
+        return
+    session = db.get(Session, session_id)
+    if (session is None or session.status != "idle" or session.paused
+            or guardrails.is_paused(session_id) or guardrails.stop_requested(session_id)):
+        return
+    pending = _interrupts.get(session_id) or []
+    late = next((t for t in reversed(pending) if not t.startswith("[系统事件] ")), None)
+    if late is None:
+        return
+    _interrupts[session_id] = [t for t in pending if t.startswith("[系统事件] ")]
+    await run_turn(db, session_id, late, pre_saved=True)
 
 
 def schedule_auto_wake(session_id: str, text: str):
@@ -413,7 +483,8 @@ async def resume(db, session_id: str, approved: bool):
         _live.discard(session_id)
     await _drain_follow_up(db, session_id)
     if outcome.get("ended") and session_id not in _live:
-        await drain_queue(db, session_id)
+        if not await drain_queue(db, session_id):
+            await _answer_late_interrupt(db, session_id)  # 队列已空：看有没有赶在收尾空档到达、没人消费的插话
 
 
 async def _resume_pending(db, session, project, pending: dict, approved: bool, partial: list[str],
@@ -526,8 +597,10 @@ async def _continue(db, session, project, messages: list[dict], partial: list[st
         schemas = registry.openai_schemas(names)
         try:
             # 模型挂起不吐字时停止也能即时中断（巡检取消请求），见 guardrails.chat_guarded
+            # Supervisor 开启深度思考（全站只有 Supervisor 与审查官开启，其余模型调用见 llm.chat 缺省关闭）
             resp = await guardrails.chat_guarded(
-                session.id, llm.chat(messages, tools=schemas, on_token=on_token, on_reasoning=on_reasoning))
+                session.id, llm.chat(messages, tools=schemas, on_token=on_token, on_reasoning=on_reasoning,
+                                     thinking=True))
         except TurnStopped:
             finalize_stop()
             return

@@ -1,5 +1,5 @@
-"""对话消息队列：Agent 回复期间再发的发言排队，回合结束后按入队顺序逐条作为新回合发送；可撤回；
-暂停/继续指令不排队、即时送达；停止、出错、闸口挂起时队列原地保留。"""
+"""对话消息队列：Agent 回复期间再发的发言排队，回合结束后按入队顺序逐条作为新回合发送；可撤回、编辑、拖动排序、
+插话（立即发出）；暂停/继续指令不排队、即时送达；停止、出错、闸口挂起时队列原地保留。"""
 from __future__ import annotations
 
 import asyncio
@@ -10,7 +10,7 @@ from sqlalchemy import select
 
 from backend import app as app_module
 from backend.db import session_scope
-from backend.harness import guardrails, loop
+from backend.harness import guardrails, loop, progress
 from backend.harness.guardrails import ConfirmationRequired
 from backend.models import Event, Message, QueuedMessage, Session, jload
 from backend.providers import llm
@@ -34,7 +34,7 @@ def _user_texts(db, session_id: str) -> list[str]:
 def _queue_texts(db, session_id: str) -> list[str]:
     return [q.text for q in db.scalars(
         select(QueuedMessage).where(QueuedMessage.session_id == session_id)
-        .order_by(QueuedMessage.id)).all()]
+        .order_by(QueuedMessage.sort, QueuedMessage.id)).all()]
 
 
 def _has(messages, text: str) -> bool:
@@ -121,6 +121,14 @@ async def test_queue_sends_in_order_after_turn(db, project, session, monkeypatch
         select(Event).where(Event.session_id == session.id, Event.type == "queue_changed")
         .order_by(Event.id)).all()]
     assert [s for s in sent if s is not None] == ids        # 先发第二条，再发第三条
+    db.expire_all()
+    payloads = [jload(e.payload_json) for e in db.scalars(select(Event).where(
+        Event.session_id == session.id, Event.type == "user_message").order_by(Event.id)).all()
+        if not jload(e.payload_json).get("system_event")]
+    mids = [m.id for m in db.scalars(select(Message).where(
+        Message.session_id == session.id, Message.role == "user").order_by(Message.id)).all()]
+    # 直接发送的不带 via（发送时界面已上屏）；队列发出的带 via=queue（界面收到事件才上屏）；id 与落库的消息一一对应
+    assert [(p.get("via"), p.get("id")) for p in payloads] == [(None, mids[0]), ("queue", mids[1]), ("queue", mids[2])]
 
 
 async def test_idle_message_starts_turn_even_with_queue(db, project, session, monkeypatch):
@@ -279,6 +287,213 @@ async def test_queue_kept_while_gate_pending(db, project, session, monkeypatch):
     assert _has(seen[2], "第二句")
     assert _user_texts(db, session.id) == ["第一句", "第二句"]
     assert session.status == "idle" and not _queue_texts(db, session.id)
+
+
+# ---- 编辑 / 拖动排序 ----
+
+async def test_edit_queued_api(db, session, project):
+    """编辑排队中的发言：只改文字、位置不变；空内容 400；已撤回的、别的会话的 404。"""
+    session.status = "running"
+    db.commit()
+    loop._live.add(session.id)
+    client = TestClient(app_module.app)
+    q1 = client.post(f"/api/sessions/{session.id}/messages", data={"text": "甲"}).json()["queue_id"]
+    q2 = client.post(f"/api/sessions/{session.id}/messages", data={"text": "乙"}).json()["queue_id"]
+    r = client.patch(f"/api/sessions/{session.id}/queue/{q1}", json={"text": "  甲（改过）  "})
+    assert r.status_code == 200, r.text
+    assert r.json()["text"] == "甲（改过）"
+    assert client.patch(f"/api/sessions/{session.id}/queue/{q1}", json={"text": "   "}).status_code == 400
+    pending = client.get(f"/api/sessions/{session.id}/pending").json()["queue"]
+    assert [(q["id"], q["text"], q["position"]) for q in pending] == [(q1, "甲（改过）", 1), (q2, "乙", 2)]
+    db.expire_all()
+    snapshot = jload(db.scalars(select(Event).where(Event.session_id == session.id, Event.type == "queue_changed")
+                                 .order_by(Event.id.desc())).first().payload_json)
+    assert [q["text"] for q in snapshot["queued"]] == ["甲（改过）", "乙"]   # 界面随事件拿到改后的文字
+    other = Session(project_id=project.id, title="另一个会话")
+    db.add(other)
+    db.flush()
+    db.commit()
+    assert client.patch(f"/api/sessions/{other.id}/queue/{q2}", json={"text": "x"}).status_code == 404   # 跨会话改不了
+    assert client.delete(f"/api/sessions/{session.id}/queue/{q2}").status_code == 200
+    assert client.patch(f"/api/sessions/{session.id}/queue/{q2}", json={"text": "x"}).status_code == 404   # 已撤回
+    db.expire_all()
+    assert _queue_texts(db, session.id) == ["甲（改过）"]
+    assert not _user_texts(db, session.id)                  # 编辑不改变「发出前不进消息历史」
+
+
+async def test_reorder_queued_api(db, project, session, monkeypatch):
+    """拖动排序：order 必须恰好覆盖本会话的队列（否则 409、顺序不变）；之后按新顺序发送。"""
+    session.status = "running"
+    db.commit()
+    loop._live.add(session.id)
+    client = TestClient(app_module.app)
+    ids = [client.post(f"/api/sessions/{session.id}/messages", data={"text": t}).json()["queue_id"]
+           for t in ("第一件待办", "第二件待办", "第三件待办")]
+    r = client.put(f"/api/sessions/{session.id}/queue", json={"order": [ids[2], ids[0], ids[1]]})
+    assert r.status_code == 200, r.text
+    assert [(q["id"], q["position"]) for q in r.json()["queue"]] == [(ids[2], 1), (ids[0], 2), (ids[1], 3)]
+    assert client.put(f"/api/sessions/{session.id}/queue", json={"order": ids[:2]}).status_code == 409        # 少一个
+    assert client.put(f"/api/sessions/{session.id}/queue", json={"order": ids + [999999]}).status_code == 409  # 多一个
+    db.expire_all()
+    assert _queue_texts(db, session.id) == ["第三件待办", "第一件待办", "第二件待办"]   # 409 没有打乱顺序
+
+    # 回合结束（这里直接把会话置回空闲）后按新顺序逐条发送
+    loop._live.discard(session.id)
+    session.status = "idle"
+    db.commit()
+    seen = []
+
+    async def fake_chat(messages, **kw):
+        seen.append(messages)
+        return {"text": "好的", "tool_calls": [], "usage": {}}
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    assert await loop.drain_queue(db, session.id)
+    assert len(seen) == 3
+    assert _has(seen[0], "第三件待办") and not _has(seen[0], "第一件待办")   # 新顺序的第一条先发
+    db.expire_all()
+    assert _user_texts(db, session.id) == ["第三件待办", "第一件待办", "第二件待办"]
+    assert not _queue_texts(db, session.id)
+    assert session.status == "idle"
+
+
+# ---- 插话：排队中的发言立即发出 ----
+
+async def test_interject_into_running_turn(db, project, session, monkeypatch):
+    """运行中插话：这条移出队列、立即落进消息历史，当前回合下一步优先响应；队列里的其余发言照旧等回合结束。"""
+    seen = []
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def fake_chat(messages, **kw):
+        seen.append(messages)
+        if len(seen) == 1:
+            started.set()
+            await release.wait()                            # 第一步的模型调用挂在途中
+        return {"text": f"回复{len(seen)}", "tool_calls": [], "usage": {}}
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    task = asyncio.create_task(loop.run_turn(db, session.id, "第一句"))
+    await asyncio.wait_for(started.wait(), 5)
+    try:
+        q2 = (await app_module.post_message(session.id, "第二句", None))["queue_id"]
+        q3 = (await app_module.post_message(session.id, "第三句", None))["queue_id"]
+        r = app_module.send_queued(session.id, q2)
+        assert r["sent"] is True and r["interrupt"] is True
+    finally:
+        release.set()
+    await asyncio.wait_for(task, 10)
+
+    assert len(seen) == 3
+    assert not _has(seen[0], "第二句")                       # 正在执行的这一步不被打断
+    assert _has(seen[1], "第二句") and not _has(seen[1], "第三句")   # 下一步优先响应插话
+    assert _has(seen[2], "第三句")                           # 其余发言等回合结束后照常发送
+    db.expire_all()
+    assert _user_texts(db, session.id) == ["第一句", "第二句", "第三句"]
+    assert not _queue_texts(db, session.id)
+    mids = [m.id for m in db.scalars(select(Message).where(
+        Message.session_id == session.id, Message.role == "user").order_by(Message.id)).all()]
+    assert mids[1] == r["message_id"]                       # 回执带的消息编号 = 插话落库的那条
+    payloads = [jload(e.payload_json) for e in db.scalars(select(Event).where(
+        Event.session_id == session.id, Event.type == "user_message").order_by(Event.id)).all()
+        if not jload(e.payload_json).get("system_event")]
+    assert [(p.get("via"), p.get("id")) for p in payloads] == [(None, mids[0]), ("queue", mids[1]), ("queue", mids[2])]
+
+
+async def test_interject_when_idle_starts_turn(db, project, session, monkeypatch):
+    """没有回合在跑时插话：直接起新回合，这条只落库一次；队列里的其余发言等它结束。"""
+    loop.enqueue(db, session.id, "先排的")
+    target = loop.enqueue(db, session.id, "要插话的")
+    db.commit()
+    spawned = []
+    monkeypatch.setattr(app_module, "_spawn", lambda factory: spawned.append(factory))
+    seen = []
+
+    async def fake_chat(messages, **kw):
+        seen.append(messages)
+        return {"text": "好的", "tool_calls": [], "usage": {}}
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    r = app_module.send_queued(session.id, target["id"])
+    assert r["sent"] is True and r["interrupt"] is False and len(spawned) == 1
+    for factory in spawned:                                  # 执行接口投递的后台任务
+        with session_scope() as db2:
+            await factory(db2)
+    assert len(seen) == 2
+    assert _has(seen[0], "要插话的") and not _has(seen[0], "先排的")
+    assert _has(seen[1], "先排的")
+    db.expire_all()
+    assert _user_texts(db, session.id) == ["要插话的", "先排的"]
+    assert not _queue_texts(db, session.id)
+    assert session.status == "idle"
+
+
+async def test_interject_blocked(db, project, session):
+    """闸口挂起时不插话（409，队列保留）；别的会话的编号、不存在的编号都是 404。"""
+    q = loop.enqueue(db, session.id, "闸口期间排队的")
+    session.status = "awaiting_confirmation"
+    db.commit()
+    client = TestClient(app_module.app)
+    assert client.post(f"/api/sessions/{session.id}/queue/{q['id']}/send").status_code == 409
+    other = Session(project_id=project.id, title="另一个会话")
+    db.add(other)
+    db.flush()
+    db.commit()
+    assert client.post(f"/api/sessions/{other.id}/queue/{q['id']}/send").status_code == 404   # 跨会话插不了
+    assert client.post(f"/api/sessions/{other.id}/queue/999999/send").status_code == 404   # 不存在的编号
+    db.expire_all()
+    assert _queue_texts(db, session.id) == ["闸口期间排队的"]
+    assert not _user_texts(db, session.id)
+
+
+# ---- 插话赶在回合收尾的空档 ----
+
+async def _interject_in_finalizing_gap(db, project, session, monkeypatch, text):
+    """第一轮的模型已经说完、回复已落库、回合尚未注销（最后一步的步边界已过）时插话。
+    挂在收尾路径的 progress.update 调用点上模拟这一时刻。"""
+    q = loop.enqueue(db, session.id, text)
+    db.commit()
+    seen, fired = [], []
+
+    async def fake_chat(messages, **kw):
+        seen.append(messages)
+        return {"text": "好的", "tool_calls": [], "usage": {}}
+
+    real_update = progress.update
+
+    def update_in_gap(db_, project_, session_):
+        # 此时 message_done 已提交、回复已落库，本事务不持写锁：别的连接（接口）此刻写入不会被挡住
+        if not fired and len(seen) == 1 and session_.status == "idle":
+            fired.append(app_module.send_queued(session.id, q["id"]))
+        real_update(db_, project_, session_)
+
+    monkeypatch.setattr(progress, "update", update_in_gap)
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    await loop.run_turn(db, session.id, "第一句")
+    return seen, fired
+
+
+async def test_interrupt_in_finalizing_gap_is_answered(db, project, session, monkeypatch):
+    """插话恰好落在回合收尾的空档（运行中的回合来不及消费）：回合结束后补起一轮响应，这条发言不会石沉大海。"""
+    seen, fired = await _interject_in_finalizing_gap(db, project, session, monkeypatch, "插一句")
+    assert fired and fired[0]["interrupt"] is True          # 到达时回合仍在收尾：按运行中插话处理
+    assert len(seen) == 2                                   # 第一轮说完后补起一轮
+    assert _has(seen[1], "插一句")
+    db.expire_all()
+    assert _user_texts(db, session.id) == ["第一句", "插一句"]   # 插话只落库一次
+    assert not _queue_texts(db, session.id)
+    assert session.status == "idle" and not loop.is_live(session.id)
+    assert not loop._interrupts.get(session.id)             # 补起的回合已消费
+
+
+async def test_pause_interrupt_in_finalizing_gap_not_resumed(db, project, session, monkeypatch):
+    """同一空档里到达的若是暂停指令：意图已生效、会话进入暂停态，不补起回合（停止后不自动续跑）。"""
+    seen, fired = await _interject_in_finalizing_gap(db, project, session, monkeypatch, "先别生图")
+    assert fired and fired[0]["interrupt"] is True
+    assert len(seen) == 1
+    assert guardrails.is_paused(session.id)
+    db.expire_all()
+    assert _user_texts(db, session.id) == ["第一句", "先别生图"]
+    assert session.status == "idle"
 
 
 # ---- 服务重启：排队中的发言不丢 ----

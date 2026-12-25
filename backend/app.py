@@ -148,6 +148,14 @@ class ConfirmIn(BaseModel):
     approved: bool
 
 
+class QueueEditIn(BaseModel):
+    text: str
+
+
+class QueueOrderIn(BaseModel):
+    order: list[int]   # 本会话全部排队发言的新顺序（队列编号）
+
+
 class UiEditPlanIn(BaseModel):
     storyboard_id: Optional[str] = None
     # 片段键：int = 镜头 idx（画面取选片）；"a:<asset_id>" = 素材片段（上传/生成的任意视频，不绑定镜头）。
@@ -410,12 +418,15 @@ async def post_message(sid: str, text: str = Form(""), files: Optional[list[Uplo
             # 残留的 running（无存活回合）不在此列：照常起回合，不让发言排进无人消费的队列
             if guardrails.user_intent(user_text) in ("pause", "resume"):
                 # 暂停/恢复指令不排队：立即落库并送入运行中的回合（暂停闸即时生效、收尾时保住恢复指令）
-                db.add(Message(session_id=sid, role="user", content_json=jdump({"text": user_text})))
+                msg = Message(session_id=sid, role="user", content_json=jdump({"text": user_text}))
+                db.add(msg)
                 db.flush()
-                events.emit(db, sid, "user_message", {"text": user_text, "system_event": False})
+                # via=interrupt：这条由运行中的回合即时送达，界面收到事件才上屏；id=消息编号供发送方与回执去重
+                events.emit(db, sid, "user_message",
+                            {"text": user_text, "system_event": False, "via": "interrupt", "id": msg.id})
                 loop.queue_interrupt(sid, user_text)
                 guardrails.sync_session_paused(s)   # 「暂停/继续」立即落库，刷新页面后状态一致
-                return {"accepted": True, "session_id": sid, "interrupt": True}
+                return {"accepted": True, "session_id": sid, "interrupt": True, "message_id": msg.id}
             # 其余发言排队：不中途打断当前回合，回复结束后按先后顺序逐条作为新回合发送（落库，重启不丢）
             item = loop.enqueue(db, sid, user_text)
             return {"accepted": True, "session_id": sid, "queued": True,
@@ -445,6 +456,52 @@ def cancel_queued(sid: str, queue_id: int):
         if not loop.cancel_queued(db, sid, queue_id):
             raise HTTPException(404, "这条发言已不在队列里（可能已经发出）")
         return {"cancelled": True, "queue_id": queue_id}
+
+
+@app.patch("/api/sessions/{sid}/queue/{queue_id}")
+def edit_queued(sid: str, queue_id: int, body: QueueEditIn):
+    """编辑一条排队中的发言（只改文字，位置不变）。"""
+    text = (body.text or "").strip()
+    if not text:
+        raise HTTPException(400, "消息为空")
+    with session_scope() as db:
+        if db.get(Session, sid) is None:
+            raise HTTPException(404, "会话不存在")
+        if not loop.update_queued(db, sid, queue_id, text):
+            raise HTTPException(404, "这条发言已不在队列里（可能已经发出）")
+        return {"edited": True, "queue_id": queue_id, "text": text}
+
+
+@app.put("/api/sessions/{sid}/queue")
+def reorder_queued(sid: str, body: QueueOrderIn):
+    """拖动调整排队顺序：order 为本会话全部排队发言的新顺序。"""
+    with session_scope() as db:
+        if db.get(Session, sid) is None:
+            raise HTTPException(404, "会话不存在")
+        if not loop.reorder_queue(db, sid, body.order):
+            raise HTTPException(409, "队列已变化，请刷新后重试")
+        return {"ordered": True, "queue": loop.queue_snapshot(db, sid)}
+
+
+@app.post("/api/sessions/{sid}/queue/{queue_id}/send")
+def send_queued(sid: str, queue_id: int):
+    """插话：排队中的发言不等当前回合结束，立即发出——有回合在跑则在步边界优先响应，否则直接起新回合。"""
+    with session_scope() as db:
+        s = db.get(Session, sid)
+        if s is None:
+            raise HTTPException(404, "会话不存在")
+        if s.status == "awaiting_confirmation":
+            raise HTTPException(409, "会话有待确认事项，请先调用确认接口")
+        item = loop.interject_queued(db, sid, queue_id)
+        if item is None:
+            raise HTTPException(404, "这条发言已不在队列里（可能已经发出）")
+        live = loop.is_live(sid)
+        if live:
+            loop.queue_interrupt(sid, item["text"])
+            guardrails.sync_session_paused(s)   # 插话里的暂停/恢复意图立即落库
+    if not live:
+        _spawn(lambda db, text=item["text"]: loop.run_turn(db, sid, text, pre_saved=True))
+    return {"sent": True, "queue_id": queue_id, "interrupt": live, "message_id": item["message_id"]}
 
 
 @app.get("/api/sessions/{sid}/pending")

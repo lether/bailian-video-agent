@@ -50,6 +50,7 @@ async def chat(
     temperature: float = 0.7,
     on_tool_arg: ToolArgCallback = None,
     on_reasoning: ReasoningCallback = None,
+    thinking: bool = False,
 ) -> dict:
     """返回 {"text": str, "tool_calls": [{"id","name","arguments": str}], "truncated": bool}。
 
@@ -60,12 +61,16 @@ async def chat(
     （重试会重复拼接同一段文本）。用户停止（on_token 抛 TurnStopped）不属于异常，原样穿透。
     on_tool_arg（仅流式）：工具调用参数每新增一段就回调一次——长正文写在工具参数里的创作
     （如故事分章）不必等整段 JSON 生成完才可见；参数分片一经上屏同样不重试，防前端重复拼接。
+    thinking：深度思考开关（百炼 enable_thinking），缺省关闭。全站只有 Supervisor 主循环与审查官开启
+    （含审查官逐份看素材的 review_asset）；其余调用（Worker、子代理、上下文压缩、界面改稿、拉片）不思考。
     """
     body: dict = {
         "model": model or config.default_model("reasoning"),
         "messages": messages,
         "temperature": temperature,
         "stream": stream,
+        # 深度思考开关：显式传值不依赖平台默认（开启方只有 Supervisor 与审查官，其余调用缺省关闭）
+        "enable_thinking": thinking,
     }
     if tools:
         body["tools"] = tools

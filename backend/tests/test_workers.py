@@ -302,6 +302,20 @@ async def test_worker_interrupts_hung_llm(db, project, session, monkeypatch):
     guardrails.clear_stop(session.id)
 
 
+async def test_worker_thinking_only_reviewer(db, project, session, monkeypatch):
+    """深度思考口径：Worker 里只有审查官开启（审查裁决靠推理），其余角色关闭——动笔前不再长时间思考。"""
+    got = []
+
+    async def fake_chat(messages, **kw):
+        got.append(kw.get("thinking"))
+        return {"text": "完成，交接", "tool_calls": [], "usage": {}}
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    for role in workers.WORKERS:
+        await workers.run_worker(db, session, project, role, "测试任务")
+    assert got == [role == "reviewer" for role in workers.WORKERS]
+
+
 async def test_worker_stop_interrupts_hung_review(db, project, session, monkeypatch, tmp_path):
     """工具内的模型调用（生成前素材审查）挂起时点停止：Worker 即时让位，不记为工具错误。"""
     from backend.tools import review

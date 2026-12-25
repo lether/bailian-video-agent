@@ -229,6 +229,10 @@ WORKERS: dict[str, dict] = {
     },
 }
 
+# 深度思考口径（用户裁定）：全站只有 Supervisor 与审查官开启；Worker 里仅审查官开启（审查裁决靠推理），
+# 其余角色关闭——动笔前不再长时间思考，按 Skill 写法直接产出
+THINKING_ROLES = {"reviewer"}
+
 # Supervisor 工具面（长视频模式）：路由/验收/闸口/用户交互，创作工具物理隔离在 Worker
 SUPERVISOR_TOOLS = [
     "dispatch_worker", "spawn_subagent",
@@ -553,7 +557,7 @@ async def run_worker(db, session, project, role: str, task: str,
         thinking = events.ThinkingFeed(session.id, "worker_thinking", role=role)
 
         async def on_reasoning(t: str):
-            # 模型思考流（推理档动笔前先想几十秒到几分钟）：实时推给前端，口径与正文 token 一致
+            # 模型思考流（开启深度思考的角色动笔前先想几十秒到几分钟）：实时推给前端，口径与正文 token 一致
             if guardrails.stop_requested(session.id) or (
                     guardrails.is_paused(session.id) and not paused_at_start):
                 raise TurnStopped()
@@ -574,7 +578,7 @@ async def run_worker(db, session, project, role: str, task: str,
             resp = await guardrails.chat_guarded(
                 session.id, llm.chat(messages, tools=schemas, model=model, on_token=on_token,
                                      on_tool_arg=on_tool_arg if stream_tools else None,
-                                     on_reasoning=on_reasoning),
+                                     on_reasoning=on_reasoning, thinking=role in THINKING_ROLES),
                 pause_blocks=not paused_at_start)
         except TurnStopped:
             return interrupted()

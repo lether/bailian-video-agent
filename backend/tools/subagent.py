@@ -42,7 +42,7 @@ async def spawn_subagent(ctx, args):
     thinking = events.ThinkingFeed(ctx.session.id, "worker_thinking", role="subagent")
 
     async def on_reasoning(t: str):
-        # 思考流与 Worker 同口径：推理档动笔前先想几十秒，推给前端等待指示（界面不再静止）
+        # 思考流与 Worker 同口径：开启深度思考的角色动笔前先想的几十秒推给前端等待指示（子代理缺省不思考，见 llm.chat）
         if guardrails.stop_requested(ctx.session.id):
             raise TurnStopped()
         await thinking.feed(t)

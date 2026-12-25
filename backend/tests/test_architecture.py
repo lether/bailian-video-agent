@@ -484,6 +484,43 @@ async def test_llm_retries_transient_before_first_text(db, monkeypatch):
     assert r["text"] == "重试后成功" and len(calls) == 2
 
 
+async def test_llm_thinking_switch_default_off(db, monkeypatch):
+    """深度思考开关：请求体显式带 enable_thinking，缺省关闭——全站只有 Supervisor 与审查官开启（调用方显式传 True）。"""
+    bodies = []
+
+    class Client:
+        def __init__(self, *a, **kw):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        def stream(self, method, url, **kw):
+            bodies.append(kw["json"])
+            return _FakeStream(_OK)
+
+    monkeypatch.setattr(llm.httpx, "AsyncClient", Client)
+    await llm.chat([{"role": "user", "content": "你好"}])
+    await llm.chat([{"role": "user", "content": "你好"}], thinking=True)
+    assert [b["enable_thinking"] for b in bodies] == [False, True]
+
+
+async def test_supervisor_thinking_on(db, project, session, monkeypatch):
+    """Supervisor 开启深度思考：主循环每次模型调用都带 thinking=True（Worker 里只有审查官开启，其余关闭）。"""
+    seen = []
+
+    async def fake_chat(messages, **kw):
+        seen.append(kw.get("thinking"))
+        return {"text": "好的", "tool_calls": [], "usage": {}}
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    await loop.run_turn(db, session.id, "做一个短片")
+    assert seen and all(x is True for x in seen)
+
+
 _TOOL_ARG_CHUNKS = [
     'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"brief_create","arguments":""}}]}}]}',
     'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\\"content\\":{"}}]}}]}',

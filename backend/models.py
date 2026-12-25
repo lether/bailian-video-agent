@@ -95,9 +95,10 @@ class QueuedMessage(Base):
     """运行中排队的用户发言：当前回合结束后按先后顺序逐条作为新回合发送，发出时才写入消息历史。
     单独成表：排队中的发言不进上下文、不进历史；落库保存，服务重启后仍在队列里。"""
     __tablename__ = "queued_messages"
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)  # 自增即入队顺序
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)  # 自增即入队先后
     session_id: Mapped[str] = mapped_column(ForeignKey("sessions.id"), index=True)
     text: Mapped[str] = mapped_column(Text)
+    sort: Mapped[int] = mapped_column(Integer, default=0)  # 发送顺序：入队依次排到队尾，可拖动调整；同值按入队先后（id）
     created_at: Mapped[float] = mapped_column(Float, default=_now)
 
 

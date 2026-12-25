@@ -227,9 +227,11 @@ async def review_asset(ctx, args):
     content.append({"type": "text", "text":
                     '只输出 JSON：{"pass": true/false, "issues": ["..."], '
                     '"suggestion": "不符合标准时的修订或补充建议（不涉及重新生成安排）"}'})
+    # 审查官的素材裁决开启深度思考（全站只有 Supervisor 与审查官开启，其余模型调用缺省关闭）
     resp = await guardrails.chat_guarded(ctx.session.id, llm.chat(
         [{"role": "user", "content": content}],
         model=config.default_model("vision"), stream=False, temperature=0.2,
+        thinking=True,
     ))
     verdict = _parse_verdict(resp["text"])
     if generation.is_tone_card(a) and not tone_note:

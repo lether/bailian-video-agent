@@ -1,10 +1,12 @@
 # 模型注册表：模型 ID / 能力 / 单价 / 限流集中维护，勿在代码中硬编码。
 # 价格单位：分（cents）。上线前以百炼控制台实际价格核对，预估默认留 10% 余量。
+# Agent 用的文本模型统一为 Qwen4 旗舰 qwen4-max（用户裁定：其余文本模型效果不行）。
+# 四个档位保留，只为日后按用途单独换模型；深度思考开关见 llm.chat（缺省关闭，仅 Supervisor 与审查官开启）。
 defaults:
-  reasoning: qwen3.7-plus        # 主推理（Agent Loop）
-  reasoning_strong: qwen4-max    # 复杂规划
-  fast: qwen3.8-flash            # 意图分类 / 轻量任务（压缩已改推理档）
-  vision: qwen3.7-plus           # 视觉核查 / 拉片
+  reasoning: qwen4-max           # 主推理（Agent Loop / 提示词师 / 生成督导 / 上下文压缩 / 界面改稿）
+  reasoning_strong: qwen4-max    # 故事创作 / 编剧 / 审查官
+  fast: qwen4-max                # 资产管理 / 剪辑师
+  vision: qwen4-max              # 视觉核查 / 拉片
   video: happywan            # 视频生成-标准
   video_fast: happywan-prime # 视频生成-快速档
   video_edit: wan2.7-videoedit   # 视频编辑
@@ -13,7 +15,8 @@ defaults:
 
 models:
   # ---------- LLM（OpenAI 兼容接口） ----------
-  # context_window 驱动上下文压缩阈值（config.CONTEXT_TOKEN_LIMIT），上线前以百炼控制台实际窗口核对
+  # context_window 驱动上下文压缩阈值（config.CONTEXT_TOKEN_LIMIT = 本值 × 50%），上线前以百炼控制台实际窗口核对
+  # qwen3.7-plus / qwen3.8-flash 当前无档位使用（用户裁定效果不及 qwen4-max），保留注册以便回退
   qwen3.7-plus:
     type: llm
     vision: true
@@ -21,6 +24,7 @@ models:
   qwen4-max:
     type: llm
     vision: true
+    # 真实窗口 100 万 token；仍登记 262144（压缩阈值 ≈ 13 万 token）：不按真实窗口放宽以控制长对话单次调用开销，要放宽须连此值一起改
     context_window: 262144
   qwen3.8-flash:
     type: llm

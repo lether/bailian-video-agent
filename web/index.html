@@ -198,6 +198,8 @@
           <select id="session-select" class="session-select" title="切换会话"></select>
         </div>
         <div class="chat-body" id="chat-body"></div>
+        <!-- 待发送队列：Agent 回复期间发出的消息排在这里（不进聊天记录），可拖动排序、插话、编辑、删除 -->
+        <div class="queue-tray hidden" id="queue-tray"></div>
         <div class="chat-input">
           <textarea id="input" rows="1" title="Enter 发送 · Shift+Enter 换行" placeholder="输入想法，Agent 会推进产线并把中间产物写入左侧工作区"></textarea>
           <div class="ci-foot">

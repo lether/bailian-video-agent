@@ -19,6 +19,9 @@ const state = {
   // 等待指示 + 看门狗：最近事件/发言时刻、模型思考尾部、停止中标记、执行中的工具行（见 waitTick）
   waitSince: 0, aliveAt: 0, thinkTail: "", thinkChars: 0, thinkAt: 0, thinkRole: "", lastSync: 0,
   stopping: false, toolRun: null, workerCalls: {}, esOpen: false,
+  // 待发送队列（输入框上方的队列栏）的投影与正在编辑的那条；queueAt=最近一次队列更新的时刻（丢弃过期的快照对账，见 syncQueue）；
+  // seenMsg=已上屏的用户消息编号（事件与发送回执谁先到，同一条发言只上屏一次）
+  queue: [], queueEdit: null, queueAt: 0, seenMsg: new Set(),
 };
 resetTlState();   // 剪辑工作态（定义见剪辑段，函数声明已提升）
 
@@ -43,6 +46,7 @@ async function api(url, opts) {
 }
 const jpost = (url, body) => api(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
 const jpatch = (url, body) => api(url, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+const jput = (url, body) => api(url, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
 
 function toast(text, kind = "") {
   const el = document.createElement("div");
@@ -226,62 +230,213 @@ function addUser(text, ts) {
   scrollBottom();
   return el;
 }
-/* 排队中的发言：Agent 回复期间发出的消息不中途打断当前回合，先排队（可撤回），
-   当前回复结束后按先后顺序逐条发送；发出时撤下排队标记，作为普通发言保留 */
-function markQueued(el, qid, position) {
-  el.dataset.qid = qid;
-  el.classList.add("queued");
-  el.classList.remove("pending");
-  delete el._pending;
-  let tag = el.querySelector(".qtag");
-  if (!tag) {
-    tag = document.createElement("span");
-    tag.className = "qtag";
-    tag.innerHTML = '<span class="qpos"></span><button class="qcancel" type="button" title="撤回这条排队中的消息">撤回</button>';
-    tag.querySelector(".qcancel").onclick = () => cancelQueued(qid);
-    el.appendChild(tag);
-  }
-  if (position) tag.querySelector(".qpos").textContent = `排队中 · 第 ${position} 位`;
+/* ---------- 待发送队列（输入框上方的队列栏） ----------
+   Agent 回复期间发出的消息不进聊天记录，排在输入框上方：可拖动排序、编辑、删除；「插话」不等当前回复结束立即发出。
+   队列内容以后端快照为准（queue_changed 事件、/pending、接口回执），这里只做投影；
+   聊天记录里的用户气泡在消息真正发出时才上屏（见 user_message 事件的 via 标记与 sendMessage 的回执处理）。 */
+const Q_SVG = {
+  grip: '<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" stroke="none"><circle cx="9" cy="5" r="1.6"/><circle cx="9" cy="12" r="1.6"/><circle cx="9" cy="19" r="1.6"/><circle cx="15" cy="5" r="1.6"/><circle cx="15" cy="12" r="1.6"/><circle cx="15" cy="19" r="1.6"/></svg>',
+  now: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 10 20 15 15 20"/><path d="M4 4v7a4 4 0 0 0 4 4h12"/></svg>',
+  pen: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/><path d="m15 5 4 4"/></svg>',
+  trash: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><line x1="10" y1="11" x2="10" y2="17"/><line x1="14" y1="11" x2="14" y2="17"/></svg>',
+};
+let queueDrag = 0, queueDirty = false, queueGripDown = 0;   // 拖动中的队列编号 / 拖动或输入法组字期间积压的重绘 / 按下了哪一行的把手
+const queueItem = (qid) => state.queue.find((q) => q.id === qid);
+function queueFocus(qid, range) {
+  const ta = $("#queue-tray").querySelector(`.qrow[data-qid="${qid}"] .qedit`);
+  if (!ta) return;
+  ta.focus();
+  const end = range ? range[1] : ta.value.length;
+  ta.setSelectionRange(range ? range[0] : end, end);   // 重绘后光标留在原位置；刚进入编辑时放到末尾
 }
-function unmarkQueued(el) {
-  delete el.dataset.qid;
-  el.classList.remove("queued");
-  const tag = el.querySelector(".qtag");
-  if (tag) tag.remove();
-}
-const queuedEls = () => [...chatBody().querySelectorAll(".msg.user[data-qid]")];
-const firstLine = (s) => String(s || "").split("\n")[0].trim();
-/* 队列变化投影：queued=仍在排队的全部发言（含位置），sent=刚发出的那条，cancelled=被撤回的那条 */
-function syncQueue(d) {
-  const items = (d && d.queued) || [];
-  if (d && d.cancelled != null) {
-    const gone = chatBody().querySelector(`.msg.user[data-qid="${d.cancelled}"]`);
-    if (gone) gone.remove();
-  }
-  if (d && d.sent != null) {
-    const sent = chatBody().querySelector(`.msg.user[data-qid="${d.sent}"]`);
-    if (sent) unmarkQueued(sent);
-  }
-  const ids = new Set(items.map((it) => String(it.id)));
-  queuedEls().forEach((el) => { if (!ids.has(el.dataset.qid)) unmarkQueued(el); });   // 事件漏收：已不在队列里的按已发出处理
-  items.forEach((it) => {
-    const el = chatBody().querySelector(`.msg.user[data-qid="${it.id}"]`);
-    if (el) {
-      el.querySelector(".qpos").textContent = `排队中 · 第 ${it.position} 位`;
-      return;
-    }
-    // 本页刚发出、还没拿到队列编号的那条气泡就地标记；其余来源（另一标签页、刷新后）补一条
-    const pending = [...chatBody().querySelectorAll(".msg.user.pending")].reverse()
-      .find((e) => firstLine(e._raw) === firstLine(it.text));
-    markQueued(pending || addUser(it.text), it.id, it.position);
+function renderQueue() {
+  const tray = $("#queue-tray");
+  if (!tray) return;
+  if (!tray._bound) queueBind();
+  // 拖动中不重排（会把正在拖的那一行换掉，拖动随之中断）；输入法组字中不重建编辑框（会打断候选词）。松手 / 组字结束再补绘
+  if (queueDrag || tray._composing) { queueDirty = true; return; }
+  if (state.queueEdit && !queueItem(state.queueEdit.qid)) state.queueEdit = null;   // 正在编辑的那条已不在队列里
+  // 内容没变就不动 DOM：队列对账很频繁，逐次重建会让按钮在点击途中被换掉、悬停态闪烁
+  const editing = state.queueEdit ? state.queueEdit.qid : 0;
+  const sig = state.queue.map((q) => `${q.id}:${q.id === editing ? "" : q.text}`).join("|") + "#" + editing;
+  if (tray._sig === sig) return;
+  const active = document.activeElement;
+  const focusQid = active && tray.contains(active) ? +active.closest(".qrow").dataset.qid : 0;
+  const range = focusQid && active.classList.contains("qedit") ? [active.selectionStart, active.selectionEnd] : null;
+  tray.innerHTML = state.queue.map((q) => {
+    const ed = q.id === editing ? state.queueEdit : null;
+    const acts = ed
+      ? '<button class="qact" type="button" data-a="cancel">取消</button><button class="qact qsave" type="button" data-a="save">保存</button>'
+      : `<button class="qact qnow" type="button" data-a="now" title="插话：不等当前回复结束，立即发出">${Q_SVG.now}插话</button>` +
+        `<button class="qicon" type="button" data-a="edit" title="编辑">${Q_SVG.pen}</button>` +
+        `<button class="qicon qdel" type="button" data-a="del" title="删除">${Q_SVG.trash}</button>`;
+    return `<div class="qrow${ed ? " editing" : ""}" data-qid="${q.id}"${ed ? "" : ' draggable="true"'}>` +
+      `<span class="qgrip" title="拖动调整发送顺序">${Q_SVG.grip}</span>` +
+      (ed ? `<textarea class="qedit" rows="1">${esc(ed.text)}</textarea>`
+          : `<div class="qtext" title="${esc(q.text)}">${esc(q.text)}</div>`) +
+      `<div class="qacts">${acts}</div></div>`;
+  }).join("");
+  tray.classList.toggle("hidden", !state.queue.length);
+  tray._sig = sig;
+  tray.querySelectorAll(".qedit").forEach((ta) => {   // 编辑框随内容长高
+    ta.style.height = "";
+    ta.style.height = ta.scrollHeight + "px";
   });
+  if (focusQid) queueFocus(focusQid, range);
 }
-async function cancelQueued(qid) {
+/* 队列快照对账（queue_changed 事件、/pending、排序回执）：整份覆盖后重绘。
+   reqAt=发起这次对账的时刻：其间队列已有更新（事件、本地操作）时这份快照可能过期，丢弃，等下一次对齐 */
+function syncQueue(d, reqAt = 0) {
+  if (reqAt && reqAt < state.queueAt) return;
+  state.queueAt = Date.now();
+  state.queue = ((d && d.queued) || []).map((q) => ({ id: q.id, text: q.text }));
+  renderQueue();
+}
+/* 队列操作失败或已变化：拉一次后端快照，把本地先行的改动对齐回去 */
+const resyncQueue = () => api(`/api/sessions/${state.sid}/pending`)
+  .then((p) => syncQueue({ queued: p.queue || [] })).catch(() => {});
+async function queueRemove(qid) {
+  if (!state.sid) return;
+  const sid = state.sid;
+  // 先移除再落库：点删除行即刻消失；失败时拉后端快照还原（事件流连着时随后到的 queue_changed 事件幂等）
+  state.queue = state.queue.filter((q) => q.id !== qid);
+  state.queueAt = Date.now();
+  if (state.queueEdit && state.queueEdit.qid === qid) state.queueEdit = null;
+  renderQueue();
   try {
-    await api(`/api/sessions/${state.sid}/queue/${qid}`, { method: "DELETE" });
-    const el = chatBody().querySelector(`.msg.user[data-qid="${qid}"]`);
-    if (el) el.remove();   // 事件流断开时也立即撤下；连着时随 queue_changed 事件撤下（幂等）
-  } catch (err) { toast("撤回失败：" + err.message, "err"); }
+    await api(`/api/sessions/${sid}/queue/${qid}`, { method: "DELETE" });
+  } catch (err) {
+    toast("删除失败：" + err.message, "err");
+    if (state.sid === sid) resyncQueue();
+  }
+}
+/* 插话：排队中的这条不等当前回复结束，立即发出——有回合在跑则 Agent 在当前步骤结束后优先响应，否则直接起回合 */
+async function queueInterject(qid) {
+  const row = queueItem(qid), sid = state.sid;
+  if (!row || !sid) return;
+  if (state.gateEl) { toast("请先处理确认闸门", "err"); return; }
+  const text = row.text;
+  state.queue = state.queue.filter((q) => q.id !== qid);
+  state.queueAt = Date.now();
+  if (state.queueEdit && state.queueEdit.qid === qid) state.queueEdit = null;
+  renderQueue();
+  try {
+    const r = await jpost(`/api/sessions/${sid}/queue/${qid}/send`, {});
+    if (state.sid !== sid) return;
+    // 这条已进聊天记录：气泡随 user_message 事件上屏；事件流断开时按回执补上
+    if (!state.esOpen && r.message_id && !state.seenMsg.has(r.message_id)) {
+      state.seenMsg.add(r.message_id);
+      addUser(text);
+    }
+    if (!r.interrupt && !state.busy) { state.busy = true; markActivity(); }   // 没有回合在跑：这条直接起了新回合
+    toast(r.interrupt ? "已插话：Agent 会在当前步骤结束后优先响应" : "已发出", "ok");
+    updateSendUi();
+    setTimeout(restoreGate, 400);   // 稍后按后端状态对齐运行 / 暂停态
+  } catch (err) {
+    toast("插话失败：" + err.message, "err");
+    if (state.sid === sid) resyncQueue();
+  }
+}
+async function queueSave(qid, value) {
+  const text = (value || "").trim();
+  if (!text) { toast("内容为空：输入文字后保存，或点「取消」", "err"); return; }
+  try {
+    await jpatch(`/api/sessions/${state.sid}/queue/${qid}`, { text });
+    state.queueEdit = null;
+    const row = queueItem(qid);
+    if (row) { row.text = text; state.queueAt = Date.now(); }   // 队列行随事件更新的同时先本地生效
+    renderQueue();
+  } catch (err) { toast("保存失败：" + err.message, "err"); }
+}
+/* 拖动排序：先按新顺序显示，再落库；落库失败时拉后端快照还原 */
+function queueMove(from, to, below) {
+  const i = state.queue.findIndex((q) => q.id === from), j = state.queue.findIndex((q) => q.id === to);
+  if (i < 0 || j < 0) return;
+  const [moved] = state.queue.splice(i, 1);
+  state.queue.splice(state.queue.findIndex((q) => q.id === to) + (below ? 1 : 0), 0, moved);
+  state.queueAt = Date.now();
+  renderQueue();
+  const sid = state.sid, reqAt = state.queueAt;
+  jput(`/api/sessions/${sid}/queue`, { order: state.queue.map((q) => q.id) })
+    .then((r) => { if (state.sid === sid) syncQueue({ queued: r.queue }, reqAt); })
+    .catch((err) => {
+      toast("调整顺序失败：" + err.message, "err");
+      if (state.sid === sid) resyncQueue();
+    });
+}
+/* 队列栏的事件委托（只绑一次）：点按钮、编辑框的按键与自适应高度、从把手起拖排序 */
+function queueBind() {
+  const tray = $("#queue-tray");
+  tray._bound = true;
+  const rowOf = (e) => e.target.closest(".qrow");
+  const clearMarks = () => tray.querySelectorAll(".drop-above,.drop-below,.dragging")
+    .forEach((el) => el.classList.remove("drop-above", "drop-below", "dragging"));
+  tray.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-a]");
+    const row = btn && rowOf(e);
+    if (!row || !queueItem(+row.dataset.qid)) return;   // 点的时候这条已经发出或删掉了
+    const qid = +row.dataset.qid;
+    if (btn.dataset.a === "del") queueRemove(qid);
+    else if (btn.dataset.a === "now") queueInterject(qid);
+    else if (btn.dataset.a === "edit") { state.queueEdit = { qid, text: queueItem(qid).text }; renderQueue(); queueFocus(qid); }
+    else if (btn.dataset.a === "cancel") { state.queueEdit = null; renderQueue(); }
+    else if (btn.dataset.a === "save") queueSave(qid, row.querySelector(".qedit").value);
+  });
+  tray.addEventListener("keydown", (e) => {
+    if (!e.target.classList || !e.target.classList.contains("qedit")) return;
+    const qid = +rowOf(e).dataset.qid;
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); queueSave(qid, e.target.value); }
+    else if (e.key === "Escape") { e.stopPropagation(); state.queueEdit = null; renderQueue(); }   // 只退出编辑，不触发弹层的 Esc
+  });
+  tray.addEventListener("input", (e) => {
+    if (!e.target.classList.contains("qedit")) return;
+    const qid = +rowOf(e).dataset.qid;
+    if (state.queueEdit && state.queueEdit.qid === qid) state.queueEdit.text = e.target.value;   // 重绘时以正在输入的内容为准
+    e.target.style.height = "";
+    e.target.style.height = e.target.scrollHeight + "px";
+  });
+  tray.addEventListener("compositionstart", () => { tray._composing = true; });
+  tray.addEventListener("compositionend", () => { tray._composing = false; if (queueDirty) { queueDirty = false; renderQueue(); } });
+  // 拖动排序：只认从把手起拖（行上的文字与按钮照常可点）；落点按鼠标在目标行的上半 / 下半，决定插到它前面还是后面
+  tray.addEventListener("mousedown", (e) => {
+    queueGripDown = e.target.closest(".qgrip") ? +rowOf(e).dataset.qid : 0;
+  });
+  tray.addEventListener("mouseup", () => { queueGripDown = 0; });
+  tray.addEventListener("dragstart", (e) => {
+    const row = rowOf(e);
+    if (!row || !queueGripDown || +row.dataset.qid !== queueGripDown) { e.preventDefault(); return; }
+    queueDrag = queueGripDown;
+    e.dataTransfer.effectAllowed = "move";
+    e.dataTransfer.setData("text/plain", String(queueDrag));   // Firefox 必须写入数据才允许拖动
+    row.classList.add("dragging");
+  });
+  tray.addEventListener("dragover", (e) => {
+    const row = rowOf(e);
+    if (!row || !queueDrag) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "move";
+    const r = row.getBoundingClientRect();
+    const below = e.clientY > r.top + r.height / 2;
+    row.classList.toggle("drop-above", !below);
+    row.classList.toggle("drop-below", below);
+  });
+  tray.addEventListener("dragleave", (e) => {
+    const row = rowOf(e);
+    if (row && !row.contains(e.relatedTarget)) row.classList.remove("drop-above", "drop-below");
+  });
+  tray.addEventListener("drop", (e) => {
+    e.preventDefault();
+    const row = rowOf(e), from = queueDrag;
+    const below = !!(row && row.classList.contains("drop-below"));
+    queueDrag = 0;   // 先结束拖动标记，queueMove 里的重绘才能执行
+    clearMarks();
+    if (row && from && +row.dataset.qid !== from) queueMove(from, +row.dataset.qid, below);
+  });
+  tray.addEventListener("dragend", () => {
+    queueDrag = 0; queueGripDown = 0;
+    clearMarks();
+    if (queueDirty) { queueDirty = false; renderQueue(); }
+  });
 }
 function addSys(text) {
   const el = document.createElement("div");
@@ -350,6 +505,7 @@ async function renderHistory() {
   chatBody().innerHTML = "";
   state.streamEl = null; state.lastTrace = null; state.gateEl = null; state.workerEls = {};
   state.workerCalls = {}; state.toolRun = null;   // 「执行中」标记只对当前连接有意义，重绘后作废
+  state.queue = []; state.queueEdit = null; renderQueue();   // 待发送队列随会话重取（见末尾的 restoreGate）
   const msgs = await api(`/api/sessions/${state.sid}/messages`);
   let lastTurn = null;
   for (const m of msgs) {
@@ -414,6 +570,7 @@ function renderGate(info) {
   updateSendUi();
 }
 async function restoreGate() {
+  const reqAt = Date.now();   // 队列快照的请求时刻：响应回来前队列若已有更新（事件、本地操作），这份快照作废，见 syncQueue
   const p = await api(`/api/sessions/${state.sid}/pending`);
   // live=false：库中的 running 只是残留（没有回合在跑），按空闲处理，不让界面干等一个不存在的回合
   state.busy = p.status === "running" && p.live !== false;
@@ -421,7 +578,7 @@ async function restoreGate() {
   state.paused = !!p.paused;
   updatePauseUi();
   $("#btn-send").disabled = false; // 运行中也可发送（排队），按钮不禁用
-  syncQueue({ queued: p.queue || [] });   // 排队中的发言：刷新页面、切换会话后仍在队列里
+  syncQueue({ queued: p.queue || [] }, reqAt);   // 待发送队列：刷新页面、切换会话后仍在队列里
   if (p.status === "awaiting_confirmation" && p.pending) renderGate(p.pending);
   updateBadges();
   updateSendUi();
@@ -583,9 +740,14 @@ function connectSSE() {
   });
   on("user_message", (e) => {
     const d = JSON.parse(e.data);
-    if (d.system_event) addSys(d.text);
+    if (d.system_event) { addSys(d.text); return; }
+    // via=queue / interrupt：这条由队列或运行中的回合送达，聊天记录里还没有它，收到事件才上屏；
+    // 本页直接发送的发言不带 via（发送时已上屏）。id=消息编号：事件与发送回执谁先到，同一条只上屏一次
+    const fresh = !d.id || !state.seenMsg.has(d.id);
+    if (d.id) state.seenMsg.add(d.id);
+    if (d.via && fresh) addUser(d.text);
   });
-  on("queue_changed", (e) => syncQueue(JSON.parse(e.data)));   // 排队中的发言：入队、发出、撤回
+  on("queue_changed", (e) => syncQueue(JSON.parse(e.data)));   // 待发送队列：入队、发出、删除、改序、改文字
   on("tool_call", (e) => {
     const d = JSON.parse(e.data);
     const turn = state.streamEl ? state.streamEl.closest(".msg.ai") : aiTurn(null);
@@ -620,8 +782,8 @@ function connectSSE() {
   on("message_done", (e) => {
     const d = JSON.parse(e.data);
     finalizeStream(d.text);
-    // 队列里还有发言且本轮正常说完：下一条随即发出，界面保持运行中（restoreGate 再按后端状态对齐）
-    state.busy = queuedEls().length > 0 && !d.stopped && !d.error;
+    // 待发送队列里还有发言且本轮正常说完：下一条随即发出，界面保持运行中（restoreGate 再按后端状态对齐）
+    state.busy = state.queue.length > 0 && !d.stopped && !d.error;
     state.stopping = false;
     $("#btn-send").disabled = false;
     updateSendUi();
@@ -776,7 +938,8 @@ async function sendMessage(fixed) {
   const atts = cmd ? [] : state.attachments;
   if ((!text && !atts.length) || !state.sid) return;
   if (state.gateEl) { toast("请先处理确认闸门", "err"); return; }
-  const duringRun = state.busy; // 运行中发送 = 排队：不占 busy，当前回复结束后按先后顺序发送
+  const sid = state.sid;
+  const duringRun = state.busy; // 运行中发送 = 进待发送队列：不进聊天记录、不占 busy，当前回复结束后按队列顺序发送
   if (!duringRun) {
     state.busy = true;
     markActivity();   // 等待指示从发送这一刻起计时
@@ -785,10 +948,10 @@ async function sendMessage(fixed) {
   const fd = new FormData();
   fd.append("text", text);
   const sentText = text, sentAtt = atts;
+  const label = text + (atts.length ? `\n📎 ${atts.map((f) => f.name).join(", ")}` : "");   // 本页显示用：带附件时附文件名
   for (const f of atts) fd.append("files", f);
-  const sentEl = addUser(text + (atts.length ? `\n📎 ${atts.map((f) => f.name).join(", ")}` : ""));
-  sentEl._pending = true;   // 尚未拿到后端回执的占位标记（排队回执与事件流先后不定，见 syncQueue）
-  sentEl.classList.add("pending");
+  // 空闲时发送：气泡立即上屏，不等回执；运行中发送：进队列栏，聊天记录里不出现（真正发出时才上屏）
+  const sentEl = duringRun ? null : addUser(label);
   if (!cmd) {   // 用户手输：发出后清空草稿与附件
     $("#input").value = "";
     $("#input").style.height = "";
@@ -796,22 +959,35 @@ async function sendMessage(fixed) {
     renderAttachList();
   }
   try {
-    const r = await api(`/api/sessions/${state.sid}/messages`, { method: "POST", body: fd });
+    const r = await api(`/api/sessions/${sid}/messages`, { method: "POST", body: fd });
     // 发言里的暂停/恢复意图在回合启动时生效：稍后对齐暂停钮，回合结束再以 message_done 为准
     setTimeout(refreshPause, 400);
+    if (state.sid !== sid) return;   // 请求期间切换了会话：下面的界面更新都属于原会话，不再处理
     if (r.queued) {
-      if (sentEl.dataset.qid == null) markQueued(sentEl, r.queue_id, r.position);
+      // 进了待发送队列：起跑时恰好撞上另一个回合、本地已先上屏的气泡撤下，改由队列栏显示。
+      // 队列行随 queue_changed 事件到来；事件流断开时按回执先补一行（重连后按后端快照对齐）
+      if (sentEl) sentEl.remove();
+      if (!state.esOpen && !queueItem(r.queue_id)) {
+        state.queue.push({ id: r.queue_id, text: label, position: r.position });
+        state.queueAt = Date.now();
+        renderQueue();
+      }
       toast(`已排队：当前回复结束后按顺序发送（第 ${r.position} 位）`, "ok");
-    } else {
-      if (r.interrupt) toast("暂停/继续指令已送达：Agent 会在当前步骤结束后优先响应", "ok");
-      // 回执虽不是排队，这条发言仍可能刚被排进队列（起跑时恰好撞上另一回合，见后端 run_turn 的并发分支）：
-      // 占位标记留 2 秒给 queue_changed 事件把气泡标成排队，事件晚到时不会重复补一条气泡
-      setTimeout(() => { delete sentEl._pending; sentEl.classList.remove("pending"); }, 2000);
+    } else if (r.interrupt) {
+      // 暂停/继续指令即时送达：气泡随事件上屏（via=interrupt）。echoed=事件已先到并上屏：
+      // 发送时界面以为空闲、气泡已先上屏的，撤掉本地那条避免重复；事件流断开又没有本地气泡的，按回执补上
+      const echoed = !!(r.message_id && state.seenMsg.has(r.message_id));
+      if (r.message_id) state.seenMsg.add(r.message_id);   // 这条发言已有气泡代表（本地的或事件先到的），之后到达的事件不再上屏
+      if (sentEl) { if (echoed) sentEl.remove(); }
+      else if (!state.esOpen && !echoed) addUser(label);
+      toast("暂停/继续指令已送达：Agent 会在当前步骤结束后优先响应", "ok");
+    } else if (!sentEl) {
+      addUser(label);   // 发送时界面还在运行中、后端恰好已空闲：这条直接起了新回合，补上气泡
     }
   } catch (err) {
-    // 发送失败：撤掉刚上的气泡、回填文字与附件，可直接重发。已拿到队列编号的除外——
-    // 那说明后端已把这条排进队列，只是回执没送到，不能从界面上抹掉
-    if (sentEl.dataset.qid == null && sentEl.isConnected) sentEl.remove();
+    if (state.sid !== sid) return;   // 请求期间切换了会话：输入框已属于新会话，不回填、不改新会话的运行状态
+    // 发送失败：撤掉刚上的气泡、回填文字与附件，可直接重发（运行中发送的没有本地气泡，只回填）
+    if (sentEl && sentEl.isConnected) sentEl.remove();
     if (!duringRun) {
       state.busy = false;
       $("#btn-send").disabled = false;

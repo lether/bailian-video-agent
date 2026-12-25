@@ -245,6 +245,7 @@ async def test_review_asset_pre_generation(db, project, session, monkeypatch, tm
 
     async def fake_chat(messages, **kw):
         seen["text"] = messages[0]["content"][0]["text"]
+        seen["thinking"] = kw.get("thinking")
         return {"text": '{"pass": true, "issues": [], "suggestion": ""}', "tool_calls": [], "usage": {}}
 
     monkeypatch.setattr(llm, "chat", fake_chat)
@@ -254,6 +255,7 @@ async def test_review_asset_pre_generation(db, project, session, monkeypatch, tm
     assert r["pass"] is True and r["kind"] == "image" and "不会触发生成" in r["note"]
     assert "角色设定图" in seen["text"] and "右眉尾小痣" in seen["text"]  # 素材类型口径 + 对照要求
     assert "不评价尚未生成的视频" in seen["text"]
+    assert seen["thinking"] is True   # 审查官的素材裁决开启深度思考（全站只有 Supervisor 与审查官开启）
     # 色调卡无色调说明：即使视觉模型放行也判不合格
     r = await registry.dispatch(db, session, _call("review_asset", {"asset_id": tone.id}, "c2"))
     assert r["pass"] is False and any("色调说明为空" in i for i in r["issues"])

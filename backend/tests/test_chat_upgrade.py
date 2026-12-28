@@ -366,6 +366,23 @@ async def test_skill_upload_zip_junk_and_gbk_names(tmp_skills):
     assert "references/模板.md" in skills.load("finder-pack")       # L2 末尾索引可见
 
 
+async def test_skill_upload_zip_gbk_top_dir(tmp_skills):
+    """回归：Windows 资源管理器压缩「中文名文件夹」得到的 zip（顶层目录名是 GBK 字节、未置 UTF-8 标志）。
+    条目名还原后与 zip 内部键不一致，SKILL.md 必须按 ZipInfo 读取——旧实现拿还原后的名字去读，抛 KeyError。"""
+    top = "狗血带货视频-1.4.0"
+    ph = "T" * len(top.encode("gbk"))   # 等长 ASCII 占位名（zipfile 写不出未置 UTF-8 标志的包，按等长字节替换）
+    buf = BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr(f"{ph}/SKILL.md", "---\nname: gbk-top-pack\ndescription: 中文名目录\n---\n正文")
+        zf.writestr(f"{ph}/references/ABCD.md", "# 模板\n示例")   # 占位名与 GBK「模板.md」等长（7 字节）
+    data = buf.getvalue().replace(f"{ph}/".encode(), f"{top}/".encode("gbk"))
+    data = data.replace(b"references/ABCD.md", b"references/" + "模板.md".encode("gbk"))
+    s = skills.install_upload(f"{top}.zip", data)
+    assert s["name"] == "gbk-top-pack" and s["custom"] is True
+    assert skills.list_refs("gbk-top-pack") == ["references/模板.md"]
+    assert "示例" in skills.load("gbk-top-pack", ref="references/模板.md")
+
+
 async def test_subagent_load_skill_fulltext_and_events(db, project, session, monkeypatch):
     """子代理加载 Skill：结果不被通用 4000 截断（旧实现硬编码 [:4000]，Skill 参考索引读不到）；
     System 带 Skill 目录；思考流与工具开始执行事件与 Worker 同口径上屏。"""

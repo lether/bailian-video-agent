@@ -227,7 +227,8 @@ def install_upload(filename: str, data: bytes) -> dict:
         raise ValueError("仅支持 .md 单文件或 .zip 技能包（根目录含 SKILL.md）")
     with zipfile.ZipFile(BytesIO(data)) as zf:
         entries = _zip_entries(zf)
-        names = [n for _, n in entries]
+        infos = {n: i for i, n in entries}   # 读取一律按 ZipInfo：条目名还原后与 zip 内部键（原始编码）可能对不上
+        names = list(infos)
         if any(n.startswith(("/", "\\")) or ".." in Path(n).parts for n in names):
             raise ValueError("zip 含非法路径（绝对路径/穿越），已拒绝")
         if sum(i.file_size for i in zf.infolist()) > SKILL_MAX_BYTES * 4:
@@ -241,7 +242,7 @@ def install_upload(filename: str, data: bytes) -> dict:
             prefix = next(iter(tops)) + "/"
             if prefix + "SKILL.md" not in names:
                 raise ValueError("zip 内未找到 SKILL.md")
-        md = _decode_utf8(zf.read(prefix + "SKILL.md"), "zip 内的 SKILL.md")
+        md = _decode_utf8(zf.read(infos[prefix + "SKILL.md"]), "zip 内的 SKILL.md")
         meta = _frontmatter(md)
         name = _safe_name(meta.get("name") or (prefix.rstrip("/") if prefix else Path(filename).stem))
         _ensure_free(name)

@@ -14,7 +14,7 @@ description: 剧本创作工艺（故事转剧本/直接写剧本/剧本扩写�
 
 阶段顺序与闸门以工具闸门报错（missing_stage）与 pipeline_get 阶段推导为准。
 工艺来源：有机融合 novel-to-drama 改编法则（高密度/强情绪/强钩子）+ screenplay-writer 剧本写作工艺
-（写剧本不是写小说/画面化写作/场景四问/台词潜台词）；参考层已消化重写为项目原生文件（映射 beats/manifest schema）；原包留存 .agents/skills/ 仅供溯源。
+（写剧本不是写小说/画面化写作/场景四问/台词潜台词）；参考层已消化重写为项目原生文件（映射 beats/manifest schema）。
 
 ## 参考文件使用指引（L3，load_skill(name="screenwriting-craft", ref="references/…")）
 - references/adaptation-core.md — 改编核心法则：黄金法则→镜头落位/情绪递进配速/伏笔五类型/情绪放大/人物出场与镜间衔接/避坑清单（改编/扩写前必读）

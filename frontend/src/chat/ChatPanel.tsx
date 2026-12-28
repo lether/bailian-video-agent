@@ -1,6 +1,6 @@
-/* 右栏：与 harness 对话。会话头（新对话 / 切换会话）+ 消息区 + 待发送队列栏 + 输入区（附件、上下文用量、Skills、发送 / 停止合一的按钮）。
+/* 右栏：与 harness 对话。会话头（新对话 / 切换会话）+ 消息区 + 待发送队列栏 + 输入区（左上角的附件缩略图、上下文用量、Skills、发送 / 停止合一的按钮）。
    消息区的滚动：新条目上屏始终贴底；同一条目的更新（流式输出、轨迹追加、等待指示）只在用户没有往上翻时跟随 */
-import { useEffect, useLayoutEffect, useRef, useState, type ChangeEvent, type MouseEvent } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent, type DragEvent, type MouseEvent } from "react";
 import { ChatItems } from "./ChatItems";
 import { QueueTray } from "./QueueTray";
 import { INPUT_PLACEHOLDER, compactCtx, refreshCtx, sendMessage, stopTurn } from "../send";
@@ -19,6 +19,8 @@ export function ChatPanel() {
   const stick = useRef(true); // 消息区是否贴着底部（贴底时流式更新才跟随滚动）
   const lastLen = useRef(0);
   const attachRef = useRef<HTMLInputElement | null>(null);
+  const [dragging, setDragging] = useState(false); // 文件正被拖到对话框上：输入框标成放置区
+  const dragDepth = useRef(0); // 进出子元素会交替触发 enter / leave，计数避免高亮闪烁
   const sessions = useStore(store, (s) => s.sessions);
   const sid = useStore(store, (s) => s.sid);
   const chat = useStore(store, (s) => s.chat);
@@ -63,10 +65,41 @@ export function ChatPanel() {
     const code = cb.closest(".codeblock")?.querySelector("code");
     if (code) void copyText(code.textContent || "");
   };
-  const onAttach = (e: ChangeEvent<HTMLInputElement>) => {
-    // 追加而非覆盖：多次选择文件不丢已选附件
-    const files = Array.from(e.target.files || []);
+  /* 附件的三个入口：点回形针选文件、把文件拖进对话框、在输入框里粘贴文件（含截图）。
+     拖入和粘贴一律收为附件，并拦掉默认行为——否则浏览器会把文件路径写进输入文字，或直接打开这个文件离开页面 */
+  const addFiles = (files: File[]) => {
+    // 追加而非覆盖：多次选择 / 拖入 / 粘贴不丢已选附件
     if (files.length) store.set({ attachments: [...store.get().attachments, ...files] });
+  };
+  const hasFiles = (dt: DataTransfer | null) => Array.from(dt?.types || []).includes("Files");
+  const onDragEnter = (e: DragEvent<HTMLDivElement>) => {
+    if (!hasFiles(e.dataTransfer)) return;
+    e.preventDefault();
+    dragDepth.current += 1;
+    setDragging(true);
+  };
+  const onDragLeave = () => {
+    dragDepth.current = Math.max(0, dragDepth.current - 1);
+    if (!dragDepth.current) setDragging(false);
+  };
+  const onDrop = (e: DragEvent<HTMLDivElement>) => {
+    if (!hasFiles(e.dataTransfer)) return;
+    e.preventDefault();
+    dragDepth.current = 0;
+    setDragging(false);
+    addFiles(Array.from(e.dataTransfer.files || []));
+  };
+  const onPaste = (e: ClipboardEvent<HTMLDivElement>) => {
+    const files = Array.from(e.clipboardData?.items || [])
+      .filter((it) => it.kind === "file")
+      .map((it) => it.getAsFile())
+      .filter((f): f is File => !!f);
+    if (!files.length) return; // 粘贴的是文字：照常交给输入框
+    e.preventDefault();
+    addFiles(files);
+  };
+  const onAttach = (e: ChangeEvent<HTMLInputElement>) => {
+    addFiles(Array.from(e.target.files || []));
     e.target.value = "";
   };
 
@@ -88,7 +121,15 @@ export function ChatPanel() {
   const compactRunning = ctxPending || !!(ctx && ctx.status === "running");
 
   return (
-    <div className="panel chat">
+    <div
+      className="panel chat"
+      onDragEnter={onDragEnter}
+      onDragOver={(e) => {
+        if (hasFiles(e.dataTransfer)) e.preventDefault(); // 不拦的话松手后浏览器会直接打开这个文件
+      }}
+      onDragLeave={onDragLeave}
+      onDrop={onDrop}
+    >
       <div className="chat-head">
         <span className="spacer" />
         <button type="button" className="newchat" id="btn-new-session" onClick={() => void newSession()}>
@@ -125,7 +166,19 @@ export function ChatPanel() {
         <WaitLine stick={stick} scroll={scrollToBottom} />
       </div>
       <QueueTray />
-      <div className="chat-input">
+      <div className={"chat-input" + (dragging ? " dragging" : "")} onPaste={onPaste}>
+        {/* 附件缩略图贴在输入框左上方：图片显示预览，其他文件显示类型，每个带移除键 */}
+        {attachments.length > 0 && (
+          <div className="attach-strip" id="attach-list">
+            {attachments.map((f, i) => (
+              <AttachChip
+                key={`${i}:${f.name}:${f.size}:${f.lastModified}`}
+                file={f}
+                onRemove={() => store.set({ attachments: store.get().attachments.filter((_, j) => j !== i) })}
+              />
+            ))}
+          </div>
+        )}
         <AutoTextarea
           id="input"
           rows={1}
@@ -147,11 +200,6 @@ export function ChatPanel() {
             </svg>
             <input type="file" id="attach-input" multiple hidden ref={attachRef} onChange={onAttach} />
           </label>
-          <span id="attach-list" className="attach-list">
-            {attachments.map((f, i) => (
-              <span key={i + ":" + f.name}>📎 {f.name}</span>
-            ))}
-          </span>
           <button
             type="button"
             className={"ctx-pill" + (pct >= 90 ? " danger" : pct >= 70 ? " warn" : "")}
@@ -235,6 +283,25 @@ export function ChatPanel() {
         </div>
       </div>
     </div>
+  );
+}
+
+/* 附件缩略图：图片用本地预览地址显示（组件卸载或换文件时释放），其他文件显示扩展名；文件名放在悬停提示里 */
+function AttachChip({ file, onRemove }: { file: File; onRemove: () => void }) {
+  const isImg = file.type.startsWith("image/");
+  const url = useMemo(
+    () => (isImg && typeof URL.createObjectURL === "function" ? URL.createObjectURL(file) : ""),
+    [file, isImg],
+  );
+  useEffect(() => () => void (url && URL.revokeObjectURL(url)), [url]);
+  const ext = (file.name.split(".").pop() || "FILE").slice(0, 4).toUpperCase();
+  return (
+    <span className="att" title={file.name}>
+      {url ? <img src={url} alt={file.name} /> : <span className="att-ext">{ext}</span>}
+      <button type="button" className="att-x" title={`移除 ${file.name}`} aria-label={`移除 ${file.name}`} onClick={onRemove}>
+        ×
+      </button>
+    </span>
   );
 }
 

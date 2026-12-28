@@ -54,15 +54,55 @@ describe("ChatPanel", () => {
     expect(document.querySelector(".msg.user")).toHaveTextContent("做一个 30 秒短片");
   });
 
-  it("附件追加显示，不覆盖已选文件", () => {
+  it("附件显示在输入框左上方的缩略图里：多次选择追加不覆盖，点移除键只去掉那一个", () => {
     render(<ChatPanel />);
     const input = document.getElementById("attach-input") as HTMLInputElement;
-    fireEvent.change(input, { target: { files: [new File(["a"], "a.png")] } });
-    fireEvent.change(input, { target: { files: [new File(["b"], "b.mp3")] } });
+    const a = new File(["a"], "a.png"), b = new File(["b"], "b.mp3");
+    fireEvent.change(input, { target: { files: [a] } });
+    fireEvent.change(input, { target: { files: [b] } });
     const list = document.getElementById("attach-list") as HTMLElement;
-    expect(list.querySelectorAll("span")).toHaveLength(2);
-    expect(list).toHaveTextContent("📎 a.png");
-    expect(list).toHaveTextContent("📎 b.mp3");
+    // 缩略图条排在输入框前面（上方），不是在底栏里
+    expect(list.compareDocumentPosition(document.getElementById("input")!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    const names = () => [...list.querySelectorAll(".att")].map((n) => n.getAttribute("title"));
+    expect(names()).toEqual(["a.png", "b.mp3"]);
+    const btn = document.getElementById("btn-send") as HTMLButtonElement;
+    expect(btn).toBeEnabled(); // 只有附件、没有文字也能发送
+    fireEvent.click(list.querySelectorAll(".att-x")[0]);
+    expect(store.get().attachments).toEqual([b]);
+    expect(names()).toEqual(["b.mp3"]);
+    fireEvent.click(list.querySelector(".att-x") as HTMLElement);
+    expect(store.get().attachments).toEqual([]);
+    expect(document.getElementById("attach-list")).toBeNull();
+    expect(btn).toBeDisabled();
+  });
+
+  it("把文件拖进对话框或在输入框里粘贴文件：收为附件缩略图，不把文件路径写进输入文字", () => {
+    render(<ChatPanel />);
+    const panel = document.querySelector(".panel.chat") as HTMLElement;
+    const box = document.querySelector(".chat-input") as HTMLElement;
+    const input = document.getElementById("input") as HTMLTextAreaElement;
+    const f = new File(["img"], "截屏 15.36.08.png", { type: "image/png" });
+    const dt = { types: ["Files"], files: [f] };
+    // 拖动经过：输入框标成放置区；拖走则取消
+    fireEvent.dragEnter(panel, { dataTransfer: dt });
+    fireEvent.dragOver(panel, { dataTransfer: dt });
+    expect(box).toHaveClass("dragging");
+    fireEvent.dragLeave(panel, { dataTransfer: dt });
+    expect(box).not.toHaveClass("dragging");
+    // 松手：成为附件，输入框里不会多出一行文件路径
+    fireEvent.dragEnter(panel, { dataTransfer: dt });
+    fireEvent.drop(panel, { dataTransfer: dt });
+    expect(box).not.toHaveClass("dragging");
+    expect(store.get().attachments).toEqual([f]);
+    expect(input.value).toBe("");
+    expect(document.querySelectorAll("#attach-list .att")).toHaveLength(1);
+    // 粘贴截图：同样收为附件
+    const shot = new File(["shot"], "image.png", { type: "image/png" });
+    fireEvent.paste(box, { clipboardData: { items: [{ kind: "file", getAsFile: () => shot }], files: [shot] } });
+    expect(store.get().attachments).toEqual([f, shot]);
+    // 粘贴的是文字：照常交给输入框，不动附件
+    fireEvent.paste(input, { clipboardData: { items: [{ kind: "string", type: "text/plain", getAsFile: () => null }], files: [] } });
+    expect(store.get().attachments).toEqual([f, shot]);
   });
 
   it("上下文用量：比例条与读数、点击面板外关闭、手动压缩", async () => {

@@ -40,6 +40,8 @@ WORKER_DISCIPLINE = """# 纪律（防故事/角色偏移）
 
 # 角色定义：tools 为物理工具子集；model 为 models.yaml defaults 档位；skills 为角色的主 Skill，全文注入（L2）；
 # 主 Skill 之外的 Skill 与参考文件（L3）不预注入，只进「其他可用 Skills」摘要目录（L1），由 Worker 按需 load_skill（三层渐进式披露）
+# 不写提示词的角色（生成督导/剪辑师）不绑主 Skill（skills 为空）：工艺要点写在角色提示词与工具说明里，
+# 需要改写提示词时再按需 load_skill——主 Skill 每次派发都全文重注入，不为它们预付一整份提示词工艺
 WORKERS: dict[str, dict] = {
     "story-writer": {
         "title": "故事创作（S1 主题规划）",
@@ -165,7 +167,7 @@ WORKERS: dict[str, dict] = {
                   "【主体】【动作事件】【镜头控制】【声音】四要素分段；i2v/chain 镜只写运动+运镜；"
                   "台词按约4.5字/秒核算，核算过程只写交接摘要严禁入提示词（指令式写法与算式入提示词会被工具拦截）；规格只放 duration（分辨率不填，系统按项目设定统一填入）；"
                   "逐条写法（素材绑定与引用带 @、声音特殊字符、排除项、镜头与动作、光影风格）一律按已注入上下文的 wan-video-prompting，这里不重复；"
-                  "官方写法模式库 happywan-prompt-recipes 不随上下文给出，动笔前先用 load_skill 加载一次全文，各份参考再按主 Skill「写法导航」按需加载。"
+                  "官方写法模式库已并入主 Skill，各份参考再按主 Skill「写法导航」用 load_skill 按需加载。"
                   "style/characters 逐字复用 canon 身份锁、不在每镜重复外观；anchors 登记全片设定图（角色设定图、场景锚点图、道具图；全片色调卡除外），"
                   "漏登用 storyboard_update 重设 anchors；"
                   "设定图按需附带：系统只把正文里出现其角色名 / 场景地点名的设定图带给该镜（不占逐镜 refs 的 @图N 编号），"
@@ -180,12 +182,12 @@ WORKERS: dict[str, dict] = {
                   "剧本镜头全部覆盖后向用户展示并交接（确认由 Supervisor 负责）。",
         "tools": ["storyboard_create", "storyboard_update", "storyboard_get",
                   "pipeline_get", "asset_list", "asset_get", "load_skill"],
-        # 三层渐进式披露（用户裁定：不一次性注入完）：只全文注入主 Skill；官方写法模式库 happywan-prompt-recipes
-        # 与各份参考文件不预注入，由 Worker 按主 Skill「写法导航」用 load_skill 按需加载
+        # 三层渐进式披露（用户裁定：不一次性注入完）：只全文注入主 Skill（官方写法模式库已并入其中）；
+        # 各份参考文件不预注入，由 Worker 按主 Skill「写法导航」用 load_skill 按需加载
         "skills": ["wan-video-prompting"],
         "model": "reasoning",
-        # 两个提示词 Skill 都要用：模式库全文与各份参考由 Worker 自己 load_skill（每份占一步），
-        # 步数预算在原有 14 步之上为加载留出 4 步（模式库全文 + 三份常用参考），不挤占写分镜与自检修订
+        # 参考文件由 Worker 自己 load_skill（每份占一步）：步数预算在原有 14 步之上为加载留出 4 步
+        # （常用参考如声音写法、进阶创作、景别速查、常见问题；模式库并入主 Skill 后不再单独占一步），不挤占写分镜与自检修订
         "max_steps": 18,
     },
     "gen-supervisor": {
@@ -193,12 +195,13 @@ WORKERS: dict[str, dict] = {
         "system": "你是生成督导 Worker：逐镜 generate_video（动作连续接缝传 chain_from_shot_id，关键镜 candidates=2-3），"
                   "归档即交接，产物由用户预览定夺（生成/审查分离：审查发生在生成之前，你不自行核查产物）。"
                   "只有在用户明确要求重做某镜时，先 load_skill wan-video-prompting，按用户要求"
-                  "（或用户要求做的检查结论）改写后重生成（动作因果链/运镜起落幅/台词时长预算），"
-                  "禁止原参数重试，更不要自行判定产物不行就重生成。"
+                  "（或用户要求做的检查结论）改写提示词或更换参考图后重生成（动作因果链/运镜起落幅/台词时长预算），"
+                  "不要原参数重试（会被幂等键拦截），更不要自行判定产物不行就重生成。"
                   "异步任务在途时结束交接（task_id 写入 summary），系统唤醒后 Supervisor 会再派你续跑。",
         "tools": ["generate_video", "task_status", "task_cancel", "fetch_video_frames",
                   "storyboard_get", "asset_list", "estimate_cost", "spawn_subagent", "load_skill"],
-        "skills": ["long-video-consistency"],
+        # 不绑主 Skill：逐镜生成的纪律已在角色提示词里；改写提示词时按需 load_skill wan-video-prompting（含一致性与重试纪律）
+        "skills": [],
         "model": "reasoning",
         "max_steps": 14,
     },
@@ -207,13 +210,17 @@ WORKERS: dict[str, dict] = {
         "system": "你是剪辑师 Worker：读分镜的接缝预设（storyboard_get 逐镜的 seam_to_next，接缝转场照预设落计划，不盲改；"
                   "分镜带有用户要求产生的接缝检查结论（storyboard_get 的 continuity_review）时则从其结论）"
                   "与剧本转场意图（storyboard_get 的 script_transitions：相邻两镜之间写了叠化/黑场/白场的，按 after_shot_idx 落到对应缝）；"
+                  "全片统一：转场样式只用 1–2 种（bridge 缝叠化 0.3–0.5 秒，chain/cut/match 缝硬切直连），调色预设全片一个；"
+                  "各镜原声（对白/环境）保留，配乐叠加其上，jcut_sec 可让下一场的声音先铺；"
+                  "trims 只裁掉起幅/落幅的废帧，不为凑时长裁掉有效内容；成片开头尽快进入钩子；"
                   "分镜视频已带按剧本生成的配乐（剧本音效里写了 BGM）时不再叠加配乐轨，避免两条配乐打架"
                   "→ edit_plan_create（逐缝转场/裁剪/字幕/调色/声音）→ compose_video 传 edit_plan_id 合成；"
                   "合成后交接，成片由用户预览定夺（不自行核查成片，不重生成镜头）。",
         "tools": ["edit_plan_create", "compose_video", "fetch_video_frames",
                   "storyboard_get", "asset_list", "asset_get",
                   "task_status", "estimate_cost", "load_skill"],
-        "skills": ["long-video-consistency"],
+        # 不绑主 Skill：剪辑工艺要点（接缝落计划、全片统一、裁剪）写在角色提示词与 edit_plan_create 工具说明里
+        "skills": [],
         "model": "fast",
         "max_steps": 10,
     },
@@ -231,7 +238,8 @@ WORKERS: dict[str, dict] = {
                   "你没有创作工具也不改工件：硬伤由 Supervisor 打回原 Worker 修订一轮。据实裁决，不吹毛求疵。",
         "tools": ["review_report", "review_asset",
                   "pipeline_get", "storyboard_get", "asset_list", "asset_get", "load_skill"],
-        "skills": ["review-craft", "long-video-consistency"],
+        # 接缝与跨镜一致性的审查口径已并入 review-craft（对照 wan-video-prompting 的逐缝裁决表）
+        "skills": ["review-craft"],
         "model": "reasoning_strong",
         "max_steps": 14,
     },
@@ -311,7 +319,7 @@ SCRIPT_CRITIQUE_PROMPT = (
 STORYBOARD_CRITIQUE_PROMPT = (
     "[自检修订轮] 分镜提示词已落库。按 wan-video-prompting 文末「自检流程」五步走：通读 → 对单 → 修订 → 复核 → 交接；"
     "对单按该清单的五组逐项过（A 组织与覆盖 / B 提示词写法 / C 声音与台词 / D 素材绑定与身份锁 / E 改稿纪律），工具结果带 [系统检测] 的项以它为准。"
-    "对照 wan-video-prompting 各节与常见问题 12 条（happywan-prompt-recipes 的 editing-and-fixes.md，未加载过先 load_skill）查写法问题（表情动作幅度、台词密度与语速、风格混杂、"
+    "对照 wan-video-prompting 各节与常见问题 12 条（其 references/editing-and-fixes.md，未加载过先 load_skill）查写法问题（表情动作幅度、台词密度与语速、风格混杂、"
     "跨镜服装道具不一致、空间方位、动作衔接、群像难区分）。最容易失分的几项重点看："
     f"连续的剧本镜头是否尽量组织进了同一次生成（单条尽量接近 {config.max_video_duration()} 秒，不是一个剧本镜头一条），转场写了叠化/黑场/白场的那一镜之后是否断开成条；"
     "每条是否可直接提交视频模型，规格与核算算式没有混进提示词；引用是否一律带 @、素材绑定三态（沿用/调整/排除）齐全，排除项写清排除什么与保留什么；"

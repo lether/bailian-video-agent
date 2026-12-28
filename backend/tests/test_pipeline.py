@@ -1772,8 +1772,8 @@ def test_non_realistic_style_contract():
     审查在生成前核对设定图画风。"""
     from backend.harness import skills, workers
     registry._ensure_loaded()
-    # 提示词侧（已有）：官方公式在按需加载的进阶参考里，主 Skill 写法导航指到它（不预注入）
-    adv = skills.load("happywan-prompt-recipes", ref="references/advanced-craft.md")
+    # 提示词侧（已有）：非写实风格公式在按需加载的进阶参考里，主 Skill 写法导航指到它（不预注入）
+    adv = skills.load("wan-video-prompting", ref="references/advanced-craft.md")
     assert "## 非写实风格" in adv and "风格词 + 主体动作 + 场景 + 重点视觉特征" in adv
     assert "非写实风格见 advanced-craft.md" in skills.load("wan-video-prompting")
     assert "skill_refs" not in workers.WORKERS["storyboarder"]
@@ -1865,19 +1865,18 @@ def test_storyboard_prompt_formula_contract():
 
 def test_prompt_writing_elements_contract():
     """官方「提示词要素写作」的逐要素写作标准进提示词 Skill（用户要求：写作要素和标准要写明）：
-    基础公式四要素与高级公式四段（整体设定、分镜设计各自的子项）逐项有写作标准，落在官方写法模式库 happywan-prompt-recipes；
-    提示词师主 Skill 给出每个官方要素在产线里的落点；声音类型的官方特殊字符（台词「」/音效{ }/语气「< >」/字幕" "）
+    基础公式四要素与高级公式四段（整体设定、分镜设计各自的子项）逐项有写作标准，与官方要素在产线里的落点表同在 wan-video-prompting「提示词公式」（原官方写法模式库 happywan-prompt-recipes 已并入该 Skill）；
+    落点表给出每个官方要素写在哪里；声音类型的官方特殊字符（台词「」/音效{ }/语气「< >」/字幕" "）
     在主 Skill 写成速查表并进自检——剧本的台词行与音效不带这些标记，转写进提示词时必须按官方标记改写。"""
     from backend.harness import skills
-    recipes = skills.load("happywan-prompt-recipes")
-    assert "## 写作要素与标准" in recipes and "官方两条公式" in recipes
+    main = skills.load("wan-video-prompting")
+    assert "官方两条公式" in main and "逐要素写作标准" in main
     for kw in ("前景、背景、空间氛围", "关键步骤和因果关系", "视频类型、核心事件、整体调性",
                "地点、时间、天气、空间关系", "稳定的音色或声线", "光线、色彩、材质、构图、质感、氛围",
                "跨镜头保持一致的外观、服装、道具归属、场景布局和画风",
                "景别、角度、构图、机位、焦点、镜头类型、运镜、切镜与衔接"):
-        assert kw in recipes, kw
-    main = skills.load("wan-video-prompting")
-    assert "官方要素在产线里的落点" in main and "写作要素与标准" in main
+        assert kw in main, kw
+    assert "官方要素在产线里的落点" in main
     assert "整体设定·场景" in main and "整体设定·全局控制" in main
     for marker in ("「 」", "{ }", "「< >」", '" "'):
         assert marker in main, marker
@@ -1886,22 +1885,22 @@ def test_prompt_writing_elements_contract():
 
 def test_prompt_elements_reference_contract():
     """官方「提示词要素写作」一节放不进正文的注意要点另立参考文档（用户要求）：
-    happywan-prompt-recipes/references/prompt-elements.md 收公式升级条件、每类素材能参考什么、镜头编号与时间戳两种写法、
-    负向提示对照表与官方 30 秒完整示例；模式库正文与进阶创作参考（advanced-craft）各留一条软链接指向它。"""
+    wan-video-prompting/references/prompt-elements.md 收公式升级条件、每类素材能参考什么、镜头编号与时间戳两种写法、
+    负向提示对照表与官方 30 秒完整示例；主 Skill 正文（写法导航 + 低频参考）与进阶创作参考（advanced-craft）各留一条软链接指向它。"""
     from backend.harness import skills
-    ref = skills.load("happywan-prompt-recipes", ref="references/prompt-elements.md")
+    ref = skills.load("wan-video-prompting", ref="references/prompt-elements.md")
     for heading in ("## 动笔顺序与公式升级条件", "## 引用参考素材", "## 分镜与时间戳", "## 负向提示",
                     "## 官方完整示例"):
         assert heading in ref, heading
     for kw in ("镜头编号写法", "时间戳写法", "00:00.0–00:03.1", "保留雨声和脚步声",
                "概要 → 参考素材绑定 → 整体设定 → 分镜设计"):
         assert kw in ref, kw
-    # 软链接：模式库正文（写作要素一节 + L3 索引）与进阶创作参考里都能找到它
-    recipes = skills.load("happywan-prompt-recipes")
-    assert "见 references/prompt-elements.md" in recipes and "提示词要素写作注意要点" in recipes
-    assert "references/prompt-elements.md" in skills.load("happywan-prompt-recipes", ref="references/advanced-craft.md")
+    # 软链接：主 Skill 正文（写法导航 + 低频参考 + L3 索引）与进阶创作参考里都能找到它
+    main = skills.load("wan-video-prompting")
+    assert "见 references/prompt-elements.md" in main and "提示词要素写作注意要点" in main
+    assert "references/prompt-elements.md" in skills.load("wan-video-prompting", ref="references/advanced-craft.md")
     # 要素写作里「详见…」指到进阶创作技巧的内容（单镜写法/光影对照表/非写实口径），进阶创作参考里要有落点
-    adv = skills.load("happywan-prompt-recipes", ref="references/advanced-craft.md")
+    adv = skills.load("wan-video-prompting", ref="references/advanced-craft.md")
     for kw in ("可以交织着写", "先分主次", "闪光灯", "冷暖交织", "默认延续参考素材的风格"):
         assert kw in adv, kw
 
@@ -2317,16 +2316,21 @@ def test_storyboarder_prompt_chain_contract():
     assert "A 组织与覆盖 / B 提示词写法 / C 声音与台词 / D 素材绑定与身份锁 / E 改稿纪律" in critique
     assert "对单按五组检查表逐项过" not in critique
     assert "## 自检流程" in skill and "- [ ] 组织正确" in skill
-    # 写法导航：按动笔步骤指向唯一出处；官方模式库与参考不预注入，导航写明按需加载
+    # 写法导航：按动笔步骤指向唯一出处；官方写法模式库已并入本页，各份参考不预注入，导航写明按需加载
     assert "## 写法导航" in skill and skill.index("## 写法导航") < skill.index("## 拟写流程")
     assert "已注入" not in skill and "预注入" not in skill
     assert "load_skill" in role_prompt and "按需加载" in role_prompt
-    recipes = skills.load("happywan-prompt-recipes")
-    for ref in ("references/sound-craft.md（按需加载）", "references/advanced-craft.md（按需加载）",
-                "references/editing-and-fixes.md（按需加载）"):
-        assert ref in recipes, ref
+    for name in ("sound-craft", "advanced-craft", "editing-and-fixes"):
+        assert f"references/{name}.md（按需加载" in skill, name       # 导航写明按需加载（进阶创作一行为「按需加载：…」）
+    assert "happywan-prompt-recipes" not in skill            # 模式库并入后不残留对旧 Skill 的加载入口
     # 篇幅守卫：派发时注入的只有角色提示词 + 纪律 + 主 Skill + Skill 摘要目录（L1）；
-    # 模式库全文与各份参考按需加载，不计入——加回来等于又一次一次性注入完
+    # 各份参考按需加载，不计入——加回来等于又一次一次性注入完
     ctx = "\n".join([role_prompt, workers.WORKER_DISCIPLINE, skill, skills.summary()])
     assert len(role_prompt) <= 2000 and len(critique) <= 1000
-    assert len(ctx) <= 24500, len(ctx)
+    # 上限 24500 → 26000：long-video-consistency 并入后，逐缝裁决表首次进提示词师上下文（补缺口，非重复——
+    # 与本页已有规则重复的排查条目已压掉；此前该表只注入生成督导/剪辑师/审查官）
+    # 上限 26000 → 29000：官方写法模式库 happywan-prompt-recipes 并入——此前它动笔前必读、每次派发都要 load_skill 一次
+    # （常驻 21898 + 模式库全文 6410）；并入时只搬主 Skill 没有的写法（逐要素写作标准、官方参考图片 9 模式与参考音频 5 任务、
+    # 空间移动与道具变化、同一物品命名），与主 Skill 重复的两条公式、声音特殊字符表、素材编号规则、通用写法规则不搬。
+    # 合并后常驻 28743，仍低于此前「常驻 + 必读模式库」的合计，且省一步加载
+    assert len(ctx) <= 29000, len(ctx)

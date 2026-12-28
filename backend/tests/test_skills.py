@@ -24,22 +24,58 @@ def test_l1_summary_stays_thin():
 
 def test_builtin_skills_all_bound():
     """内置 Skill 必须有明确的 Worker 依赖：无人使用的内置 Skill 只占 System 目录、实际无人使用
-    （九阶段产线地图 longform-pipeline 即因此删除）。依赖有两种：主 Skill 由 Worker 的 skills 全文注入；
-    按需加载的 Skill 不预注入（三层披露），但依赖它的角色主 Skill 必须留有 load_skill 加载入口。
+    （九阶段产线地图 longform-pipeline 即因此删除）。内置 Skill 都是某个 Worker 的主 Skill，由 Worker 的 skills 全文注入；
     用户自定义 Skill 供 Supervisor 按需加载，不受此约束。"""
     from backend.harness import workers
 
     names = {s["name"] for s in skills.list_skills()}
     bound = {name for spec in workers.WORKERS.values() for name in spec["skills"]}
     assert bound <= names, f"Worker 引用了不存在的 Skill: {sorted(bound - names)}"
-    on_demand = {"happywan-prompt-recipes": "storyboarder"}      # 不预注入的内置 Skill → 依赖它的角色
     unbound = [s["name"] for s in skills.list_skills()
-               if not s["custom"] and s["name"] not in bound and s["name"] not in on_demand]
+               if not s["custom"] and s["name"] not in bound]
     assert not unbound, f"未被任何 Worker 使用的内置 Skill: {unbound}"
-    for name, role in on_demand.items():
-        assert name in names, f"on_demand 声明了不存在的 Skill: {name}"
-        main = "\n".join(skills.load(s) for s in workers.WORKERS[role]["skills"])
-        assert f'load_skill(name="{name}"' in main, f"{role} 的主 Skill 没有指向 {name} 的加载入口"
+
+
+def test_prompt_recipes_merged_into_wan_video_prompting():
+    """提示词师的两个 Skill 已合并为一个（用户裁定）：原按需加载的官方写法模式库 happywan-prompt-recipes 并入主 Skill
+    wan-video-prompting——常用写法（逐要素写作标准、官方参考图片 9 模式与参考音频 5 任务、空间移动与道具变化、同一物品命名）
+    进主 Skill 正文，六份参考文件随之迁为主 Skill 的 L3 参考；不再有「动笔前先加载模式库全文」这一步。"""
+    from backend.harness import workers
+
+    assert "happywan-prompt-recipes" not in {s["name"] for s in skills.list_skills()}
+    main = skills.load("wan-video-prompting")
+    for needle in ("逐要素写作标准", "官方两条公式", "官方参考图片 9 模式", "官方参考音频 5 任务",
+                   "起点→路径→终点→朝向", "同一物品全片同一名称", "每个音效都有画面内或明确的画外声源"):
+        assert needle in main, needle
+    refs = skills.list_refs("wan-video-prompting")
+    for ref in ("advanced-craft", "editing-and-fixes", "example-recipes", "prompt-elements",
+                "reference-materials", "sound-craft"):
+        path = f"references/{ref}.md"
+        assert path in refs and path in main and skills.load("wan-video-prompting", ref=path), ref
+    assert workers.WORKERS["storyboarder"]["skills"] == ["wan-video-prompting"]
+    assert "happywan-prompt-recipes" not in workers.WORKERS["storyboarder"]["system"]
+    assert "load_skill" in workers.WORKERS["storyboarder"]["system"] and "按需加载" in workers.WORKERS["storyboarder"]["system"]
+    assert "happywan-prompt-recipes" not in workers.STORYBOARD_CRITIQUE_PROMPT
+    assert "references/editing-and-fixes.md" in workers.STORYBOARD_CRITIQUE_PROMPT
+
+
+def test_consistency_principles_merged_into_craft_skills():
+    """原独立 Skill long-video-consistency 已删除（用户裁定：一致性原则并入其他 Skill，不单独成册）：
+    逐缝裁决表、首尾帧咬合、选片与重试纪律归 wan-video-prompting（提示词师据此填 seam_to_next），审查口径归 review-craft。
+    生成督导与剪辑师不写提示词，不绑主 Skill：主 Skill 每次派发都全文重注入，不为它们预付一整份提示词工艺，
+    改写提示词时再按需 load_skill。"""
+    from backend.harness import workers
+
+    prompt_craft = skills.load("wan-video-prompting")
+    for needle in ("逐缝裁决表", "chain 续写", "cut 硬切", "match cut", "bridge 桥接",
+                   "主体大小差≤20%", "原参数重试会被幂等键拦截"):
+        assert needle in prompt_craft, needle
+    review = skills.load("review-craft")
+    assert "接缝预设逐缝合理" in review and "跨镜连续" in review
+    assert "long-video-consistency" not in skills.summary()
+    assert workers.WORKERS["gen-supervisor"]["skills"] == [] and workers.WORKERS["editor"]["skills"] == []
+    assert workers.WORKERS["reviewer"]["skills"] == ["review-craft"]
+    assert "load_skill wan-video-prompting" in workers.WORKERS["gen-supervisor"]["system"]
 
 
 def test_l2_appends_ref_index():

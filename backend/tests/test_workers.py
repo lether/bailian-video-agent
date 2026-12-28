@@ -687,52 +687,55 @@ async def test_storyboarder_one_pass_critique_round(db, project, session, monkey
 
 
 def test_storyboarder_context_progressive_disclosure(db, project):
-    """提示词师上下文走三层渐进式披露（用户裁定：不一次性注入完）：只全文注入主 Skill wan-video-prompting（L2）；
-    官方写法模式库 happywan-prompt-recipes 与各份参考文件不预注入，模式库只在「其他可用 Skills」目录里留一行摘要（L1），
-    由 Worker 按主 Skill「写法导航」用 load_skill 按需加载模式库全文与参考（L2/L3）。"""
+    """提示词师上下文走三层渐进式披露（用户裁定：不一次性注入完）：只全文注入唯一的主 Skill wan-video-prompting（L2）——
+    官方写法模式库已并入它（原独立 Skill happywan-prompt-recipes 已删除，不再有「动笔前先加载模式库全文」这一步）；
+    各份参考文件不预注入，由 Worker 按主 Skill「写法导航」用 load_skill 按需加载（L3）。"""
     from backend.harness import skills
 
     spec = workers.WORKERS["storyboarder"]
 
     system = workers.build_messages(db, project, "storyboarder", "S4 据剧本切镜")[0]["content"]
     assert "# Skill: wan-video-prompting\n" in system
-    assert "# Skill: happywan-prompt-recipes\n" not in system            # 模式库不预注入：全文靠 Worker 按需 load_skill
+    assert "官方参考图片 9 模式" in system and "官方参考音频 5 任务" in system   # 模式库已并入主 Skill：常用写法常驻上下文
     assert spec["skills"] == ["wan-video-prompting"] and "skill_refs" not in spec
     assert "# Skill 参考" not in system and system.count("# Skill: ") == 1   # 参考文件与其他 Skill 都不预注入
-    assert "- happywan-prompt-recipes:" in system                            # 模式库：L1 摘要
+    assert "happywan-prompt-recipes" not in system                          # 旧模式库不再单列一行摘要
     assert 'load_skill(name="wan-video-prompting", ref="相对路径")' in system  # L2 全文自带 L3 参考索引
     for ref in ("references/shot-grammar.md", "references/relay-contracts.md", "templates/storyboard-template.md"):
         assert ref in system, ref
     # 导航：主 Skill 写明动笔前按什么条件加载哪份参考，角色提示词指回这份导航
     skill = skills.load("wan-video-prompting")
-    assert 'load_skill(name="happywan-prompt-recipes")' in skill                # 模式库全文：动笔前必读（L2）
-    assert 'load_skill(name="happywan-prompt-recipes", ref="references/sound-craft.md")' in skill
+    assert 'load_skill(name="wan-video-prompting", ref="references/sound-craft.md")' in skill
     for ref in ("references/advanced-craft.md", "references/editing-and-fixes.md", "references/shot-grammar.md"):
         assert ref in skill, ref
     assert "已注入" not in skill and "预注入" not in skill
     assert "load_skill" in spec["system"] and "按需加载" in spec["system"]
-    # L3：原先预注入的写法内容都能按需读到
-    pool = skill + skills.load("happywan-prompt-recipes")
+    # 模式库正文并入主 Skill：原先要动笔前加载全文才读到的常用写法，现在常驻在主 Skill 里
+    for needle in ("官方两条公式", "逐要素写作标准", "官方参考图片 9 模式", "官方参考音频 5 任务"):
+        assert needle in skill, needle
+    # 模式库带的六份参考随之迁入主 Skill 的 L3 索引，细则仍按需读到
+    for ref in ("prompt-elements", "reference-materials", "sound-craft", "advanced-craft", "editing-and-fixes", "example-recipes"):
+        path = f"references/{ref}.md"
+        assert path in skill and path in skills.list_refs("wan-video-prompting"), path
+    pool = skill
     for ref in ("advanced-craft", "sound-craft", "editing-and-fixes"):
-        pool += skills.load("happywan-prompt-recipes", ref=f"references/{ref}.md")
-    for needle in ("官方两条公式", "参考图片怎么用", "参考音频怎么用", "通用写法规则",
-                   "复合运镜", "特殊字符区分声音类型", "常见问题 12 条"):
+        pool += skills.load("wan-video-prompting", ref=f"references/{ref}.md")
+    for needle in ("复合运镜", "特殊字符区分声音类型", "常见问题 12 条"):
         assert needle in pool, needle
     # 没有任何角色由代码预注入参考文件
     for other_role, other_spec in workers.WORKERS.items():
         assert "skill_refs" not in other_spec, other_role
-    # 优化 Skill 是提示词师的依赖，按内置工艺库保护（不能从技能面板删除）；自检修订轮同样对照它的规则
-    meta = {s["name"]: s for s in skills.list_skills()}["happywan-prompt-recipes"]
-    assert meta["custom"] is False
-    assert "happywan-prompt-recipes" in workers.STORYBOARD_CRITIQUE_PROMPT
+    # 自检修订轮对照主 Skill 的常见问题参考
+    assert "references/editing-and-fixes.md" in workers.STORYBOARD_CRITIQUE_PROMPT
     # 只给提示词师：其他角色的上下文不连带注入（Skill 目录里可见一行摘要）
     for role in ("story-writer", "screenwriter", "asset-manager", "gen-supervisor", "reviewer", "editor"):
         other = workers.build_messages(db, project, role, "x")[0]["content"]
-        assert "# Skill: happywan-prompt-recipes" not in other and "# Skill 参考" not in other, role
+        assert "# Skill: wan-video-prompting\n" not in other and "# Skill 参考" not in other, role
 
 
 async def test_storyboarder_loads_craft_on_demand(db, project, session, monkeypatch):
-    """三层披露在一次派发内走得通：模式库与参考不预注入，提示词师动笔前先加载模式库全文（L2）、再按需加载参考（L3），
+    """三层披露在一次派发内走得通：参考不预注入，提示词师动笔前按主 Skill「写法导航」按需加载参考（L3）——
+    官方写法模式库已并入主 Skill，不再有「先加载模式库全文」这一步；
     加载到的全文进它自己的上下文（不被通用截断），随后的落库与自检修订轮都读得到；
     交接 artifacts 只带 DB 工件事实，不夹带读进来的 Skill 参考——夹带会撑爆 dispatch_worker 返回的通用截断，挤掉分镜 ID。"""
     from backend.harness import skills
@@ -751,13 +754,10 @@ async def test_storyboarder_loads_craft_on_demand(db, project, session, monkeypa
 
     async def fake_chat(messages, **kw):
         seen.append(messages)
-        if len(seen) == 1:                                   # 动笔前先加载官方写法模式库全文（L2）
+        if len(seen) == 1:                                   # 动笔前按需加载声音写法参考（L3）
             return {"text": "", "usage": {}, "tool_calls": [{"id": "l1", "name": "load_skill", "arguments": json.dumps({
-                "name": "happywan-prompt-recipes"})}]}
-        if len(seen) == 2:                                   # 再按需加载声音写法参考（L3）
-            return {"text": "", "usage": {}, "tool_calls": [{"id": "l2", "name": "load_skill", "arguments": json.dumps({
-                "name": "happywan-prompt-recipes", "ref": "references/sound-craft.md"})}]}
-        if len(seen) == 3:
+                "name": "wan-video-prompting", "ref": "references/sound-craft.md"})}]}
+        if len(seen) == 2:
             return {"text": "", "usage": {}, "tool_calls": [{"id": "c1", "name": "storyboard_create", "arguments": json.dumps({
                 "shots": [{"prompt": "海浪推上沙滩又缓缓退去，远景固定机位，起幅全景落幅停在浪尖",
                            "duration": 4, "beat_idx": 0}]})}]}
@@ -765,20 +765,21 @@ async def test_storyboarder_loads_craft_on_demand(db, project, session, monkeypa
 
     monkeypatch.setattr(llm, "chat", fake_chat)
     r = await workers.run_worker(db, session, project, "storyboarder", "S4 据剧本切镜")
-    assert r["steps"] == 4 and r["summary"] == "分镜提示词完成，交接"
-    # 派发时的上下文没带模式库与参考
+    assert r["steps"] == 3 and r["summary"] == "分镜提示词完成，交接"
+    # 派发时的上下文已带主 Skill 全文（官方写法模式库常驻其中），没带参考文件
     first = seen[0][0]["content"]
-    assert "# Skill: happywan-prompt-recipes" not in first and "# Skill 参考" not in first
-    # 加载到的全文进了提示词师自己的上下文，自检修订轮（第 4 次调用）仍读得到
-    recipes = skills.load("happywan-prompt-recipes")
-    craft = skills.load("happywan-prompt-recipes", ref="references/sound-craft.md")
-    tool_msgs = [m for m in seen[3] if m["role"] == "tool"]
-    assert [json.loads(m["content"])["content"] for m in tool_msgs[:2]] == [recipes, craft]
-    assert any(m["role"] == "user" and m["content"].startswith("[自检修订轮]") for m in seen[3])
+    assert "# Skill: wan-video-prompting\n" in first and "官方参考音频 5 任务" in first
+    assert "# Skill 参考" not in first and "演唱公式" not in first
+    # 加载到的全文进了提示词师自己的上下文，自检修订轮（第 3 次调用）仍读得到
+    craft = skills.load("wan-video-prompting", ref="references/sound-craft.md")
+    tool_msgs = [m for m in seen[2] if m["role"] == "tool"]
+    assert [json.loads(m["content"])["content"] for m in tool_msgs[:1]] == [craft]
+    assert any(m["role"] == "user" and m["content"].startswith("[自检修订轮]") for m in seen[2])
     # 交接只带 DB 工件事实：读进来的 Skill 参考不进 artifacts
     assert [a["tool"] for a in r["artifacts"]] == ["storyboard_create"]
-    # 加载占步：步数预算为加载留出余量——模式库全文加三份常用参考各占一步，不挤占写分镜与自检修订原有的 14 步
-    assert workers.WORKERS["storyboarder"]["max_steps"] >= 14 + 4
+    # 加载占步：步数预算为加载留出余量——模式库并入主 Skill 后不再单独占一步，余量留给按需加载的常用参考，
+    # 不挤占写分镜与自检修订原有的 14 步
+    assert workers.WORKERS["storyboarder"]["max_steps"] >= 14 + 3
 
 
 def test_worker_context_degrades_when_skill_unavailable(db, project, monkeypatch, caplog):

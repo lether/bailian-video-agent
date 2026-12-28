@@ -149,12 +149,13 @@ export interface ProjectModal {
   saving: boolean;
 }
 
-/* 参考图悬停浮层（#mc-pop）：锚定在提及芯片下方，视口坐标 */
+/* 引用悬停浮层（#mc-pop）：锚定在提及 / 音频引用芯片下方，视口坐标 */
 export interface McPop {
   aid: string;
   left: number;
   top: number;
   bottom: number;
+  label?: string; // 芯片上的文字（如 @音频2）：音频浮层里点明是哪段引用
 }
 
 export interface AppState {
@@ -202,7 +203,7 @@ export interface AppState {
   /* 提示词 */
   promptEdit: any | null;
   promptLive: any | null;
-  mcPop: McPop | null; // 参考图悬停浮层
+  mcPop: McPop | null; // 引用悬停浮层（参考图缩略图 / 音频说明与试听）
   /* 素材 */
   assetLive: any | null;
   ad: import("./assetEditor").AdState | null; // 素材工作台状态（关闭弹层后保留：在途生成任务要接着收口）
@@ -220,6 +221,7 @@ export interface AppState {
   paused: boolean;
   stopping: boolean;
   stopAt: number;
+  turnSeq: number; // 回合开跑（turn_started）的累计次数：对账请求发出后次数变了，说明那份运行状态快照早于新回合，见 restoreGate
   esOpen: boolean;
   draft: string;
   attachments: File[];
@@ -305,6 +307,7 @@ export const store = createStore<AppState>({
   paused: false,
   stopping: false,
   stopAt: 0,
+  turnSeq: 0,
   esOpen: false,
   draft: "",
   attachments: [],

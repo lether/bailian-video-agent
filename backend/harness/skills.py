@@ -70,18 +70,52 @@ def _zip_entries(zf: zipfile.ZipFile) -> list[tuple[zipfile.ZipInfo, str]]:
     return out
 
 
+_BLOCK = re.compile(r"^[|>][+-]?\d*$")   # YAML 块标量指示符：| 保留换行、> 折叠成空格；- / + 管尾换行
+
+
+def _block_text(block: list[str], folded: bool) -> str:
+    """块标量正文：去掉公共缩进；| 保留换行，> 把段内换行折成空格（空行仍落成换行）；首尾空白去掉。"""
+    indent = min((len(l) - len(l.lstrip()) for l in block if l.strip()), default=0)
+    body = [l[indent:].strip() for l in block]
+    if not folded:
+        return "\n".join(body).strip()
+    paras, cur = [], []
+    for l in body:
+        if l:
+            cur.append(l)
+        elif cur:
+            paras.append(" ".join(cur))
+            cur = []
+    if cur:
+        paras.append(" ".join(cur))
+    return "\n".join(paras).strip()
+
+
 def _frontmatter(text: str) -> dict:
-    """解析 YAML frontmatter 顶层 key: value（不引第三方依赖）。"""
+    """解析 YAML frontmatter 顶层 key: value（不引第三方依赖）。
+    值支持块标量（description: >- 后换行缩进的多行写法，外部 Skill 常见），其余按单行取值。"""
     lines = text.splitlines()
     if not lines or lines[0].strip() != "---":
         return {}
     meta = {}
-    for line in lines[1:]:
+    i = 1
+    while i < len(lines):
+        line = lines[i]
         if line.strip() == "---":
             break
-        if ":" in line and not line.startswith((" ", "\t", "#")):
-            k, v = line.split(":", 1)
-            meta[k.strip()] = v.strip().strip("'\"")
+        i += 1
+        if ":" not in line or line.startswith((" ", "\t", "#")):
+            continue
+        k, v = line.split(":", 1)
+        v = v.strip()
+        if _BLOCK.match(v):
+            block = []
+            while i < len(lines) and lines[i].strip() != "---" and (not lines[i].strip() or lines[i][0] in " \t"):
+                block.append(lines[i])
+                i += 1
+            meta[k.strip()] = _block_text(block, v[0] == ">")
+        else:
+            meta[k.strip()] = v.strip("'\"")
     return meta
 
 

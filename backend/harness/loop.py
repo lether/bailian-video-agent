@@ -332,7 +332,10 @@ async def run_turn(db, session_id: str, user_text: str, system_event: bool = Fal
             m = _save_message(db, session_id, "user", content)
             events.emit(db, session_id, "user_message",
                         {"text": user_text, "system_event": system_event, "id": m.id})
-        db.commit()  # 进入长 LLM await（压缩/推理）前释放写事务：pre_saved 路径无 emit，需显式提交
+        # 回合开跑即通知界面，并连带提交 running 状态（事件即事实）：进入长 LLM await（压缩/推理）前释放写事务。
+        # 自动唤醒、队列依次发送、停止后的「继续」续跑都不是界面发起的——没有这个事件，界面不知道回合已在跑，
+        # 发送键不进入处理中、等待指示也不出现（Agent 在自动执行，按钮却显示成空闲的发送键）
+        events.emit(db, session_id, "turn_started", {"system_event": system_event})
         await context.maybe_compress(db, session)
         messages = context.build(db, session, project)
         await _continue(db, session, project, messages, partial, outcome)

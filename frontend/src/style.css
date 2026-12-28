@@ -138,6 +138,8 @@ svg { display: block }
 .sb-row .achip { display: flex; align-items: center; gap: 4px; max-width: 110px; background: var(--gray-bg2); border: 1px solid var(--line2); border-radius: 6px; padding: 3px 7px; color: var(--lime-ink); font-size: 11px; font-weight: 700; cursor: pointer }
 .sb-row .achip span { color: var(--sub); font-weight: 400; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
 .sb-row .achip:hover { border-color: var(--lime-ink) }
+/* 正在试听的音频芯片：与播放实例的「暂停」状态同步 */
+.sb-row .achip.on { border-color: var(--lime-ink); background: #ecfccb }
 /* 提示词里出镜、说话，但项目里还没有绑定音色的角色：虚线芯片提示去补音色样本（绑定后提示词自动带上音色参考） */
 .sb-row .achip.novoice { border-style: dashed; border-color: var(--line); color: var(--sub); cursor: help; max-width: 136px }
 
@@ -352,11 +354,22 @@ textarea.sp-in { display: block; resize: none; overflow: hidden; min-height: 1.8
 /* 带参考图的提及：虚线下划线标出可点，悬停浮出对应参考图（.mc-pop），点击打开预览 */
 .mc-ref { text-decoration: underline dotted; text-underline-offset: 3px; cursor: pointer }
 .mc-ref:hover { box-shadow: 0 0 0 2px rgba(0,0,0,.07); border-radius: 4px }
+/* 音频引用（@音频N）：蓝色区别于参考图；悬停浮出这段声音的说明与试听按钮，点击试听、再点暂停。
+   音符用伪元素画（不进 innerText：失焦保存的提示词里不会多出字符） */
+.mc-audio { background: #e0f2fe; color: #0369a1 }
+.mc-audio::before { content: "♪ " }
+.mc-audio.on { box-shadow: 0 0 0 2px rgba(3,105,161,.3); border-radius: 4px }
 /* 参考图悬停浮层：挂在 body 下 fixed 定位，不被提示词框的滚动区裁切；层级低于弹窗与时间线浮层 */
 .mc-pop { position: fixed; z-index: 45; display: none; width: 220px; padding: 8px; background: #fff; border: 1px solid var(--line2); border-radius: 10px; box-shadow: var(--shadow-md); pointer-events: none; transform-origin: 0 0 }
 .mc-pop.on { display: block; animation: pop-in var(--t-fast) var(--ease-out) }
 .mc-pop img { display: block; width: 100%; max-height: 170px; object-fit: contain; background: var(--gray-bg2); border-radius: 6px }
 .mc-pop b { display: block; margin-top: 6px; font-size: 12px; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+/* 音频浮层：要能点里面的试听按钮，接收鼠标（参考图浮层仍不拦截鼠标）；鼠标从芯片移进浮层时保留，移出即收起 */
+.mc-pop.audio { width: 268px; pointer-events: auto; cursor: default }
+.mc-pop.audio b { margin-top: 0; font-size: 13px }
+.mc-pop-sub { display: block; margin-top: 4px; font-size: 12px; line-height: 1.5; color: var(--sub) }
+.mc-pop-play { margin-top: 10px }
+.mc-pop-play.on { background: var(--lime-ink); border-color: var(--lime-ink) }
 /* 提示词常驻编辑框：富文本直改（芯片原子不可拆），失焦自动保存。
    尺寸与同行元素对齐：最小高度 = 一行引用缩略图（46 图 + 名称），高度随内容生长到上限，超出则框内滚动，
    并撑满整行 —— 底边与右侧竖排的引用/音频/预览对齐 */

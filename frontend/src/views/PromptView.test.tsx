@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { store } from "../state";
+import { McPop } from "../ui/McPop";
 import { PromptView } from "./PromptView";
 
 /* 提示词视图：空态 / 按场分组的提示词表与目录 / 常驻编辑框保存 / 创作直播 */
@@ -16,6 +17,7 @@ const reset = (patch: Record<string, unknown> = {}) =>
     promptEdit: null,
     promptLive: null,
     mcPop: null,
+    adAudioId: null,
     ...patch,
   } as any);
 
@@ -186,6 +188,77 @@ describe("PromptView", () => {
     expect(chips[1].getAttribute("title")).toBe("老屋客厅 · 按需自动附带：提示词正文提到了对应的角色 / 场景，生成这一镜时才带上");
     // 没有附带设定图的镜头不出现标记
     expect(document.querySelector("#pw-row-1 .refchip")).toBeNull();
+  });
+
+  it("提示词里的 @音频N：着色成音频芯片，悬停浮出声音说明；点击芯片试听、再点暂停，引用音频列同样点击试听", async () => {
+    const au = { id: "au1", kind: "audio", description: "音色·阿满｜沉稳", character: "阿满", duration_sec: 8.5 };
+    const note =
+      "[声音参考] 阿满的说话音色参考@音频1，只借用音色，不使用@音频1 的原台词、背景音乐或其他声音；台词按本镜所写。";
+    const prompt = `图1：@阿满 推门进来\n${note}`;
+    reset({
+      sb: {
+        ...SB,
+        shots: [
+          { ...SB.shots[0], prompt, audio_refs: [], voice_refs: [{ asset_id: "au1", character: "阿满", num: 1 }], voice_note: note, audio_order: ["au1"] },
+          ...SB.shots.slice(1),
+        ],
+      },
+      script: SCRIPT,
+      assets: [...ASSETS, au],
+      voices: { 阿满: "au1" },
+      preview: null,
+    });
+    render(
+      <>
+        <PromptView />
+        <McPop />
+      </>,
+    );
+    const box = document.getElementById("prompt-list") as HTMLElement;
+    const edit = box.querySelector("#pw-row-0 .desc-edit") as HTMLElement;
+    // 音色参考句里的两处 @音频1 都按本镜音频数组对到音色样本；芯片文字不变（失焦保存读的就是编辑框文字）
+    const chips = edit.querySelectorAll(".mc-audio");
+    expect(chips).toHaveLength(2);
+    expect(chips[0].getAttribute("data-maid")).toBe("au1");
+    expect(chips[0]).toHaveAttribute("data-kind", "audio");
+    expect(edit.textContent).toBe(prompt);
+    // 悬停：浮出这段声音的说明与试听按钮（与参考图浮层同一个入口）
+    expect(document.getElementById("mc-pop")).toBeNull();
+    fireEvent.mouseOver(chips[0]);
+    const pop = document.getElementById("mc-pop") as HTMLElement;
+    expect(pop).toHaveClass("audio");
+    expect(pop).toHaveTextContent("♪ 阿满的音色@音频1 · 角色固定音色，生成时附带，只借用音色 · 8.5 秒▶ 试听");
+    // 点击芯片：试听（与角色卡、对话里的试听条共用一个播放实例），芯片标出播放中，浮层里的按钮同步成暂停
+    fireEvent.click(chips[0]);
+    expect(store.get().adAudioId).toBe("au1");
+    expect(store.get().preview).toBeNull(); // 音频引用不再打开素材预览
+    expect(chips[0]).toHaveClass("on");
+    expect(document.getElementById("mc-pop")).toHaveTextContent("❚❚ 暂停");
+    // 点浮层里的按钮：暂停
+    fireEvent.click(document.querySelector("#mc-pop .mc-pop-play") as HTMLElement);
+    expect(store.get().adAudioId).toBeNull();
+    expect(chips[0]).not.toHaveClass("on");
+    // 再点芯片试听、再点一次暂停
+    fireEvent.click(chips[0]);
+    expect(store.get().adAudioId).toBe("au1");
+    fireEvent.click(chips[0]);
+    expect(store.get().adAudioId).toBeNull();
+    // 鼠标移出芯片：浮层延迟收起（留给鼠标移进浮层的间隙）
+    expect(document.getElementById("mc-pop")).not.toBeNull();
+    fireEvent.mouseOut(chips[0]);
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 220));
+    });
+    expect(document.getElementById("mc-pop")).toBeNull();
+    // 引用音频列：点击试听、再点暂停（原先打开素材预览，与提示里写的「点击试听」不一致）
+    const a = box.querySelector("#pw-row-0 .achip[data-aid='au1']") as HTMLElement;
+    expect(a).toHaveTextContent("♪阿满");
+    fireEvent.click(a);
+    expect(store.get().adAudioId).toBe("au1");
+    expect(a).toHaveClass("on");
+    expect(a).toHaveTextContent("❚❚阿满");
+    fireEvent.click(a);
+    expect(store.get().adAudioId).toBeNull();
   });
 
   it("创作直播期间由实时草稿接管：按场分组、光标挂在正在写的镜头、垫后旧稿标「旧稿」", () => {

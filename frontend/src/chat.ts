@@ -595,6 +595,7 @@ export async function restoreGate(): Promise<void> {
   if (!s.sid) return;
   const sid = s.sid;
   const reqAt = Date.now(); // 队列快照的请求时刻：响应回来前队列若已有更新（事件、本地操作），这份快照作废，见 syncQueue
+  const seq0 = store.get().turnSeq; // 请求发出时的回合开跑次数：应答回来前又开了新回合，这份运行状态快照就早于新回合
   let p: any;
   try {
     p = await api(`/api/sessions/${sid}/pending`);
@@ -604,7 +605,8 @@ export async function restoreGate(): Promise<void> {
   const cur = store.get();
   if (cur.sid !== sid) return;
   // live=false：库中的 running 只是残留（没有回合在跑），按空闲处理，不让界面干等一个不存在的回合
-  const busy = p.status === "running" && p.live !== false;
+  // turnSeq 变了：请求发出后界面已得知新回合开跑（turn_started），这份快照取在新回合起跑之前，不拿它把运行中改回空闲
+  const busy = (p.status === "running" && p.live !== false) || cur.turnSeq !== seq0;
   store.set({ busy, stopping: busy ? cur.stopping : false, paused: !!p.paused });
   syncQueue({ queued: p.queue || [] }, reqAt);
   if (p.status === "awaiting_confirmation" && p.pending) renderGate(p.pending);

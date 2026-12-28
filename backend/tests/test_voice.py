@@ -180,6 +180,8 @@ async def test_voice_sample_hung_on_shot_still_noted(db, project, session, monke
     assert view[0]["audio_refs"] == [voice.id, bgm.id] and view[0]["voice_refs"] == []   # 引用列不重复列出样本
     assert view[0]["prompt"].endswith(note1) and view[0]["voice_note"] == note1
     assert view[1]["voice_note"] == note2
+    # 提示词里的 @音频N 按音频数组的序号对到素材（提示词页据此着色、悬停试听）：显式引用在前，编号与参考句一致
+    assert view[0]["audio_order"] == [voice.id, bgm.id] and view[1]["audio_order"] == [bgm.id, voice.id]
     _, p = await _gen(db, session, shots[0]["shot_id"], "g1")
     assert len(p["input"]["ref_audios_url"]) == 2 and p["input"]["prompt"].endswith(note1)
     _, p = await _gen(db, session, shots[1]["shot_id"], "g2")
@@ -213,7 +215,9 @@ async def test_storyboard_view_exposes_voice_refs(db, project, session, monkeypa
     assert nums == {"林小满": 2, "母亲": 3} and {v["asset_id"] for v in s0["voice_refs"]} == {v1.id, v2.id}
     assert s0["voice_note"].startswith("[声音参考] ")                 # 自动附带的样本排在显式引用之后
     assert f"林小满的说话音色参考@音频{nums['林小满']}" in s0["voice_note"] and f"母亲的说话音色参考@音频{nums['母亲']}" in s0["voice_note"]
+    assert s0["audio_order"] == [bgm.id, v1.id, v2.id]                     # @音频N 对应的音频数组：显式引用在前，附带的样本按编号排在其后
     assert s1["audio_refs"] == [] and s1["voice_refs"] == [] and s1["voice_note"] == ""   # 无绑定角色出镜的镜头不带
+    assert s1["audio_order"] == []
 
     _, p = await _gen(db, session, shots[0]["shot_id"], "g1")
     urls = p["input"]["ref_audios_url"]
@@ -222,6 +226,7 @@ async def test_storyboard_view_exposes_voice_refs(db, project, session, monkeypa
     assert p["input"]["prompt"].endswith(s0["voice_note"])          # 展示的追加句 = 实际提交给模型的原句
     s0, s1 = view()[0], view()[1]
     assert set(s0["audio_refs"]) == {bgm.id, v1.id, v2.id} and s0["voice_refs"] == []   # 上次实际用过的并入引用列，不重复
+    assert s0["audio_order"] == [bgm.id, v1.id, v2.id]   # 引用列并入上次用过的音频，编号对应的音频数组不变
     assert s1["voice_refs"] == []
     # 换样本后提示词页跟着变：新样本列为「将附带」，旧样本仍留在引用列（上次生成确实用过）
     v3 = _mk_asset(db, project, "/tmp/liniao-new.mp3")
@@ -272,6 +277,7 @@ async def test_voice_note_written_into_shot_prompt(db, project, session, monkeyp
     assert resp.status_code == 200, resp.text
     d = resp.json()
     assert d["changed"] and d["prompt"] == f"{new_body}\n{line2}" and d["audio_refs"] == [bgm.id]
+    assert d["audio_order"] == [bgm.id, v3.id]   # 直改回填的音频数组与随后的生成提交同序
     row = {s["idx"]: s for s in client.get(f"/api/projects/{project.id}/storyboards").json()[0]["shots"]}[0]
     assert row["prompt"] == d["prompt"] and row["voice_note"] == line2   # 提示词页展示的 = 落库的 = 提交的
     db.expire_all()                              # 直改走的是另一个连接：丢掉本会话里的旧镜头对象

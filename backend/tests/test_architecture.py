@@ -300,6 +300,20 @@ async def test_user_turn_resets_wake_counter(db, session, monkeypatch):
     assert session.id not in loop._auto_wakes               # 真实用户发言重置
 
 
+async def test_turn_started_event(db, session, monkeypatch):
+    """回合开跑即发 turn_started：自动唤醒、队列依次发送这类不是界面发起的回合，界面据此进入处理中
+    （旧实现界面只在本页发送时置运行中——Agent 在自动执行，发送键却显示成空闲）。"""
+    async def fake_chat(messages, **kw):
+        return {"text": "好的", "tool_calls": [], "usage": {}}
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    await loop.run_turn(db, session.id, "你好")                                          # 界面发起的普通回合
+    await loop.run_turn(db, session.id, "[系统事件] 生成任务已终态", system_event=True)   # 自动唤醒走的就是这条路径
+    started = db.scalars(select(Event).where(Event.session_id == session.id,
+                                             Event.type == "turn_started")).all()
+    assert len(started) == 2                                 # 每个回合开跑各发一次，顺序在 user_message 之后
+
+
 async def test_worker_wakes_on_terminal(db, project, session, fake_provider, monkeypatch):
     woken = []
     monkeypatch.setattr(loop, "schedule_auto_wake", lambda sid, text: woken.append((sid, text)))

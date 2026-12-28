@@ -1,7 +1,8 @@
 /* 提示词视图（S4 分镜提示词 / S6 生成）：唯一的镜头视图。按场分组逐镜审阅，提示词框常驻可直接改；
-   提及与引用着色，带参考图的提及可悬停预览；创作直播期间由只读的实时草稿接管 */
+   提及与引用着色，带参考图的提及可悬停预览；@音频N 悬停浮出这段声音的说明、点击试听；创作直播期间由只读的实时草稿接管 */
 import { useEffect, useMemo, useRef, useState, type ClipboardEvent, type FocusEvent, type KeyboardEvent, type MouseEvent, type RefObject } from "react";
 import { assetName, manifestNames, shotStatus } from "../assetModel";
+import { toggleAdAudio } from "../assetEditor";
 import { confirmArtifact } from "../confirmArtifact";
 import type { LiveShot } from "../live";
 import { audioChipName, boardMentions, fmtTC, pad2, promptScenes, refClass, richPromptHtml, type PromptGroup } from "../promptModel";
@@ -10,7 +11,7 @@ import { openPreview, openTaskError } from "../preview";
 import { store } from "../state";
 import { useStore } from "../store";
 import { HBar } from "../ui/HBar";
-import { mcPopHide, mcPopShow } from "../ui/McPop";
+import { mcPopHide, mcPopHideSoon, mcPopShow } from "../ui/McPop";
 import { Toc, type TocItem } from "../ui/Toc";
 import { useStickBottom } from "../ui/useStick";
 import { shortId, yuan } from "../util";
@@ -99,6 +100,7 @@ function PromptBody() {
   const assets = useStore(store, (s) => s.assets);
   const voices = useStore(store, (s) => s.voices || {});
   const tasks = useStore(store, (s) => s.tasks);
+  const adAudioId = useStore(store, (s) => s.adAudioId); // 引用音频列里正在试听的音频
   const mentions = useMemo(() => boardMentions(assets, script), [assets, script]);
   const groups = useMemo(() => promptScenes((sb && sb.shots) || NO_ASSETS, script), [sb, script]);
   // 失败可追溯：每个镜头最近一次带错误码的任务（tasks 已按时间倒序）
@@ -165,23 +167,31 @@ function PromptBody() {
         </button>
       );
     });
-    // 引用音频 = 手写 / 上次生成实际用到的音频 + 项目角色固定音色（生成时附带声音样本）
-    const arefs = (s.audio_refs || []).map((id: string) => (
-      <button className="achip" data-aid={id} title={assetName(assets, id)} key={"a" + id} onClick={() => openPreview(id)}>
-        ♪<span>{audioChipName(assets, id)}</span>
+    // 引用音频 = 手写 / 上次生成实际用到的音频 + 项目角色固定音色（生成时附带声音样本）：点击试听、再点暂停
+    // （与角色卡、对话里的试听条共用一个播放实例）
+    const achip = (id: string, name: string, tip: string, k: string) => (
+      <button
+        className={"achip" + (adAudioId === id ? " on" : "")}
+        data-aid={id}
+        title={tip}
+        key={k}
+        onClick={() => toggleAdAudio(id)}
+      >
+        {adAudioId === id ? "❚❚" : "♪"}
+        <span>{name}</span>
       </button>
-    )).concat(
-      (s.voice_refs || []).map((v: any) => (
-        <button
-          className="achip"
-          data-aid={v.asset_id}
-          title={`${v.character}的固定音色 · 提示词末尾音色参考句里的 @音频${v.num}，只借用音色；点击试听`}
-          key={"v" + v.asset_id}
-          onClick={() => openPreview(v.asset_id)}
-        >
-          ♪<span>{v.character}</span>
-        </button>
-      )),
+    );
+    const arefs = (s.audio_refs || [])
+      .map((id: string) => achip(id, audioChipName(assets, id), `${assetName(assets, id)} · 点击试听，再点暂停`, "a" + id))
+      .concat(
+        (s.voice_refs || []).map((v: any) =>
+          achip(
+            v.asset_id,
+            v.character,
+            `${v.character}的固定音色 · 提示词末尾音色参考句里的 @音频${v.num}，只借用音色；点击试听，再点暂停`,
+            "v" + v.asset_id,
+          ),
+        ),
       // 提示词里出现了、却还没绑定音色的剧本角色：点明缺什么（绑定后提示词自动带上 TA 的音色参考）
       manifestNames(script, "characters")
         .filter((n) => (s.prompt || "").includes(n) && !voices[n])
@@ -236,7 +246,7 @@ function PromptBody() {
         </span>
         <div className="desc">
           <span className="bd-h">提示词（可直接生成）</span>
-          <RichEdit i={i} html={richPromptHtml(s.prompt, mentions, s.refs || [], assets)} />
+          <RichEdit i={i} html={richPromptHtml(s.prompt, mentions, s.refs || [], assets, s.audio_order || null)} />
           <span className="meta">
             {meta}
             {errBadge}
@@ -311,9 +321,16 @@ function RichEdit({ i, html }: { i: number; html: string }) {
   const htmlRef = useRef(html);
   htmlRef.current = html;
   const [cur, setCur] = useState(html);
+  const playing = useStore(store, (s) => s.adAudioId); // 提示词里正在试听的音频：对应芯片标出播放中
   useEffect(() => {
     if (document.activeElement !== ref.current) setCur(html);
   }, [html]);
+  // 富文本由字符串生成（聚焦期间不重绘），播放中标记直接打到对应的音频芯片上
+  useEffect(() => {
+    ref.current
+      ?.querySelectorAll<HTMLElement>(".mc-audio")
+      .forEach((el) => el.classList.toggle("on", !!playing && el.dataset.maid === playing));
+  }, [playing, cur]);
 
   const onBlur = async (e: FocusEvent<HTMLDivElement>) => {
     const el = e.currentTarget;
@@ -360,14 +377,18 @@ function RichEdit({ i, html }: { i: number; html: string }) {
         if (el) mcPopShow(el);
       }}
       onMouseOut={(e) => {
-        if (chip(e)) mcPopHide();
+        if (chip(e)) mcPopHideSoon(); // 延迟收起：鼠标接着移进音频浮层点试听时不消失
       }}
       onClick={(e) => {
         const el = chip(e);
         if (el && el.dataset.maid) {
           e.stopPropagation();
-          mcPopHide();
-          openPreview(el.dataset.maid);
+          if (el.dataset.kind === "audio") {
+            toggleAdAudio(el.dataset.maid); // 音频引用：点击试听、再点暂停；浮层留在原处，里面的按钮同步变成暂停
+          } else {
+            mcPopHide();
+            openPreview(el.dataset.maid);
+          }
         }
       }}
     />

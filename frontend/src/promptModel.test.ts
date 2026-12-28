@@ -89,8 +89,31 @@ describe("promptModel · 提及与引用着色", () => {
     expect(html).toContain("构图1");
     // 声音类 @ 引用不是参考图：原样保留
     expect(richPromptHtml("@音频1 起", mentions, ["c1"], ASSETS)).toBe("@音频1 起");
+    expect(richPromptHtml("@音色参考", mentions, ["c1"], ASSETS, ["c1"])).toBe("@音色参考");
     // 空提示词输出空串
     expect(richPromptHtml("", mentions, [], ASSETS)).toBe("");
+  });
+
+  it("richPromptHtml：@音频N 按本镜音频数组对到音频素材（着色成可悬停试听的芯片），越界 / 没给数组 / 素材已不在的原样保留", () => {
+    const au = { id: "au1", kind: "audio", description: "音色·阿满", character: "阿满" };
+    const all = [...ASSETS, au];
+    const note =
+      "[声音参考] 阿满的说话音色参考@音频2，只借用音色，不使用@音频2 的原台词、背景音乐或其他声音；台词按本镜所写。";
+    const html = richPromptHtml(note, mentions, ["c1"], all, ["bgm1", "au1"]);
+    // 同一句里的两处 @音频2 都对到第 2 段音频；芯片文字不变（编辑框失焦保存读的就是它）
+    const chip = '<span class="mc mc-audio mc-ref" data-maid="au1" data-kind="audio" contenteditable="false">@音频2</span>';
+    expect(html.split(chip)).toHaveLength(3);
+    expect(html.replace(/<[^>]+>/g, "")).toBe(note);
+    // 参考句里的角色名仍是提及芯片，不受影响
+    expect(html).toContain('data-maid="c1" contenteditable="false">阿满</span>');
+    // 序号越界 / 没有音频数组（后端未更新）/ 数组里的素材已不在项目中：原样保留，不猜是哪段音频
+    expect(richPromptHtml("@音频3 配乐", mentions, [], all, ["bgm1", "au1"])).toBe("@音频3 配乐");
+    expect(richPromptHtml(note, mentions, [], all)).not.toContain("mc-audio"); // 角色名仍按提及着色，音频引用不动
+    expect(richPromptHtml("@音频1 配乐", mentions, [], all, ["gone"])).toBe("@音频1 配乐");
+    // @音频10 这类两位数序号照常对应
+    const ten = richPromptHtml("@音频10", mentions, [], all, Array.from({ length: 9 }, () => "x").concat("au1"));
+    expect(ten).toContain('data-maid="au1" data-kind="audio" contenteditable="false">@音频10</span>');
+    expect(richPromptHtml("@音频123", mentions, [], all, ["au1"])).toBe("@音频123"); // 位数超过序号范围的不算引用，原样保留
   });
 });
 

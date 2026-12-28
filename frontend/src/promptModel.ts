@@ -41,7 +41,7 @@ export function promptScenes(shots: any[], script: any): PromptGroup[] {
 }
 
 /* ---------- 提及 / 引用着色 ---------- */
-export type McKind = "mc-char" | "mc-scene" | "mc-prop" | "mc-other";
+export type McKind = "mc-char" | "mc-scene" | "mc-prop" | "mc-audio" | "mc-other";
 /* 提及/引用着色同源：角色紫 / 场景绿 / 道具红 / 其他橙（对标 pixo 的 @ 芯片观感） */
 export function tagClass(tags: string[] | null | undefined): [McKind, string, string] {
   const tg = tags || [];
@@ -149,8 +149,10 @@ export function resolveRefToken(tok: string, mentions: Mention[], refs: string[]
   return best;
 }
 /* 提示词富文本（HTML 串）：提及与引用着色，有对应参考图的挂悬停预览。
-   单遍正则，编号引用与 @ 引用先于名称匹配，防嵌套芯片；芯片 contenteditable=false 保证在编辑框里整块增删 */
-export function richPromptHtml(text: string, mentions: Mention[], refs: string[] | null | undefined, assets: any[]): string {
+   单遍正则，编号引用与 @ 引用先于名称匹配，防嵌套芯片；芯片 contenteditable=false 保证在编辑框里整块增删。
+   audios = 本镜生成时提交的音频数组（接口的 audio_order）：提示词里的 @音频N 按序号对到音频素材，着色成可悬停试听的芯片；
+   没有音频数组或序号越界的 @音频N 原样保留（不猜是哪段音频） */
+export function richPromptHtml(text: string, mentions: Mention[], refs: string[] | null | undefined, assets: any[], audios?: string[] | null): string {
   const h = esc(text || "");
   const numbered = numberedRefs(assets, refs);
   const parts = [
@@ -161,9 +163,9 @@ export function richPromptHtml(text: string, mentions: Mention[], refs: string[]
   const names = mentions.map((m) => escRe(esc(m.name)));
   if (names.length) parts.push(`(${names.join("|")})`);
   const meta = new Map(mentions.map((m) => [esc(m.name), m]));
-  const chip = (aid: string, cls: McKind, body: string, tip?: string): string =>
+  const chip = (aid: string, cls: McKind, body: string, tip?: string, audio?: boolean): string =>
     aid
-      ? `<span class="mc ${cls} mc-ref" data-maid="${esc(aid)}" contenteditable="false">${body}</span>`
+      ? `<span class="mc ${cls} mc-ref" data-maid="${esc(aid)}"${audio ? ' data-kind="audio"' : ""} contenteditable="false">${body}</span>`
       : `<span class="mc ${cls}"${tip ? ` title="${esc(tip)}"` : ""} contenteditable="false">${body}</span>`;
   const clsOf = (id: string): McKind => tagClass((assetById(assets, id) || {}).tags)[0]; // 引用芯片按素材类别着色（角色紫/场景绿/道具红/其他橙）
   const refList = refs || [];
@@ -182,7 +184,13 @@ export function richPromptHtml(text: string, mentions: Mention[], refs: string[]
       }
       if (tok !== undefined) {
         const body = hit.slice(1);
-        if (/^(音频|视频|声音|音色|配乐|音乐)/.test(body)) return hit; // 声音类引用不是参考图
+        // @音频N = 本镜音频数组的第 N 段（序号即音色参考句 / 生成提交的编号）：对到音频素材才着色，越界的原样保留
+        const an = /^音频\s*([1-9]\d?)(?!\d)/.exec(body);
+        if (an) {
+          const aid = audios ? audios[+an[1] - 1] : undefined;
+          return aid && (assetById(assets, aid) || {}).kind === "audio" ? chip(aid, "mc-audio", hit, undefined, true) : hit;
+        }
+        if (/^(音频|视频|声音|音色|配乐|音乐)/.test(body)) return hit; // 其余声音类引用不是参考图
         const aid = resolveRefToken(body, mentions, refList, numbered, assets);
         return aid ? chip(aid, clsOf(aid), hit) : chip("", "mc-other", hit, "未对应到本镜的参考图");
       }

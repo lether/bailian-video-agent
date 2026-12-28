@@ -1127,10 +1127,11 @@ def cancel_task(tid: str):
 
 
 def _shot_audio_view(prj, s, used_audio=()) -> tuple:
-    """提示词页「引用音频」与生成实际提交同源。返回 (引用列, 将附带的音色样本, 音色参考句, 展示用提示词)。
+    """提示词页「引用音频」与生成实际提交同源。返回 (引用列, 将附带的音色样本, 音色参考句, 展示用提示词, 生成时提交的音频数组)。
     引用列 = 本镜显式音频引用 + 上次生成实际用到的音频；音色样本按当前绑定与本镜提示词正文判定（与生成同一判定，
     不看系统写入的旧「音色参考」句），编号 = 生成时音频数组里的位置（本镜显式引用在前）；
-    展示用提示词按当前绑定补齐末尾的「音色参考」句：换绑/解绑后不必等改稿，看到的就是生成时提交的。"""
+    展示用提示词按当前绑定补齐末尾的「音色参考」句：换绑/解绑后不必等改稿，看到的就是生成时提交的。
+    音频数组随提示词一起给界面：提示词里的 @音频N 按它对到音频素材（悬停查看、点击试听）。"""
     own = list(dict.fromkeys(jload(s.audio_refs_json, [])))
     body = strip_voice_note(s.prompt)
     voice_of = auto_voice_refs(prj, body)
@@ -1139,7 +1140,7 @@ def _shot_audio_view(prj, s, used_audio=()) -> tuple:
     listed = list(dict.fromkeys(own + list(used_audio)))
     refs = [{"asset_id": aid, "character": name, "num": order.index(aid) + 1}
             for aid, name in voice_of.items() if aid not in listed]
-    return listed, refs, note, (f"{body}\n{note}" if note else body)
+    return listed, refs, note, (f"{body}\n{note}" if note else body), order
 
 
 def _latest_shot_usage(db, pid, shot_id=None):
@@ -1208,7 +1209,7 @@ def list_storyboards(pid: str):
                     pass  # 模型下线等历史数据不阻断展示
                 # 角色固定音色是项目级绑定、不写回逐镜（换样本后重新生成即生效）：引用列 / 音色样本 / 音色参考句 /
                 # 展示的提示词按当前绑定与本镜提示词现算，让提示词页看到的与实际提交给模型的一致
-                audio_refs, voice_refs, voice_note, shown_prompt = _shot_audio_view(
+                audio_refs, voice_refs, voice_note, shown_prompt, audio_order = _shot_audio_view(
                     prj, s, latest_audio.get(s.id, []))
                 # 引用列：显式 refs + 当前按名字附带的设定图（看到的与再生成时提交的一致）
                 refs, auto_refs = _shot_refs(dr, s, latest_refs.get(s.id, []), latest_auto.get(s.id, []))
@@ -1220,6 +1221,7 @@ def list_storyboards(pid: str):
                                  "audio_refs": audio_refs,
                                  "voice_refs": voice_refs,
                                  "voice_note": voice_note,   # 写在提示词末尾的音色参考句（生成时提交的原句）
+                                 "audio_order": audio_order, # 生成时提交的音频数组：提示词里的 @音频N 按序号对应
                                  "attempts": s.attempts,
                                  "last_review": jload(s.last_review_json, {})})
             out.append({"storyboard_id": sb.id, "version": sb.version, "status": sb.status,
@@ -1677,7 +1679,7 @@ def save_shot_prompt(shot_id: str, body: ShotPromptIn):
         if changed:
             shot.prompt = text
             shot.last_review_json = jdump({})
-        _, voice_refs, voice_note, shown = _shot_audio_view(prj, shot)
+        _, voice_refs, voice_note, shown, audio_order = _shot_audio_view(prj, shot)
         # 正文改了，按名字附带的设定图随之变化：引用列与刷新后提示词页同一算法（harness.refs）
         dr = DesignRefs(db, prj, (jload(sb.spec_json).get("anchors") or []) if sb is not None else [])
         usage = _latest_shot_usage(db, sb.project_id, shot_id=shot.id) if sb is not None else ({}, {}, {})
@@ -1685,7 +1687,7 @@ def save_shot_prompt(shot_id: str, body: ShotPromptIn):
         return {"shot_id": shot.id, "changed": changed, "status": shot.status,
                 "prompt": shown, "refs": refs, "auto_refs": auto_refs,
                 "audio_refs": jload(shot.audio_refs_json, []),
-                "voice_refs": voice_refs, "voice_note": voice_note}
+                "voice_refs": voice_refs, "voice_note": voice_note, "audio_order": audio_order}
 
 
 class UiSelectIn(BaseModel):

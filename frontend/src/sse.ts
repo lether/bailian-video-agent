@@ -135,6 +135,9 @@ export function connectSSE(): void {
         // 只把当前流式气泡封口（不结束回合）：否则下一步的输出追加进来，再被收尾的 message_done 整条覆盖
         finalizeStream(d.text);
       }),
+      // 回合开跑（自动唤醒、队列依次发送、停止后的「继续」续跑等不是本页发起的回合）：按后端事实置运行中，
+      // 发送键随即进入处理中、等待指示开始计时——旧实现只在本页发送时置运行中，Agent 在自动执行时按钮却显示成空闲的发送键
+      turn_started: on("turn_started", () => store.set({ busy: true, stopping: false, turnSeq: store.get().turnSeq + 1 })),
       message_done: on("message_done", (d) => {
         finalizeStream(d.text);
         // 待发送队列里还有发言且本轮正常说完：下一条随即发出，界面保持运行中（restoreGate 再按后端状态对齐）

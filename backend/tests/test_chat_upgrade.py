@@ -383,6 +383,21 @@ async def test_skill_upload_zip_gbk_top_dir(tmp_skills):
     assert "示例" in skills.load("gbk-top-pack", ref="references/模板.md")
 
 
+async def test_skill_frontmatter_block_description(tmp_skills):
+    """frontmatter 块标量：description: >- 后换行缩进的多行写法（外部 Skill 常见）要解析出正文——
+    旧实现只取到「>-」指示符，前端描述显示不出、System 目录里 Agent 也读不到触发判据；| 保留换行。"""
+    md = ("---\nname: block-desc\ndescription: >-\n  狗血带货短视频的写法规范，\n  适合带货口播与反转剧情。\n\n"
+          "  第二段：不要在正文里写平台名。\nmetadata:\n  author: someone\n---\n# 正文\n要点").encode("utf-8")
+    s = skills.install_upload("block.md", md)
+    assert s["description"] == "狗血带货短视频的写法规范， 适合带货口播与反转剧情。\n第二段：不要在正文里写平台名。"
+    assert s["description"] in skills.summary()                                   # System 目录带完整描述
+    (tmp_skills / "literal-desc").mkdir()
+    (tmp_skills / "literal-desc" / "SKILL.md").write_text(
+        "---\nname: literal-desc\ndescription: |\n  第一行\n  第二行\n---\n正文", encoding="utf-8")
+    desc = {x["name"]: x["description"] for x in skills.list_skills()}
+    assert desc["literal-desc"] == "第一行\n第二行"
+
+
 async def test_subagent_load_skill_fulltext_and_events(db, project, session, monkeypatch):
     """子代理加载 Skill：结果不被通用 4000 截断（旧实现硬编码 [:4000]，Skill 参考索引读不到）；
     System 带 Skill 目录；思考流与工具开始执行事件与 Worker 同口径上屏。"""

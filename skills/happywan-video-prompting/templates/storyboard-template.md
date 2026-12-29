@@ -2,7 +2,7 @@
 
 消化自 xiaoshuojubenzhuanfenjing 的 storyboard-template（原包镜号/英文 prompt 分镜表），
 重写为本项目 storyboard_create 载荷与人读分镜表。
-承接 script-template.md 的悬疑示例（30s/4 拍）：4 拍同场连续、两镜之间都是硬切，组织成一条分镜（一次生成 30 秒，条内切五个镜头）。
+承接 templates/script-template.md 的悬疑示例（30s/4 拍）：4 拍同场连续、两镜之间都是硬切，组织成一条分镜（一次生成 30 秒，条内切五个镜头）。
 原包英文 image/video prompt 合并为 prompt 字段：中文生成提示词在分镜阶段一次写成（落库即可生成）。
 
 ## storyboard_create 载荷示例

@@ -59,5 +59,5 @@ shot_size 字段只填「远/全/中/近/特」；OTS/POV 等修饰写进 prompt
 - 小说无场景标头：按章节/段落切分，地点时间关键词推断场景；场景归属不明的镜头在交接摘要列明。
 - 别名/昵称（"林晨/小林/他"）：canon 中统一为本名，禁止逐镜换名；归一化拿不准交 Supervisor 确认。
 - 旁白/OS/VO 不算角色：speaker 标"旁白"，不进 characters 逐字块与角色卡。
-- 长文本分批：按章节/场景分批切镜落库（首批 storyboard_create，后续批次传 append_to 续写到同一草稿，每批不超过 20 镜），不丢段；主线覆盖核对见 relay-contracts.md。
+- 长文本分批：按章节/场景分批切镜落库（首批 storyboard_create，后续批次传 append_to 续写到同一草稿，每批不超过 20 镜），不丢段；主线覆盖核对见 references/relay-contracts.md。
 - 隐晦描写（外貌/性格关键词提取不到）：以 canon 与 manifest 为准，缺项交接补 S3，不要凭空编外观。

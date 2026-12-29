@@ -5,7 +5,7 @@ youth-angst/rebirth/palace-intrigue/historical/republic-era/era/xianxia/thriller
 male-brainhole/female-brainhole/female-growth），合并重写为项目原生手册。
 口径适配：原包"第一集 30 秒内"= 本项目开篇前 30s 的 beats；"每集至少 1 个"= 每个故事段落至少 1 个
 （长视频按章节/段落等比加密）；人设标签是**呈现放大**方向，canon 已确认设定逐字优先；
-结尾钩子写进最后一镜的画面（action）。通用铁则见 adaptation-core.md。
+结尾钩子写进最后一镜的画面（action）。通用铁则见 references/adaptation-core.md。
 
 ## 品类速查矩阵
 

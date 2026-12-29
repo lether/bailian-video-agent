@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import re
+from pathlib import Path
 
 import pytest
 
@@ -103,6 +105,44 @@ def test_l3_rejects_traversal_and_missing():
         skills.load("story-craft", ref="../bailian-pitfalls/SKILL.md")
     with pytest.raises(KeyError):
         skills.load("story-craft", ref="references/nope.md")
+
+
+def test_builtin_skills_state_stop_conditions():
+    """每个内置 Skill 的主文件写明停止条件（何时停、停下后交给谁）：Worker 不停下来等用户，命中即交回
+    Supervisor；工具报错的兜底是「同一报错仍未解决→报错原文写进交接摘要交回」。篇幅吃紧时精简别处，
+    不删这一段换余量（它约束的是任务怎么收尾）。"""
+    texts = {s["name"]: skills.load(s["name"]) for s in skills.list_skills() if not s["custom"]}
+    for name in ("story-craft", "screenwriting-craft", "happywan-video-prompting", "review-craft"):
+        assert "## 停止条件（STOP" in texts[name] and "交回 Supervisor" in texts[name], name
+    assert "出错处理顺序（STOP" in texts["bailian-pitfalls"] and "禁止原参数重试" in texts["bailian-pitfalls"]
+
+
+def _builtin_md_refs() -> list[tuple[str, Path, str]]:
+    """内置 Skill 的文本类 L3 资源：(skill 名, SKILL.md 路径, 相对路径)。"""
+    return [(s["name"], Path(s["path"]), r) for s in skills.list_skills() if not s["custom"]
+            for r in skills.list_refs(s["name"]) if r.endswith(".md")]
+
+
+_BARE_NAME = r"(?<![/A-Za-z0-9_-])%s"   # 文件名前不是路径分隔符：即没写 references/ 等目录前缀
+
+
+def test_builtin_skill_refs_cited_in_main_text():
+    """主文件里每个参考/模板文件都以完整相对路径（references/… 或 templates/…）出现：裸文件名
+    （「见 continuity.md」）要 Worker 自己拼路径；L2 自动附带的索引只列清单、不说明何时读，替代不了正文指引。"""
+    for name, md, ref in _builtin_md_refs():
+        raw = md.read_text(encoding="utf-8")
+        assert ref in raw, f"{name} 正文未指明何时读 {ref}"
+        assert not re.search(_BARE_NAME % re.escape(Path(ref).name), raw), f"{name} 应以完整路径引用 {ref}"
+
+
+def test_ref_files_cross_link_with_full_path():
+    """参考/模板文件之间互引同样写完整相对路径：L3 加载只返回单文件正文（不带索引），写全路径
+    Worker 才能直接传给 load_skill(ref=…)。"""
+    names = sorted({Path(ref).name for _, _, ref in _builtin_md_refs()})
+    assert names
+    bare = re.compile(_BARE_NAME % ("(" + "|".join(re.escape(n) for n in names) + ")"))
+    for name, _, ref in _builtin_md_refs():
+        assert not bare.findall(skills.load(name, ref=ref)), f"{name}/{ref} 互引未写完整路径"
 
 
 def test_load_skill_fulltext_not_truncated():

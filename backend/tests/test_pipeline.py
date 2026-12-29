@@ -1807,7 +1807,7 @@ def test_non_realistic_style_contract():
     # 提示词侧（已有）：非写实风格公式在按需加载的进阶参考里，主 Skill 写法导航指到它（不预注入）
     adv = skills.load("happywan-video-prompting", ref="references/advanced-craft.md")
     assert "## 非写实风格" in adv and "风格词 + 主体动作 + 场景 + 重点视觉特征" in adv
-    assert "非写实风格见 advanced-craft.md" in skills.load("happywan-video-prompting")
+    assert "非写实风格见 references/advanced-craft.md" in skills.load("happywan-video-prompting")
     assert "skill_refs" not in workers.WORKERS["storyboarder"]
     # 简报：风格栏写清风格词与看得见的特征，不只写风格名
     story = skills.load("story-craft")

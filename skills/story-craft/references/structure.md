@@ -3,14 +3,14 @@
 消化自 @laoxi/fanqiexiaoshuoxiezuo的 plot-structures / emotion-curve / hook-techniques，适配本项目：
 结构落在 brief.narrative_arc 与 chapters 划分上；章节数与章长按任务书与叙事弧线自然展开，
 **不按时长反推章节数、不设压缩版**（字数口径见 SKILL.md）。原包用 .learnings/PLOT_POINTS.md
-登记伏笔，本项目改写进交接摘要，随章节进入 canon，由 continuity.md 把关。
+登记伏笔，本项目改写进交接摘要，随章节进入 canon，由 references/continuity.md 把关。
 
 ## 三层节奏
 
 ### 单章节奏（微观）
 
 铺垫（前 20%）→ 冲突升级（中间 50%）→ 爆发/反转（后 20%）→ 钩子（最后 10%）。
-每一章都是一个完整叙事单元，同时推动整体故事向前；章节内部写法详见 chapter-craft.md。
+每一章都是一个完整叙事单元，同时推动整体故事向前；章节内部写法详见 references/chapter-craft.md。
 
 ### 卷级节奏（中观，以 10 章左右的单元为例）
 

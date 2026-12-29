@@ -634,7 +634,7 @@ async def test_screenwriter_script_critique_round(db, project, session, monkeypa
     r = await workers.run_worker(db, session, project, "screenwriter", f"S2 据简报写剧本 brief_id={bid}")
     assert r["summary"] == "剧本自检完成，交接"
     assert seen_last_user[1].startswith("[自检修订轮]")
-    assert "[系统检测] 画面过简" in seen_last_user[1]   # 1 拍 12 秒且没有画面：工具层丰满度检测随自检一并下达
+    assert "[系统检测] 过薄场" in seen_last_user[1]   # 全片只有 1 镜：工具层场次结构检测随自检一并下达（不按字数判画面）
     assert seen_last_user[2].startswith("[自检修订轮]")
     assert [a["tool"] for a in r["artifacts"]] == ["script_create", "script_update"]
 
@@ -803,7 +803,7 @@ def test_worker_context_degrades_when_skill_unavailable(db, project, monkeypatch
 
 
 async def test_screenwriter_critique_patch_full(db, project, session, monkeypatch):
-    """画面过简的自检修订：按系统检测提示用 patch 把梗概镜改写成画面写足的镜头（时长不变），改到写足后工具结果不再提示；
+    """过薄场的自检修订：按系统检测提示用 patch 把只有 1 镜的场改写成 3 镜（时长不变），写细后工具结果不再提示；
     自检只注入一轮。"""
     from backend.models import Script
 
@@ -825,7 +825,7 @@ async def test_screenwriter_critique_patch_full(db, project, session, monkeypatc
                     "beats": [{"idx": 0, "scene": "外 日 海边", "action": "一个动作", "duration_sec": 12}]})}]}
         if seen["n"] == 2:
             users = [m["content"] for m in messages if m["role"] == "user"]
-            assert "[系统检测] 画面过简" in users[-1]
+            assert "[系统检测] 过薄场" in users[-1]
             seen["sid"] = json.loads(messages[-2]["content"])["script_id"]
             return {"text": "", "usage": {}, "tool_calls": [
                 {"id": "c2", "name": "script_update", "arguments": json.dumps({
@@ -867,9 +867,9 @@ def test_selfcheck_facts_follow_tool_results():
         return {"role": "tool", "tool_call_id": cid, "content": json.dumps(result, ensure_ascii=False)}
 
     msgs = [{"role": "user", "content": "任务书"}, asst("c1", "script_create"),
-            tool("c1", {"script_id": "s1", "warning": "画面过简 3 镜"})]
+            tool("c1", {"script_id": "s1", "warning": "过薄场 1 个"})]
     assert workers._selfcheck_facts("screenwriter", msgs) == {}        # 自检修订轮还没注入
-    msgs.append({"role": "user", "content": "[自检修订轮] 剧本草稿已落库\n\n[系统检测] 画面过简 3 镜"})
+    msgs.append({"role": "user", "content": "[自检修订轮] 剧本草稿已落库\n\n[系统检测] 过薄场 1 个"})
     assert workers._selfcheck_facts("screenwriter", msgs) == {"revised": False, "warning": ""}
     msgs += [asst("c2", "script_update"), tool("c2", {"error": "参数错误"})]
     assert workers._selfcheck_facts("screenwriter", msgs) == {"revised": False, "warning": ""}   # 修订失败不算修订

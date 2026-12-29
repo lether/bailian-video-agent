@@ -89,45 +89,6 @@ def _shrink_warning(old_text: str, new_text: str) -> dict:
     return {}
 
 
-# 画面丰满度下限：每镜时长不设固定秒数（时长由内容决定），防的是一镜一句话的梗概稿与靠拉长时长凑数
-MIN_ACTION_CHARS = 40    # 每镜画面（不含台词行）不少于 40 字
-MIN_ACTION_PER_SEC = 4   # 画面字数与时长相称：平均每秒不少于 4 字
-
-
-def _action_chars(b) -> int:
-    """一镜画面的字数：台词行是说的、不算画面描述，按 _DIALOGUE_LINE 认出来后去掉，空白不计。"""
-    n = 0
-    for line in str((b or {}).get("action") or "").splitlines():
-        m = _DIALOGUE_LINE.match(line.strip())
-        if m and m.group(3).strip():
-            continue
-        n += len(re.sub(r"\s", "", line))
-    return n
-
-
-def _thin_warning(beats, start: int = 0) -> dict:
-    """画面过简提示：一镜的画面不足字数下限，或画面字数与时长不相称（时长拉得长、画面只有一两句）。
-    只查本次写入的镜（start 为其中第一镜的镜序，从 0 起即 script_update 的 idx），改稿不点名未涉及的旧镜。"""
-    thin = []
-    for i, b in enumerate(beats if isinstance(beats, list) else []):
-        if not isinstance(b, dict):
-            continue
-        try:
-            sec = float(b.get("duration_sec") or 0)
-        except (TypeError, ValueError):
-            sec = 0
-        chars = _action_chars(b)
-        if chars < MIN_ACTION_CHARS or (sec > 0 and chars / sec < MIN_ACTION_PER_SEC):
-            thin.append(f"镜{start + i}（{sec:g} 秒，画面仅 {chars} 字）")
-    if not thin:
-        return {}
-    return {"warning": f"画面过简 {len(thin)} 镜：{'、'.join(thin[:5])}{'…' if len(thin) > 5 else ''}"
-                       "（镜序从 0 起）。每镜画面要写足制作级细节：机位与空间关系、环境与光线、"
-                       "动作链的起—过程—结果、表情与反应，字数与时长相称；镜头时长由内容决定，不要靠拉长 duration_sec 凑时长。"
-                       "只改这些镜用 script_update(mode=patch, idx=起始镜序号, remove=被替换镜数, beats=新镜头)，"
-                       "整体重写才用 mode=replace。"}
-
-
 SCENE_MIN_BEATS = 3   # 一场至少 3 镜（起—变—结果），一场只有一句话即过薄
 
 
@@ -146,7 +107,7 @@ def _scene_stats(beats) -> list:
 
 
 def _scene_warning(beats) -> dict:
-    """场次结构检查：一场过薄（不足 3 镜）在工具结果里确定性提示。
+    """场次结构检查：一场过薄（不足 3 镜）在工具结果里确定性提示（只查结构，不按字数判画面——剧本不设字数限制）。
     一场多长由戏决定：不设场次时长上限，也不为对齐视频模型单次生成时长拆场（把镜头组织进一次生成是提示词师的工作）。"""
     stats = _scene_stats(beats)
     thin_scenes = [f"「{n}」只有 {cnt} 镜" for n, cnt in stats if n and cnt < SCENE_MIN_BEATS]
@@ -158,13 +119,6 @@ def _scene_warning(beats) -> dict:
     if not issues:
         return {}
     return {"warning": "；".join(issues) + "。"}
-
-
-def _quality_warning(beats, written=None, start: int = 0) -> dict:
-    """画面丰满度（只查本次写入的镜 written，缺省为全部；start 为其首镜镜序）与场次结构（整份剧本）两类问题合并成一条提示。"""
-    msgs = [w["warning"] for w in (_thin_warning(beats if written is None else written, start),
-                                   _scene_warning(beats)) if w]
-    return {"warning": " ".join(msgs)} if msgs else {}
 
 
 def _progress_note(brief, beats, total) -> str:
@@ -389,7 +343,7 @@ async def script_create(ctx, args):
     ctx.db.add(s)
     ctx.db.flush()
     return {"script_id": s.id, "status": s.status, "beats": len(beats),
-            "total_duration_sec": total, **_quality_warning(beats),
+            "total_duration_sec": total, **_scene_warning(beats),
             "note": "剧本为草稿：向用户展示各场镜头（画面/声音/时长）与角色·场景·道具清单，获同意后 script_confirm。"
                     + _progress_note(brief, beats, total)}
 
@@ -413,11 +367,9 @@ async def script_update(ctx, args):
     mode = args.get("mode") or "replace"
     appended = 0
     patched = {}
-    written, start = beats, 0   # 本次写入的镜及其首镜镜序：画面丰满度只查这些，改稿不点名未涉及的旧镜
     if mode == "append":
         # 扩写追加：只传新镜头，现有镜头在库内逐字保留
         appended = len(beats)
-        start = len(old)
         beats = old + beats
     elif mode == "patch":
         # 局部改写：从第 idx 镜起用新镜替换连续 remove 镜（默认与新镜数相同），其余镜头在库内逐字保留
@@ -427,7 +379,6 @@ async def script_update(ctx, args):
             return {"error": f"patch 位置非法：idx={at} remove={rm}（现有 {len(old)} 镜；idx 从 0 起，"
                              "idx+remove 不得超过镜头数，remove 缺省等于新镜数）"}
         patched = {"idx": at, "removed": rm, "added": len(beats)}
-        start = at
         beats = old[:at] + beats + old[at + rm:]
     total = sum(b.get("duration_sec", 0) for b in beats)
     manifest = _normalize_manifest(args.get("manifest")) if args.get("manifest") is not None else c.get("manifest") or {}
@@ -442,7 +393,7 @@ async def script_update(ctx, args):
             **({"patched": patched} if patched else {}),
             **({"stale_storyboards": stale} if stale else {}),
             **(_shrink_warning(old_beats, jdump(beats)) if mode == "replace" else {}),
-            **_quality_warning(beats, written, start),
+            **_scene_warning(beats),
             "note": "剧本已更新并回草稿：向用户展示修改后的镜头，获同意后重新 script_confirm；"
                     "若分镜已存在，需据新剧本重新切镜；总时长变化时同步 brief.total_duration。"
                     + (" 现有分镜已同步回草稿：按新剧本调整后需用户重新确认才会生成。" if stale else "")
@@ -696,7 +647,7 @@ registry.register(
     "需要配乐的段落，在 sfx 末尾另起一句写「BGM：情绪/风格/乐器/节奏」（如「BGM：轻快的尤克里里拨弦，中速」），视频模型据此自动生成配乐，不写则不加；"
     "剧本只写戏，不写来源章节等出处标注。"
     "每镜时长由内容决定、不设固定秒数（动作与台词实际需要多久就填多久，不为凑镜数切碎、不靠拉长空等）；"
-    "画面写足制作级细节（机位与空间关系/环境与光线/动作链/表情与反应，每镜 80–150 字，字数与时长相称）；"
+    "画面写足制作级细节（机位与空间关系/环境与光线/动作链/表情与反应；字数不设限制，不以字数论丰满）；"
     "一镜一个叙事目的、最多一句台词一个说话人，一场多镜（至少 3 镜）；"
     "相邻两镜之间的转场用一句文字说明（transition_note，本镜接下一镜，写在音效之后的那一段）：如「叠化，雨声先行」「黑场停一秒再起」「硬切，动作接动作」——"
     "同一时空的连续动作硬切可不写；全片最后一镜只在需要片尾淡出/闪白时写（如「转场：淡出至黑，收尾」）；"
@@ -714,7 +665,7 @@ registry.register(
                                 "ambience=[环境]、sfx=[音效，需要配乐时另起一句「BGM：情绪/风格/乐器/节奏」，模型自动生成配乐]；这句台词同时填 speaker/emotion/dialogue_or_narration（与画面里那一行一致）；"
                                 "transition=本镜接下一镜的转场（cut 缺省/dissolve 叠化/fadeblack 黑场/fadewhite 白场），"
                                 "transition_note=同一处转场的文字说明（页面台本显示为「转场：…」；两者一致，文字说明怎么接，枚举照文字填）；"
-                                "单镜时长由内容决定（不设固定秒数），画面写足制作级细节（每镜 80–150 字），一镜最多一句台词一个说话人"},
+                                "单镜时长由内容决定（不设固定秒数），画面写足制作级细节（字数不设限制），一镜最多一句台词一个说话人"},
         "manifest": {"type": "object", "description": "S3 资产清单（随剧本一并产出，定妆照/场景/道具准备依据）：键名用英文 "
                     "characters/scenes/props，条目为字符串或 {name, appearance/description} 对象；"
                     "角色外观逐字描述写入后成身份锁源头"},

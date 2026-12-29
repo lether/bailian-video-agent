@@ -1525,40 +1525,36 @@ async def test_script_update_expansion(db, session, project):
 _RICH_ACTION = "摄影机架在人物正前方约两米、离地约一米四的高度，人物侧身站定，右手扶住门框，指节慢慢收紧。"   # 写足的画面（45 字）
 
 
-async def test_script_fullness_floor_and_patch(db, session, project):
-    """画面丰满度下限（用户裁定：每镜时长不设固定秒数，时长由内容决定）：过简剧本（一镜一句话的梗概稿）在工具结果里确定性提示并给出修法；
-    patch 局部改写只重写指定位置，未涉及镜头逐字保留且不被点名；写足后不再提示。"""
+async def test_script_patch_local_rewrite(db, session, project):
+    """画面不按字数卡（用户裁定：剧本不设字数限制）：一镜一句话的梗概稿不因字数被工具层提示字数，
+    写没写足由自检轮按内容（四层写全、不是梗概）判断；
+    patch 局部改写只重写指定位置，未涉及镜头逐字保留；场次结构问题仍确定性提示。"""
     bid = await _brief(db, session)
-    # 用户实测的病态形态：480 秒写成 40 镜 × 12 秒，每镜只有一句话
+    # 480 秒写成 40 镜 × 12 秒，每镜只有一句话：工具层不按字数点名（同场 40 镜，场次结构也没问题）
     sparse = [{"idx": i, "scene": "内 夜 卧室", "action": f"动作{i}", "duration_sec": 12} for i in range(40)]
     r = await registry.dispatch(db, session, _call("script_create", {"brief_id": bid, "beats": sparse}))
-    assert "画面过简 40 镜" in r["warning"] and "镜0（12 秒，画面仅 3 字）" in r["warning"]
-    assert "mode=patch" in r["warning"]                           # 提示里直接给出修法
+    assert "script_id" in r and "warning" not in r
     sid = r["script_id"]
-    # 同样是 12 秒的长镜，画面写足就不提示：不按秒数卡时长，只看画面有没有写足；
-    # 改稿只查本次写入的镜——其余过简的旧镜不在这一次的结果里被点名
+    # 同样是 12 秒的长镜：不按秒数卡时长，也不按字数判画面，工具层照常落库不提示
     long_ok = {"idx": 0, "scene": "内 夜 卧室", "action": _RICH_ACTION * 2, "duration_sec": 12}
     r = await registry.dispatch(db, session, _call("script_update", {
         "script_id": sid, "mode": "patch", "idx": 0, "remove": 1, "beats": [long_ok]}))
     assert r["patched"] == {"idx": 0, "removed": 1, "added": 1} and "warning" not in r
-    # 第 2 镜（12 秒）改写成三镜 4 秒、画面仍只有一句话：idx 起替换 remove 镜，其余镜头不动；
-    # 只点名本次写入的镜，镜序为全片镜序
+    # 第 2 镜（12 秒）改写成三镜 4 秒、画面仍只有一句话：idx 起替换 remove 镜，其余镜头不动
     r = await registry.dispatch(db, session, _call("script_update", {
         "script_id": sid, "mode": "patch", "idx": 1, "remove": 1,
         "beats": [{"idx": 1, "scene": "内 夜 卧室", "action": f"细分{k}", "duration_sec": 4} for k in range(3)]}))
     assert r["patched"] == {"idx": 1, "removed": 1, "added": 3}
     assert r["beats"] == 42 and r["total_duration_sec"] == 480 and r["status"] == "draft"
-    assert "画面过简 3 镜" in r["warning"] and "镜1（4 秒，画面仅 3 字）" in r["warning"]
+    assert "warning" not in r                                  # 三镜各一句话：不按字数点名，写没写足由自检轮按内容判断
     c = jload(db.get(Script, sid).content_json)
     assert c["beats"][0]["action"] == long_ok["action"]
     assert [b["action"] for b in c["beats"][1:6]] == ["细分0", "细分1", "细分2", "动作2", "动作3"]
     assert c["beats"][6:] == sparse[4:]                           # 未涉及镜头逐字保留
-    # 字数与时长相称：30 秒的画面只有 60 字（2 字/秒）同样提示，写足到 120 字才通过；台词行不计入画面字数
+    # 不按字数判画面（用户裁定：剧本不设字数限制）：工具层不再有画面字数下限与每秒字数检测
     from backend.tools import pipeline as pl
-    assert "镜5（30 秒，画面仅 60 字）" in pl._thin_warning([{"action": "字" * 60, "duration_sec": 30}], 5)["warning"]
-    assert pl._thin_warning([{"action": "字" * 120, "duration_sec": 30}], 5) == {}
-    assert pl._thin_warning([{"action": _RICH_ACTION + "\n林晨（压低声音）：第三次了。", "duration_sec": 4}]) == {}
-    # 全片重写成画面写足的剧本（24 镜 × 20 秒 = 480 秒；每 7 镜一场）：不再提示
+    assert not hasattr(pl, "_thin_warning") and not hasattr(pl, "MIN_ACTION_CHARS")
+    # 全片重写（24 镜 × 20 秒 = 480 秒；每 7 镜一场）：场次结构合规，不再提示
     dense = [{"idx": i, "scene": f"内 夜 卧室{i // 7}", "action": _RICH_ACTION * 2, "duration_sec": 20} for i in range(24)]
     r = await registry.dispatch(db, session, _call("script_update", {"script_id": sid, "beats": dense}))
     assert "warning" not in r and r["beats"] == 24
@@ -1614,9 +1610,10 @@ def test_screenwriting_visual_craft_contract():
 
 def test_script_fullness_contract():
     """剧本口径多层一致（用户裁定）：每镜时长由内容决定、不设固定秒数（不再有 3-5 秒、上限 6 秒的每镜时长限制），
-    画面写足制作级细节（机位与空间关系、环境与光线、动作链、表情与反应，不是一两句梗概）；一场多镜（不是一场一句话）、
+    画面写足制作级细节（机位与空间关系、环境与光线、动作链、表情与反应，不是一两句梗概），但不按字数卡（字数不设限制，
+    各层不得残留字数区间或字数下限，工具层不按字数检测）；一场多镜（不是一场一句话）、
     一场多长由戏决定（不按视频模型单次生成时长拆场——把镜头组织进一次生成是提示词师的工作），写进工具描述 / 编剧提示词 /
-    自检轮 / Supervisor 口径 / Skill / 审查清单；工具层另有确定性检测兜底（不靠模型自觉）。"""
+    自检轮 / Supervisor 口径 / Skill / 审查清单；场次结构另有工具层确定性检测兜底（不靠模型自觉）。"""
     from backend.harness import context, skills, workers
     from backend.tools import pipeline as pl
     registry._ensure_loaded()
@@ -1632,16 +1629,19 @@ def test_script_fullness_contract():
             assert stale not in text
     assert "3-5 秒" not in workers.WORKERS["storyboarder"]["system"]   # 提示词师据内容切镜，不按每镜秒数
     for text in (registry._TOOLS["script_create"]["description"], workers.WORKERS["screenwriter"]["system"],
-                 workers.SCRIPT_CRITIQUE_PROMPT, skills.load("screenwriting-craft")):
-        assert "80–150 字" in text                          # 画面写足：不是一两句梗概
+                 workers.SCRIPT_CRITIQUE_PROMPT, skills.load("screenwriting-craft"),
+                 skills.load("screenwriting-craft", ref="references/review-checklist.md")):
+        assert "字数不设限制" in text                        # 画面写足看内容（四层齐、不是梗概），不按字数卡（用户裁定）
         assert "表情与反应" in text
+        for stale in ("80–150 字", "不少于 40 字", "每秒不少于 4 字"):   # 字数区间与字数下限不得残留
+            assert stale not in text
     assert "一场多镜" in skills.load("screenwriting-craft")
     assert "一场一句话" in skills.load("screenwriting-craft")     # 点名病态形态
     assert "剧本丰满度" in workers.SCRIPT_CRITIQUE_PROMPT
     assert "剧本丰满度" in skills.load("screenwriting-craft", ref="references/review-checklist.md")
     assert "mode=patch" in registry._TOOLS["script_update"]["description"]
     assert "mode=patch" in workers.SCRIPT_CRITIQUE_PROMPT
-    assert pl.MIN_ACTION_CHARS == 40 and pl.MIN_ACTION_PER_SEC == 4
+    assert not hasattr(pl, "MIN_ACTION_CHARS") and not hasattr(pl, "_thin_warning")   # 不按字数判画面（剧本不设字数限制）
     assert not hasattr(pl, "BEAT_MAX_AVG_SEC")              # 不再按平均每镜秒数判密度
     assert pl.SCENE_MIN_BEATS == 3 and not hasattr(pl, "_scene_cap")   # 场次不再设时长上限
     for text in (registry._TOOLS["script_create"]["description"], workers.WORKERS["screenwriter"]["system"],

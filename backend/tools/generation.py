@@ -266,6 +266,27 @@ def _needs_tone_card(ctx) -> bool:
     return bool(mf.get("scenes")) if isinstance(mf, dict) else False
 
 
+def _start_gate(sb, shot, total: int) -> dict:
+    """开始生成闸口的内容（分镜未确认时由 generate_video 触发）：确认这份分镜、开始生成，并请用户选每个分镜出几条。
+    选项值 candidates:N 由 loop.resume 解析后记入分镜（storyboard.confirm_storyboard），之后每镜默认按它出。"""
+    options = []
+    for n in range(1, config.MAX_CANDIDATES + 1):
+        options.append({
+            "label": f"开始生成，每个分镜出 {n} 条",
+            "description": "逐镜各出 1 条" if n == 1 else f"每镜多出 {n - 1} 条备选，出片后逐镜挑选",
+            "value": f"candidates:{n}", "approve": True,
+        })
+    options.append({"label": "先不生成，我要调整", "approve": False})
+    return {
+        "storyboard_id": sb.id, "shot_idx": shot.idx,
+        "question": "分镜已就绪，现在开始生成视频吗？",
+        "message": f"分镜 v{sb.version} 共 {total} 镜，本次从镜{shot.idx}开始逐镜生成，后续镜头不再重复询问；"
+                   "多出的备选在出片后逐镜挑选，生成花费按条数累计。",
+        "options": options,
+        "hint": "想改分镜的哪里？写在这里",
+    }
+
+
 async def generate_video(ctx, args):
     pspec = vspec.of(ctx.project)   # 项目视频规格：分辨率不传时用它，画幅全片统一按它出片
     shot = None
@@ -383,8 +404,11 @@ async def generate_video(ctx, args):
     if mode in ("i2v", "r2v") and not ref_ids:
         return {"error": f"{mode} 模式必须提供参考图 refs"}
 
-    # 批量候选：同参数多批生成供选片（行业单批成功率约五成，关键镜头建议 2-3 批）
-    candidates = max(1, min(int(args.get("candidates", 1)), config.MAX_CANDIDATES))
+    # 批量候选：同参数多批生成供选片（行业单批成功率约五成）
+    # 每镜出几条：调用未指定时按用户在开始生成前选定的条数（分镜 spec.gen_candidates）；
+    # 显式传了 candidates 以入参为准（用户在对话里另行指定某镜条数时由 Worker 传入）
+    chosen = int(spec_sb.get("gen_candidates") or 0) if shot is not None else 0
+    candidates = max(1, min(int(args.get("candidates") or chosen or 1), config.MAX_CANDIDATES))
     est = config.estimate_video_cost_cents(model, duration, resolution)
     est_total = est * candidates
     if not ctx.confirm_override:
@@ -392,11 +416,8 @@ async def generate_video(ctx, args):
         if shot is not None:
             policy = jload(ctx.project.policy_json)
             if sb.status == "draft" and not policy.get("auto_mode"):
-                raise guardrails.ConfirmationRequired("storyboard", {
-                    "storyboard_id": sb.id, "shot_idx": shot.idx,
-                    "message": f"分镜尚未获用户确认。同意后将确认整份分镜（v{sb.version}）并开始生成镜{shot.idx}，"
-                               "后续镜头不再重复询问；选「我要改」可先调整分镜。",
-                })
+                total = len(ctx.db.scalars(select(Shot).where(Shot.storyboard_id == sb.id)).all())
+                raise guardrails.ConfirmationRequired("storyboard", _start_gate(sb, shot, total))
         if shot is not None and shot.attempts > config.MAX_AUTO_RETRY:
             return {"error": f"镜{shot.idx} 已重试 {shot.attempts} 次达到上限，请调整提示词/参考图或与用户确认后再试。"}
 
@@ -647,7 +668,8 @@ registry.register(
                        "description": "音频参考 asset_id（台词复刻/音效/BGM，须本项目 mp3/wav 音频，提示词里按 @音频N 绑定）；"
                                       "项目已绑定音色的角色出镜时系统自动附带其声音样本，无需在此传"},
         "chain_from_shot_id": {"type": "string", "description": "上游镜头 ID：取其产物尾帧作本镜首帧（自动 i2v）"},
-        "candidates": {"type": "integer", "minimum": 1, "maximum": 3, "description": "同参数候选批数，默认 1"},
+        "candidates": {"type": "integer", "minimum": 1, "maximum": 3,
+                       "description": "同参数候选批数；不传时按用户在开始生成前选定的每镜条数（没选过为 1），用户另行指定某镜条数时才传"},
         "duration": {"type": "integer"},
         "resolution": {"type": "string", "enum": ["480P", "720P", "1080P"],
                        "description": "分辨率；不传用项目设定的分辨率"},

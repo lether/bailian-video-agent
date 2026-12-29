@@ -213,6 +213,7 @@ export interface AppState {
   streamTurnId: number | null;
   lastTraceTurnId: number | null;
   gateTurnId: number | null;
+  taskOpen: boolean; // 任务框（对话区顶部）展开着还是收起
   workerTurn: Record<string, number>;
   workerBlockId: Record<string, number>;
   workerCalls: Record<string, WorkerCall>;
@@ -299,6 +300,7 @@ export const store = createStore<AppState>({
   streamTurnId: null,
   lastTraceTurnId: null,
   gateTurnId: null,
+  taskOpen: true,
   workerTurn: {},
   workerBlockId: {},
   workerCalls: {},

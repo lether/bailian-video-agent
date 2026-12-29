@@ -9,7 +9,7 @@ from sqlalchemy import select
 from backend import config
 from backend.harness import pipeline, progress
 from backend.media import ffmpeg
-from backend.models import Asset, Brief, Script, Shot, Storyboard, jdump, jload
+from backend.models import Asset, Brief, Project, Script, Session, Shot, Storyboard, Task, jdump, jload
 from backend.tools import registry
 
 
@@ -421,6 +421,104 @@ async def test_stage_mode_field(db, session, project):
     assert pipeline.stage_of(db, project)["mode"] == "longform"
 
 
+# ---- 任务框待办清单 ----
+
+def _current(items):
+    """清单里展开着的那个阶段（带 items 的那一项）。"""
+    return next(x for x in items if "items" in x)
+
+
+async def test_todo_of_lists_assets_with_status(db, session, project):
+    """任务框清单按产线当前的需要列条目：所在阶段展开到逐项并带状态，其余阶段各一行；
+    设定图条目按已归档的设定图与在途出图任务定状态，场景图 / 道具图要等色调卡。"""
+    bid = await _brief(db, session)
+    await _script(db, session, bid)
+    items = pipeline.todo_of(db, project)
+    cur = _current(items)
+    assert cur["stage"] == "S3" and cur["label"] == "资产准备"
+    assert [(i["label"], i["status"]) for i in cur["items"]] == [
+        ("全片色调卡", "pending"), ("角色设定图：主角", "pending"), ("场景图：窗台", "waiting")]
+    assert cur["items"][2]["note"] == "等色调卡"          # 场景图要等色调卡归档后才能提交
+    assert [(x["stage"], x["status"]) for x in items if "items" not in x] == [
+        ("S1", "done"), ("S2", "done"), ("S4", "pending"), ("S6", "pending"), ("S8", "pending"), ("S9", "pending")]
+    assert next(x for x in items if x["stage"] == "S1")["note"] == ""       # 没有章节的故事不写章数
+    # 色调卡归档、角色设定图在途、场景图在途（按描述首段对号）
+    db.add(Asset(project_id=project.id, kind="image", source="generated", path="/tmp/tone.png",
+                 meta_json=jdump({"tone_card": True})))
+    db.add(Task(project_id=project.id, session_id=session.id, idempotency_key="todo-k1", model_id="m",
+                kind="image", status="POLLING", params_json=jdump({"sheet": True, "character": "主角"})))
+    db.add(Task(project_id=project.id, session_id=session.id, idempotency_key="todo-k2", model_id="m",
+                kind="image", status="QUEUED", params_json=jdump({"description": "窗台", "raw_prompt": "清晨的窗台"})))
+    db.flush()
+    assert [i["status"] for i in _current(pipeline.todo_of(db, project))["items"]] == ["done", "running", "running"]
+    # 角色设定图归档 → 已完成；最近一次出图失败的条目记失败
+    db.add(Asset(project_id=project.id, kind="image", source="generated", path="/tmp/sheet.png",
+                 description="主角的角色设定图", tags_json=jdump(["角色"]),
+                 meta_json=jdump({"sheet": True, "character": "主角"})))
+    db.flush()
+    for t in db.scalars(select(Task).where(Task.idempotency_key == "todo-k2")):
+        t.status = "FAILED"
+    db.flush()
+    assert [i["status"] for i in _current(pipeline.todo_of(db, project))["items"]] == ["done", "done", "failed"]
+    # 阶段过去后条目收齐：收成一行不再写完成数（设定图齐了分镜才能登记 anchors）
+    anchor = Asset(project_id=project.id, kind="image", source="generated",
+                   path="/tmp/anchor.png", description="窗台", tags_json=jdump(["场景"]))
+    db.add(anchor)
+    db.flush()
+    await _sb(db, session, anchors=[anchor.id])
+    items = pipeline.todo_of(db, project)
+    s3 = next(x for x in items if x["stage"] == "S3")
+    assert s3["status"] == "done" and s3["note"] == "3 项"   # 色调卡 / 角色设定图 / 场景图三项齐
+    assert _current(items)["stage"] == "S6"
+
+
+async def test_todo_of_shots_and_direct_mode(db, session, project):
+    """逐镜生成阶段每个镜头一条：在途生成任务即「正在生成」，没有在途任务的失败镜头记失败；
+    直达模式不列故事 / 剧本 / 资产三个阶段，当前阶段按产物自己找。"""
+    bid = await _brief(db, session)
+    await _script(db, session, bid)
+    db.add(Asset(project_id=project.id, kind="image", source="generated", path="/tmp/tone.png",
+                 meta_json=jdump({"tone_card": True})))
+    anchor = Asset(project_id=project.id, kind="image", source="generated", path="/tmp/anchor.png")
+    db.add(anchor)
+    db.flush()
+    sb = await _sb(db, session, anchors=[anchor.id])
+    shots = db.scalars(select(Shot).where(Shot.storyboard_id == sb["storyboard_id"]).order_by(Shot.idx)).all()
+    db.add(Task(project_id=project.id, session_id=session.id, idempotency_key="todo-k3", model_id="m",
+                kind="video", status="POLLING", shot_id=shots[0].id, params_json="{}"))
+    shots[1].status = "failed"
+    db.flush()
+    items = pipeline.todo_of(db, project)
+    cur = _current(items)
+    assert cur["stage"] == "S6" and cur["label"] == "逐镜生成"
+    assert [(i["label"], i["status"], i["note"]) for i in cur["items"]] == [
+        ("镜头 0", "running", "4s"), ("镜头 1", "failed", "4s"), ("镜头 2", "pending", "4s")]
+    assert next(x for x in items if x["stage"] == "S4")["note"] == "v1 · 3 镜"
+    # 直达模式（无简报）：不经过故事、剧本与资产，也不要求剪辑计划
+    project2 = Project(name="直达项目", budget_cents=None)
+    db.add(project2)
+    db.flush()
+    session2 = Session(project_id=project2.id, title="直达会话")
+    db.add(session2)
+    db.flush()
+    anchor2 = Asset(project_id=project2.id, kind="image", source="generated", path="/tmp/a.png")
+    db.add(anchor2)
+    db.flush()
+    sb2 = await _sb(db, session2, n=2, anchors=[anchor2.id])
+    assert pipeline.stage_of(db, project2)["mode"] == "direct"
+    items2 = pipeline.todo_of(db, project2)
+    assert [x["stage"] for x in items2] == ["S4", "S6", "S8", "S9"]
+    assert _current(items2)["stage"] == "S6" and len(_current(items2)["items"]) == 2
+    # 镜头全部完成后：S8 展开，直达模式没有「剪辑计划」这一项
+    for s in db.scalars(select(Shot).where(Shot.storyboard_id == sb2["storyboard_id"])):
+        s.status = "done"
+        s.chosen_asset_id = f"v{s.idx}"
+    db.flush()
+    cur2 = _current(pipeline.todo_of(db, project2))
+    assert cur2["stage"] == "S8" and [i["label"] for i in cur2["items"]] == ["成片合成"]
+    assert sb["storyboard_id"]   # 两个项目互不影响
+
+
 async def test_prompt_endpoint_guards(db, session, project):
     """提示词直改与工具层同口径：指令式/核算算式 400 且不落库；正常改写 200 并作废旧核查；
     恢复草稿接口随优化闭环一并取消。"""
@@ -673,6 +771,47 @@ async def test_asset_workbench_version_archive(db, project, session, fake_provid
     row = next(a for a in rows if a["id"] == new.id)
     assert row["parent_asset_id"] == parent.id and row["prompt"].startswith("巷口的女人，回头")
     assert woken == []                             # 工作台任务终态不唤醒 Agent
+
+
+async def test_asset_revise_proposal_only(db, project, monkeypatch):
+    """素材对话编辑提案：只返改写提示词不写库、不出图；围栏 JSON 容错；非法入参/坏输出报错。"""
+    from fastapi.testclient import TestClient
+    from backend.app import app
+    from backend.models import Task
+    from backend.providers import llm
+    client = TestClient(app)
+    db.add(Asset(id="a-edit", project_id=project.id, kind="image", source="generated",
+                 path="/nonexistent.png", description="少年渔夫", meta_json=jdump({"task_id": "t-edit"})))
+    db.add(Task(id="t-edit", project_id=project.id, kind="image", model_id="m",
+                idempotency_key="k-edit", params_json=jdump({"raw_prompt": "少年渔夫站在船头"})))
+    db.add(Asset(id="a-au", project_id=project.id, kind="audio", source="upload", path="/nonexistent.mp3"))
+    db.commit()
+
+    async def fake_revise(messages, **kw):
+        assert "图片编辑提示词改写师" in messages[0]["content"]
+        user = messages[-1]["content"]
+        assert "少年渔夫站在船头" in user and "把背景换成海边" in user   # 当前提示词（任务留存）+ 编辑指令入上下文
+        return {"text": '```json\n{"prompt": "少年渔夫站在船头，背景是海边", "note": "背景换海边"}\n```',
+                "tool_calls": [], "usage": {}}
+
+    monkeypatch.setattr(llm, "chat", fake_revise)
+    r = client.post("/api/assets/a-edit/revise", json={"instruction": "把背景换成海边"})
+    assert r.status_code == 200, r.text
+    out = r.json()
+    assert out["prompt"] == "少年渔夫站在船头，背景是海边" and out["note"] == "背景换海边"
+    db.expire_all()
+    assert db.get(Asset, "a-edit").description == "少年渔夫"          # 提案制：未应用前不写库
+    assert len(db.scalars(select(Task).where(Task.project_id == project.id)).all()) == 1   # 不出图
+    # 入参与输出边界
+    assert client.post("/api/assets/a-edit/revise", json={"instruction": " "}).status_code == 400
+    assert client.post("/api/assets/nope/revise", json={"instruction": "x"}).status_code == 404
+    assert client.post("/api/assets/a-au/revise", json={"instruction": "x"}).status_code == 400   # 非图片
+
+    async def bad_revise(messages, **kw):
+        return {"text": "不是 JSON", "tool_calls": [], "usage": {}}
+
+    monkeypatch.setattr(llm, "chat", bad_revise)
+    assert client.post("/api/assets/a-edit/revise", json={"instruction": "x"}).status_code == 502
 
 
 async def test_storyboard_refs_merge_latest_task(db, session, project):

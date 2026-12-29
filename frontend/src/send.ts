@@ -141,6 +141,49 @@ export async function stopTurn(): Promise<void> {
   }
 }
 
+/* ---------- 问题栏：直接写修改意见 ---------- */
+/* 问题栏里写下修改意见：先退回闸口，再把这句意见作为「退回后的首条说明」送进续跑的回合，Agent 在下一步边界优先处理。
+   退回后的续跑由后台另起：要等 /pending 报告闸口已解除再发，否则这句会被「有待确认事项」挡回，或排到回合末尾才发 */
+export async function answerGate(text: string): Promise<void> {
+  const s = store.get();
+  if (!s.sid || s.gateTurnId == null || !text.trim()) return;
+  const sid = s.sid;
+  clearGate();
+  markActivity(); // 等待指示从退回这一刻起计时
+  try {
+    await jpost(`/api/sessions/${sid}/confirmations`, { approved: false });
+  } catch (err: any) {
+    toast(err.message, "err");
+    restoreGate(); // 退回没提交上去：按后端状态把问题栏恢复出来
+    return;
+  }
+  store.set({ busy: true });
+  let resumed = false;
+  for (let i = 0; i < 40; i++) { // 最多等 8 秒
+    await new Promise((r) => setTimeout(r, 200));
+    if (store.get().sid !== sid) return; // 等待期间切换了会话：输入框已属于新会话
+    try {
+      const p = await api(`/api/sessions/${sid}/pending`);
+      if (p.status !== "awaiting_confirmation") {
+        resumed = true;
+        break;
+      }
+    } catch {
+      break;
+    }
+  }
+  if (store.get().sid !== sid) return;
+  if (resumed) {
+    store.set({ draft: text.trim() });
+    await sendMessage();
+    return;
+  }
+  // 续跑迟迟没起来：意见不弄丢，放回输入框并按后端状态对齐（问题栏还在就还在，可改选其它选项）
+  store.set({ draft: text.trim() });
+  void restoreGate();
+  toast("已退回，但 Agent 还没接着跑：修改意见已放回输入框，稍后直接发送", "err");
+}
+
 /* ---------- 暂停态：只有输入框占位提示（不设恢复按钮，也不单设横幅） ---------- */
 /* 暂停 / 恢复的变化另有 pause_changed 事件即时对齐；这里按需向 /pending 对齐兜底（会话加载、发言、停止、回合结束、闸口处理后） */
 export async function refreshPause(): Promise<void> {

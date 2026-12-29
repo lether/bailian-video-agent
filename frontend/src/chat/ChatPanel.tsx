@@ -1,8 +1,10 @@
-/* 右栏：与 harness 对话。会话头（新对话 / 切换会话）+ 消息区 + 待发送队列栏 + 输入区（左上角的附件缩略图、上下文用量、Skills、发送 / 停止合一的按钮）。
+/* 右栏：与 harness 对话。会话头（新对话 / 切换会话）+ 任务框（产线进度）+ 消息区 + 输入区（内部上方贴问题栏与待发送队列、附件缩略图、上下文用量、Skills、随会话状态换形态的发送键）。
    消息区的滚动：新条目上屏始终贴底；同一条目的更新（流式输出、轨迹追加、等待指示）只在用户没有往上翻时跟随 */
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent, type DragEvent, type MouseEvent } from "react";
 import { ChatItems } from "./ChatItems";
+import { GateBar } from "./GateBar";
 import { QueueTray } from "./QueueTray";
+import { TaskBox } from "./TaskBox";
 import { INPUT_PLACEHOLDER, compactCtx, refreshCtx, sendMessage, stopTurn } from "../send";
 import { store } from "../state";
 import { useStore } from "../store";
@@ -29,10 +31,13 @@ export function ChatPanel() {
   const paused = useStore(store, (s) => s.paused);
   const stopping = useStore(store, (s) => s.stopping);
   const busy = useStore(store, (s) => s.busy);
-  const hasGate = useStore(store, (s) => s.gateTurnId != null);
+  const gateTurnId = useStore(store, (s) => s.gateTurnId);
+  const hasGate = gateTurnId != null;
   const ctx = useStore(store, (s) => s.ctx);
   const ctxPop = useStore(store, (s) => s.ctxPop);
   const ctxPending = useStore(store, (s) => s.ctxCompactPending);
+  // 待确认的那一次闸门只作问题栏的数据：不在消息流里再画一遍
+  const items = useMemo(() => (gateTurnId != null ? chat.filter((c) => c.id !== gateTurnId) : chat), [chat, gateTurnId]);
 
   const scrollToBottom = () => {
     const el = bodyRef.current;
@@ -103,18 +108,24 @@ export function ChatPanel() {
     e.target.value = "";
   };
 
-  /* 发送 / 停止合一的一个按钮（对标 Qoder）：处理中=圆形转圈、点击停止；其余时候只看有没有内容——
-     没有=置灰的发送键、不可点，有=高亮发送。暂停态不另设「▶ 恢复」形态（空输入点一下就发出「继续」太容易误触）：
+  /* 右下角只有一个按钮，按会话状态换形态（对标 Qoder）：没有内容=灰色发送箭头、不可点；有内容=高亮发送；
+     运行中（生成中 / 待确认）且没有内容=圆形转圈、点击停止；运行中写了内容=绿色时钟的「排队」形态，
+     点击把这条排进待发送队列、不打断当前回合；停止收尾中转圈放慢且不可点。
+     暂停态不另设「▶ 恢复」形态（空输入点一下就发出「继续」太容易误触）：
      要恢复就发送「继续」这句话，占位文案有提示 */
   const running = stopping || busy || hasGate;
   const hasDraft = !!draft.trim() || attachments.length > 0;
+  const showStop = stopping || (running && !hasDraft);
+  const showQueue = running && hasDraft && !stopping;
   const sendTitle = stopping
     ? "正在停止：当前步骤执行完即停"
-    : running
+    : showStop
       ? busy
         ? "处理中：点击或按 Esc 停止，中断当前生成并进入暂停态（在途任务继续归档）"
         : "停止：点击或按 Esc 取消待确认事项并进入暂停态"
-      : "发送";
+      : showQueue
+        ? "排队发送：当前回复结束后按顺序发出，不打断当前回合"
+        : "发送";
   const est = ctx ? ctx.est_tokens : 0;
   const limit = ctx ? ctx.limit : 0;
   const pct = ctx ? Math.min(100, Math.round((est / Math.max(1, limit)) * 100)) : 0;
@@ -153,6 +164,7 @@ export function ChatPanel() {
           ))}
         </select>
       </div>
+      <TaskBox />
       <div
         className="chat-body"
         id="chat-body"
@@ -162,11 +174,14 @@ export function ChatPanel() {
           stick.current = e.currentTarget.scrollHeight - e.currentTarget.scrollTop - e.currentTarget.clientHeight < 160;
         }}
       >
-        <ChatItems items={chat} />
+        <ChatItems items={items} />
         <WaitLine stick={stick} scroll={scrollToBottom} />
       </div>
-      <QueueTray />
       <div className={"chat-input" + (dragging ? " dragging" : "")} onPaste={onPaste}>
+        {/* 问题栏贴在输入框内部最上方：Agent 的确认请求在这里回答（同意 / 退回 / 直接写修改意见 / 跳过） */}
+        <GateBar />
+        {/* 待发送队列贴在输入框内部上方：与输入框同一张卡片，排队消息是紧凑的单行 */}
+        <QueueTray />
         {/* 附件缩略图贴在输入框左上方：图片显示预览，其他文件显示类型，每个带移除键 */}
         {attachments.length > 0 && (
           <div className="attach-strip" id="attach-list">
@@ -225,20 +240,25 @@ export function ChatPanel() {
           <span className="spacer" />
           <button
             type="button"
-            className={"send" + (running ? " stop" + (stopping ? " stopping" : "") : hasDraft ? " ready" : "")}
+            className={"send" + (showStop ? " stop" + (stopping ? " stopping" : "") : showQueue ? " queue" : hasDraft ? " ready" : "")}
             id="btn-send"
             title={sendTitle}
             disabled={!sid || stopping || (!running && !hasDraft)}
             onClick={() => {
-              if (running) void stopTurn();
+              if (showStop) void stopTurn();
               else void sendMessage();
             }}
           >
-            {running ? (
+            {showStop ? (
               <>
                 <span className="send-spin" />
                 <span className="send-stop" />
               </>
+            ) : showQueue ? (
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                <circle cx="12" cy="12" r="9" />
+                <path d="M12 7v5l3 2" />
+              </svg>
             ) : (
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
                 <path d="M12 19V5M5 12l7-7 7 7" />

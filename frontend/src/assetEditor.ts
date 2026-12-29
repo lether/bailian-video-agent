@@ -6,7 +6,8 @@ import { api, jpatch, jpost } from "./api";
 import { adCharName, assetById } from "./assetModel";
 import { appConfirm } from "./confirm";
 import { closePreview, openPreview } from "./preview";
-import { store } from "./state";
+import { store, type Talk, type TalkMsg } from "./state";
+import { talkPairs } from "./talk";
 import { shortId, toast, yuan } from "./util";
 import { stopVmAudio } from "./voice";
 import { refreshWorkspace } from "./workspace";
@@ -40,7 +41,8 @@ export interface AdState {
   editTags: boolean;
   picker: boolean; // 参考图选择面板展开
   refs: string[]; // 下一版生成带的参考图
-  prompt: string; // 输入框里的生成描述
+  prompt: string; // 当前生成描述（对话提案应用后填入；重新生成也用它）
+  talk: Talk; // 对话编辑线程：编辑指令 → AI 改写提案（应用后才出图）
   model: string;
   size: string;
   gen: { taskId: string | null; stage: string } | null; // 本界面直接生成的在途任务
@@ -160,6 +162,7 @@ export async function openAssetEditor(aid: string): Promise<void> {
         picker: false,
         refs: [...(asset.refs || [])],
         prompt: asset.raw_prompt || asset.prompt || asset.description || "",
+        talk: { msgs: [], busy: false, draft: "" },
         model: ms.some((m) => m.id === asset.model) ? asset.model : models.defaults.image,
         size: gp.size || "1024*1024",
         gen: null,
@@ -184,7 +187,7 @@ export function adSetStage(text: string): void {
   adSet({ gen: { ...st.gen, stage: text } });
 }
 
-/* 本界面直接生成（不再把指令发到对话）：kind="send" 按输入框当前描述出图，kind="regen" 按本版原参数再出一张。
+/* 本界面直接生成（不再把指令发到对话）：kind="send" 按当前生成描述出图（对话提案应用后调用），kind="regen" 按本版原参数再出一张。
    每次点击带一个新请求号——同一次点击重发沿用旧号由后端去重；预算超限时由界面确认后带 force 重试 */
 let adReqSeq = 0;
 export async function adGenerate(kind: "send" | "regen", force = false): Promise<void> {
@@ -225,6 +228,52 @@ export async function adGenerate(kind: "send" | "regen", force = false): Promise
       toast("生成失败：" + err.message, "err");
     }
   }
+}
+
+/* 对话编辑提案：把自然语言编辑指令发给聚焦 LLM，结合当前图提示词改写出新提示词（提案），不直接出图；
+   与故事/剧本内联改稿同一提案制，多轮 history 保连贯。提案由用户「应用并生成」后才走 adGenerate */
+export async function adRevise(): Promise<void> {
+  const st = store.get().ad;
+  const a = st ? assetById(store.get().assets, st.aid) : null;
+  if (!st || !a || st.talk.busy || st.gen) return;
+  const instruction = st.talk.draft.trim();
+  if (!instruction) {
+    toast("先说说想怎么改这张图", "err");
+    return;
+  }
+  const aid = st.aid;
+  const history = talkPairs(st.talk.msgs).map((p) => ({ instruction: p.instruction, prompt: p.ai.text, note: p.ai.note }));
+  const msgs0: TalkMsg[] = [...st.talk.msgs, { role: "user", text: instruction }];
+  adSet({ talk: { msgs: msgs0, busy: true, draft: "" } }, aid);
+  try {
+    const r = await jpost(`/api/assets/${a.id}/revise`, { instruction, prompt: st.prompt, description: a.description || "", history });
+    adSet({ talk: { msgs: [...msgs0, { role: "ai", title: "", text: r.prompt, note: r.note, state: "pending" }], busy: false, draft: "" } }, aid);
+  } catch (err: any) {
+    adSet({ talk: { msgs: [...msgs0, { role: "err", text: err.message }], busy: false, draft: "" } }, aid);
+  }
+}
+
+/* 应用 / 弃用对话编辑提案：应用把改写提示词填入生成描述、把当前图挂为参考底图（在原图上改），再出新一版；
+   生成失败（非预算取消）时提案回到待处理，原样再点沿用请求号重试（后端去重） */
+export async function adApplyTalk(mi: number, apply: boolean): Promise<void> {
+  const st = store.get().ad;
+  if (!st || st.gen) return;
+  const m = st.talk.msgs[mi];
+  if (!m || m.role !== "ai" || m.state !== "pending") return;
+  const aid = st.aid;
+  const setState = (state: "applied" | "dropped" | "pending") => {
+    const cur = store.get().ad;
+    if (!cur || cur.aid !== aid) return;
+    adSet({ talk: { ...cur.talk, msgs: cur.talk.msgs.map((x, j) => (j === mi && x.role === "ai" ? { ...x, state } : x)) } }, aid);
+  };
+  setState(apply ? "applied" : "dropped");
+  if (!apply) return;
+  const a = assetById(store.get().assets, aid);
+  const refs = a && !st.refs.includes(a.id) ? [...st.refs, a.id] : st.refs; // 当前图作参考底图
+  adSet({ prompt: m.text, refs }, aid);
+  await adGenerate("send");
+  const after = store.get().ad;
+  if (after && after.aid === aid && after.retry && !after.gen) setState("pending");
 }
 
 /* 生成任务的状态回到工作台：进行中只更新遮罩文字；终态刷新素材库，成功则直接切到新版本（留在本界面） */

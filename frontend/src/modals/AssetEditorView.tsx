@@ -11,6 +11,8 @@ import {
   adDesignVoice,
   adGenerate,
   adGoVersion,
+  adApplyTalk,
+  adRevise,
   adSaveCharacter,
   adSaveDescription,
   adSaveTags,
@@ -377,17 +379,47 @@ export function AssetEditorView({ a }: { a: any }) {
               </div>
             )}
           </div>
+          {(st.talk.msgs.length > 0 || st.talk.busy) && (
+            <div className="ad-talk ct-thread">
+              {st.talk.msgs.map((m, mi) =>
+                m.role === "user" ? (
+                  <div className="ct-u" key={mi}>{m.text}</div>
+                ) : m.role === "err" ? (
+                  <div className="ct-err" key={mi}>{m.text}</div>
+                ) : (
+                  <div className={"ct-a " + m.state} key={mi}>
+                    <div className="ct-note">{m.note || "已按指令改写提示词"}</div>
+                    <details>
+                      <summary>查看改写后的提示词</summary>
+                      <div className="ct-text ad-talk-prompt">{m.text}</div>
+                    </details>
+                    {m.state === "pending" ? (
+                      <div className="ct-acts">
+                        <button type="button" className="gbtn pri" id={`ad-apply-${mi}`} disabled={gen} onClick={() => void adApplyTalk(mi, true)}>
+                          {gen ? "生成中…" : `应用并生成 ➤ ${yuan(adCost(models, model))}`}
+                        </button>
+                        <button type="button" className="gbtn" disabled={gen} onClick={() => void adApplyTalk(mi, false)}>弃用</button>
+                      </div>
+                    ) : (
+                      <div className={"ct-state " + m.state}>{m.state === "applied" ? "已应用并生成" : "已弃用"}</div>
+                    )}
+                  </div>
+                ),
+              )}
+              {st.talk.busy && <div className="ct-busy">AI 正在理解编辑指令…</div>}
+            </div>
+          )}
           <textarea
             className="ad-comp-prompt"
             id="ad-comp-prompt"
-            placeholder="描述想要的样子，发送后直接在这里出新一版…"
-            value={st.prompt}
-            onChange={(e) => adSet({ prompt: e.target.value })}
+            placeholder="说说想怎么改这张图，如：把背景换成海边、光线暖一点…（发送后 AI 改写提示词，确认再出图）"
+            value={st.talk.draft}
+            onChange={(e) => adSet({ talk: { ...st.talk, draft: e.target.value } })}
             onKeyDown={(e) => {
-              // ⌘/Ctrl+Enter 直接生成（Enter 仍为换行）
+              // ⌘/Ctrl+Enter 发送编辑指令（Enter 仍为换行）
               if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
                 e.preventDefault();
-                void adGenerate("send");
+                void adRevise();
               }
             }}
           />
@@ -407,8 +439,8 @@ export function AssetEditorView({ a }: { a: any }) {
               ))}
             </select>
             <span className="spacer" />
-            <button type="button" className="gbtn pri" id="ad-send" disabled={gen} onClick={() => void adGenerate("send")}>
-              {st.gen ? "生成中…" : `➤ ${yuan(adCost(models, model))}`}
+            <button type="button" className="gbtn pri" id="ad-send" disabled={gen || st.talk.busy} onClick={() => void adRevise()}>
+              {st.talk.busy ? "理解中…" : gen ? "生成中…" : "➤ 发送指令"}
             </button>
             <input type="file" accept="image/*" id="ad-ref-input" className="hidden" ref={fileRef} onChange={onRefFile} />
           </div>

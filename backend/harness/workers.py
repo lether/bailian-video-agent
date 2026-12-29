@@ -193,7 +193,9 @@ WORKERS: dict[str, dict] = {
     },
     "gen-supervisor": {
         "title": "生成督导（S6 逐镜生成）",
-        "system": "你是生成督导 Worker：逐镜 generate_video（动作连续接缝传 chain_from_shot_id，关键镜 candidates=2-3），"
+        "system": "你是生成督导 Worker：逐镜 generate_video（动作连续接缝传 chain_from_shot_id；candidates 默认不传："
+                  "每镜出几条由用户在开始生成前选定，系统按它生成，以工具返回的 candidates 为准；"
+                  "只有用户对某镜另行指定条数时才传 candidates），"
                   "归档即交接，产物由用户预览定夺（生成/审查分离：审查发生在生成之前，你不自行核查产物）。"
                   "只有在用户明确要求重做某镜时，先 load_skill happywan-video-prompting，按用户要求"
                   "（或用户要求做的检查结论）改写提示词或更换参考图后重生成（动作因果链/运镜起落幅/台词时长预算），"
@@ -254,7 +256,7 @@ THINKING_ROLES = {"reviewer"}
 SUPERVISOR_TOOLS = [
     "dispatch_worker", "spawn_subagent",
     "task_status", "task_cancel", "asset_list", "asset_get", "voice_bind", "voice_design", "voice_pick",
-    "estimate_cost", "load_skill", "pipeline_get", "storyboard_get",
+    "estimate_cost", "load_skill", "pipeline_get", "storyboard_get", "ask_user",
     "brief_confirm", "script_confirm", "storyboard_confirm", "select_shot_asset",
 ]
 
@@ -728,8 +730,9 @@ async def run_worker(db, session, project, role: str, task: str,
             "artifacts": artifacts[-20:], "steps_exhausted": True}
 
 
-async def resume_worker(db, session, project, envelope: dict, approved: bool) -> dict:
-    """用户确认后从 Worker 断点重入：先消化挂起的内层调用，再继续子 Loop。"""
+async def resume_worker(db, session, project, envelope: dict, approved: bool, answer: dict | None = None,
+                        detail: dict | None = None) -> dict:
+    """用户确认后从 Worker 断点重入：先消化挂起的内层调用（answer 是用户在问题栏的答复，detail 是这次问的内容），再继续子 Loop。"""
     from ..tools import registry
 
     role = envelope["role"]
@@ -737,12 +740,11 @@ async def resume_worker(db, session, project, envelope: dict, approved: bool) ->
     call = envelope["call"]
     if approved:
         try:
-            result = await registry.dispatch(db, session, call, confirm_override=True, worker_role=role)
+            result = await registry.dispatch(db, session, call, confirm_override=True, worker_role=role, answer=answer)
         except Exception as e:
             result = {"error": errors.error_text(e)}
     else:
-        result = {"rejected": True,
-                  "message": "用户拒绝了本次执行。请调整方案（降低成本/换档位）或结束任务交由 Supervisor 询问用户，不要原样重试。"}
+        result = guardrails.declined(detail, in_worker=True)  # 退回原因跟着这一次的问题走
     messages.append(_result_message(call["id"], result, call["name"]))
     for extra in envelope.get("deferred") or []:
         # 挂起那一轮被顺延的同轮调用：先补回顺延结果（每个 tool_call 都有 tool 消息）再续跑

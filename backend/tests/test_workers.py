@@ -374,8 +374,8 @@ async def test_storyboard_gate_approval_confirms_storyboard(db, project, session
     assert session.status == "awaiting_confirmation"
     pending = jload(session.pending_json)
     assert pending["reason"] == "storyboard" and pending["detail"]["storyboard_id"] == sb.id
-    assert "确认整份分镜" in pending["detail"]["message"]
-    assert db.get(Storyboard, sb.id).status == "draft"       # 未同意前不越权确认
+    assert "后续镜头不再重复询问" in pending["detail"]["message"]
+    assert db.get(Storyboard, sb.id).status == "draft"       # 未同意前不越权确 认
 
     await loop.resume(db, session.id, True)
     assert session.status == "idle"
@@ -388,6 +388,51 @@ async def test_storyboard_gate_approval_confirms_storyboard(db, project, session
     r = await registry.dispatch(db, session, {"id": "g2", "name": "generate_video",
                                               "arguments": json.dumps({"shot_id": shot.id})})
     assert r.get("task_id"), r
+    assert r["candidates"] == 1                                # 没选条数：每镜出 1 条
+
+
+async def test_storyboard_gate_choice_sets_candidates(db, project, session, fake_provider, monkeypatch):
+    """开始生成闸口的问题栏里选了「每个分镜出 N 条」：条数记入分镜，本次与之后每镜默认按它出；
+    显式传 candidates（用户另行指定某镜条数）以入参为准。"""
+    sb = Storyboard(project_id=project.id, version=1, status="draft", spec_json=jdump({"style": "电影感"}))
+    db.add(sb)
+    db.flush()
+    db.add(Shot(storyboard_id=sb.id, idx=0, prompt="海边日落，镜头缓慢推近"))
+    db.flush()
+
+    async def fake_chat(messages, **kw):
+        n_tools = sum(1 for m in messages if m["role"] == "tool")
+        if messages[0]["content"].startswith("[Worker:gen-supervisor]"):
+            if n_tools == 0:
+                return {"text": "", "usage": {}, "tool_calls": [
+                    {"id": "g1", "name": "generate_video", "arguments": json.dumps({"shot_id": shot.id})}]}
+            return {"text": "镜 0 已提交生成，交接", "tool_calls": [], "usage": {}}
+        if n_tools == 0:
+            return {"text": "", "usage": {}, "tool_calls": [
+                {"id": "d1", "name": "dispatch_worker",
+                 "arguments": json.dumps({"role": "gen-supervisor", "task": "S6 生成镜 0"})}]}
+        return {"text": "已开始生成镜 0", "tool_calls": [], "usage": {}}
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    shot = db.scalars(select(Shot).where(Shot.storyboard_id == sb.id)).first()
+    await loop.run_turn(db, session.id, "开始生成")
+    detail = jload(session.pending_json)["detail"]
+    assert detail["question"] and detail["hint"]        # 问题栏的标题与自由输入提示由闸口给出
+    assert [o.get("value") for o in detail["options"]] == ["candidates:1", "candidates:2", "candidates:3", None]
+    assert detail["options"][0]["approve"] is True and detail["options"][-1]["approve"] is False
+
+    await loop.resume(db, session.id, True, {"value": "candidates:2", "label": "开始生成，每个分镜出 2 条"})
+    assert session.status == "idle"
+    db.expire_all()
+    assert jload(db.get(Storyboard, sb.id).spec_json)["gen_candidates"] == 2   # 选定的条数记在分镜上
+    tasks = db.scalars(select(Task).where(Task.project_id == project.id, Task.shot_id == shot.id)).all()
+    assert len(tasks) == 2                                    # 本次生成按选定的条数出
+    r = await registry.dispatch(db, session, {"id": "g2", "name": "generate_video",
+                                              "arguments": json.dumps({"shot_id": shot.id})})
+    assert r["candidates"] == 2 and len(r["task_ids"]) == 2  # 之后每镜默认按选定的条数出
+    r2 = await registry.dispatch(db, session, {"id": "g3", "name": "generate_video",
+                                               "arguments": json.dumps({"shot_id": shot.id, "candidates": 1})})
+    assert r2["candidates"] == 1                            # 显式指定以入参为准
 
 
 async def test_worker_streams_tokens(db, project, session, monkeypatch):

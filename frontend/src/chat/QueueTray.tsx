@@ -1,4 +1,5 @@
-/* 待发送队列栏（输入框上方）：Agent 回复期间发出的消息排在这里，可拖动排序、插话、编辑、删除。
+/* 待发送队列（贴在输入框内部上方，与输入框同一张卡片）：Agent 回复期间发出的消息排在这里，可拖动排序、插话、编辑、删除。
+   每行平时只是「小图标 + 单行消息」，悬停才显出拖动把手与操作键（对标 Qoder 的待发送区）。
    队列内容以后端快照为准（见 queue.ts），这里只做投影；拖动中冻结显示拖动开始时的那一份，
    期间到达的队列更新不重排（会把正在拖的那一行换掉，拖动随之中断），松手后按最新状态重绘 */
 import { useEffect, useRef, useState, type DragEvent, type KeyboardEvent } from "react";
@@ -8,6 +9,11 @@ import { useStore } from "../store";
 import { AutoTextarea } from "../ui/AutoTextarea";
 
 const Q_SVG = {
+  msg: (
+    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+    </svg>
+  ),
   grip: (
     <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" stroke="none">
       <circle cx="9" cy="5" r="1.6" />
@@ -137,7 +143,8 @@ export function QueueTray() {
                 gripDown.current = 0;
               }}
             >
-              {Q_SVG.grip}
+              <span className="qg-msg">{Q_SVG.msg}</span>
+              <span className="qg-dots">{Q_SVG.grip}</span>
             </span>
             {ed ? (
               <AutoTextarea

@@ -4,9 +4,8 @@ import { ChatItems } from "./ChatItems";
 import { aiTurn, addUser, addSys, renderGate, traceStep, voiceResultCard, workerBlock, workerStep } from "../chat";
 import { mdToHtml } from "../markdown";
 import { store } from "../state";
-import { mockFetch } from "../test/mockApi";
 
-/* 聊天条目渲染：用户 / 系统消息、回复气泡、Worker 嵌套块、试听条、确认闸门 */
+/* 聊天条目渲染：用户 / 系统消息、回复气泡、Worker 嵌套块、试听条（确认闸门不画在这里） */
 describe("ChatItems", () => {
   beforeEach(() => {
     act(() =>
@@ -89,20 +88,12 @@ describe("ChatItems", () => {
     expect(document.querySelector(".vchip")).toHaveTextContent("▶ 试听「阿满」的音色");
   });
 
-  it("确认闸门：确认后退回后台并提示；闸门卡片从对话里撤下", async () => {
-    renderGate({ reason: "budget", detail: { message: "已超出预算 10%" } });
+  it("确认闸门不在消息流里画卡片：问题与选项由输入框上方的问题栏呈现（见 ChatPanel）", () => {
+    renderGate({ reason: "budget", detail: { budget_cents: 5000, message: "已超出预算" } });
     render(<ChatItems items={store.get().chat} />);
-    expect(document.querySelector(".gate .gt")).toHaveTextContent("需要你确认：预算超限");
-    expect(document.querySelector(".gate .gd")).toHaveTextContent("已超出预算 10%");
-    const { calls } = mockFetch(() => ({}));
-    fireEvent.click(document.querySelector(".gate .row .gbtn.pri") as HTMLElement);
-    await act(async () => {
-      await vi.waitFor(() => expect(calls).toHaveLength(1));
-    });
-    expect(calls[0].url).toBe("/api/sessions/s1/confirmations");
-    expect(JSON.parse(calls[0].body)).toEqual({ approved: true });
-    expect(store.get().gateTurnId).toBeNull();
-    expect(store.get().busy).toBe(true);
-    expect(store.get().chat.some((c) => c.k === "sys" && c.text === "已确认，Agent 继续执行…")).toBe(true);
+    expect(document.querySelector(".gate")).toBeNull();
+    expect(document.querySelector(".gate-bar")).toBeNull(); // 问题栏也不在消息流里（它贴在输入框上方）
+    expect(document.querySelector(".msg.ai .bubble")).toBeNull(); // 挂起的那一条回复只作问题栏的数据：没有气泡
+    expect(store.get().gateTurnId).not.toBeNull();
   });
 });

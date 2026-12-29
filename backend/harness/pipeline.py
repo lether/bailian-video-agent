@@ -1,4 +1,4 @@
-"""长视频产线：模式判定 / 阶段推导 / 阶段硬闸门（Pre 钩子）。
+"""长视频产线：模式判定 / 阶段推导 / 任务框待办清单 / 阶段硬闸门（Pre 钩子）。
 
 阶段：S1 主题规划 → S2 剧本 → S3 资产准备 → S4 分镜提示词（S5 提示词优化已并入：提示词落库即可生成）
 → S6 逐镜生成 → S8 剪辑 → S9 交付。审查一律在生成之前（分镜闸口），生成后不设核查阶段。
@@ -10,8 +10,10 @@ from __future__ import annotations
 from sqlalchemy import select
 
 from ..models import (
-    Asset, Brief, EditPlan, Script, Shot, Storyboard, jload,
+    ARCHIVED, CONTENT_BLOCKED, FAILED, TIMEOUT, TERMINAL,
+    Asset, Brief, EditPlan, Script, Shot, Storyboard, Task, jload,
 )
+from . import refs
 
 LONGFORM_SHOTS = 3          # 分镜镜头数阈值
 LONGFORM_DURATION = 15      # 总时长阈值（秒）
@@ -138,10 +140,235 @@ def stage_of(db, project) -> dict:
 
     pending = [s.idx for s in shots if s.status != "done"]
     if pending:
-        return st("S6", "逐镜生成", f"生成镜头 {pending}（关键镜 candidates=2-3）")
+        return st("S6", "逐镜生成", f"生成镜头 {pending}")
     if plan is None:
         return st("S8", "剪辑", "edit_plan_create 依据分镜接缝预设与剧本转场意图产出剪辑计划")
     return st("S8", "剪辑", "compose_video 传 edit_plan_id 执行剪辑计划合成成片")
+
+
+# ---- 任务框待办清单 ----
+# 各阶段在任务框里的名字
+_STAGE_NAMES = {"S1": "故事与简报", "S2": "剧本", "S3": "资产准备", "S4": "分镜",
+                "S6": "逐镜生成", "S8": "剪辑合成", "S9": "成片交付"}
+_TASK_FAILED = {FAILED, CONTENT_BLOCKED, TIMEOUT}   # 取消不算失败（可重新提交）
+
+
+def _manifest_names(script, key: str) -> list[str]:
+    """剧本 manifest 一类条目的名字（字符串或含 name/title 的对象），去重保序。"""
+    mf = jload(script.content_json).get("manifest") if script is not None else {}
+    out: list[str] = []
+    for it in (mf.get(key) or []) if isinstance(mf, dict) else []:
+        name = (it.get("name") or it.get("title")) if isinstance(it, dict) else it
+        name = str(name or "").strip()
+        if name and name not in out:
+            out.append(name)
+    return out
+
+
+def _asset_marks(a) -> tuple[str, str]:
+    """设定图素材对应的 (类别, 名字)：tone / character / scene / prop，对不上类别的返回 ("", "")。
+    类别按归档元数据与标签认定；名字取描述首段（资产管理员的约定：场景图 / 道具图的描述开头写地点名 / 道具名）。
+    没记角色名的旧设定图与描述是长句的场景图，由调用方拿名字到描述与标签里去对。"""
+    meta = jload(a.meta_json)
+    if meta.get("tone_card"):
+        return "tone", ""
+    tags = " ".join(str(t) for t in jload(a.tags_json, []))
+    if meta.get("sheet"):
+        return "character", str(meta.get("character") or "").strip()
+    if "道具" in tags:
+        return "prop", refs.first_segment(a.description)
+    if "场景" in tags:
+        return "scene", refs.first_segment(a.description)
+    return "", ""
+
+
+def _task_marks(t) -> tuple[str, str, str]:
+    """图像任务的 (类别, 名字, 命中文本)。在途任务还没有标签与归档元数据，只能按生成入参认：
+    色调卡 / 角色设定图看参数标记，场景图与道具图看描述首段；命中文本（描述 + 原描述）留给名字逐字对不上时兜底。"""
+    p = jload(t.params_json, {})
+    desc = str(p.get("description") or "")
+    hay = f"{desc} {p.get('raw_prompt') or ''}"
+    if p.get("tone_card"):
+        return "tone", "", hay
+    if p.get("sheet"):
+        return "character", str(p.get("character") or "").strip(), hay
+    return "place", refs.first_segment(desc), hay
+
+
+def _item_status(done: bool, tasks: list) -> str:
+    """条目状态：有产物=已完成；有在途任务=正在生成；最近一次任务失败=失败；否则待生成（tasks 按新→旧）。
+    产物没按名字对上号时，以归档过的出图任务为准（出图任务归档即有图）。"""
+    if done:
+        return "done"
+    if any(t.status not in TERMINAL for t in tasks):
+        return "running"
+    if tasks and tasks[0].status in _TASK_FAILED:
+        return "failed"
+    if any(t.status == ARCHIVED for t in tasks):
+        return "done"
+    return "pending"
+
+
+def todo_of(db, project) -> list[dict]:
+    """任务框待办清单：按产线当前的需要列出具体条目，不是界面写死的固定步骤。
+    harness 所在的阶段展开到逐项（待生成的设定图、待生成的镜头……），条目状态取自 DB 事实
+    （已完成 / 正在生成 / 待生成 / 待确认 / 失败）；其余阶段各收成一行，直达模式不经过的阶段不列。
+    与 stage_of 同一口径：不靠 Agent 自报，随产物与任务变化重算（前端经 /stage 的 items 取用）。"""
+    from ..tools import generation   # 延迟导入：工具层依赖 harness，避免模块级循环
+
+    pid = project.id
+    st = stage_of(db, project)
+    brief, script, sb = latest_brief(db, pid), latest_script(db, pid), latest_storyboard(db, pid)
+    shots = db.scalars(select(Shot).where(Shot.storyboard_id == sb.id)
+                       .order_by(Shot.idx)).all() if sb else []
+    plan = db.scalars(select(EditPlan).where(EditPlan.storyboard_id == sb.id)
+                      .order_by(EditPlan.created_at.desc()).limit(1)).first() if sb else None
+    composed = db.scalars(select(Asset).where(
+        Asset.project_id == pid, Asset.source == "composed",
+        Asset.tags_json.like(f"%storyboard:{sb.id}%"))).first() if sb else None
+    bc = jload(brief.content_json) if brief is not None else {}
+    sc = jload(script.content_json) if script is not None else {}
+    ss = jload(sb.spec_json) if sb is not None else {}
+    direct_brief = bool(bc.get("synopsis") or bc.get("novel"))
+
+    def leaf(label, status, note=""):
+        return {"label": label, "status": status, "note": note}
+
+    # S1 故事与简报 / S2 剧本：草稿等用户确认记「待确认」，被改稿同步回草稿的记待修订
+    if brief is None:
+        s1 = [leaf("故事与简报", "pending")]
+    elif direct_brief:
+        # 概要 / 小说直达：简报与剧本一并确认，剧本出来之前简报不算待确认
+        settled = brief.status == "confirmed" or script is None
+        s1 = [leaf("创作要点", "done" if settled else "waiting", "" if settled else "待确认")]
+    elif brief.status == "confirmed":
+        n_ch = len(bc.get("chapters") or [])
+        s1 = [leaf("故事与简报", "done", f"{n_ch} 章" if n_ch else "")]
+    else:
+        s1 = [leaf("故事与简报", "waiting", "待确认")]
+    n_beats = len(sc.get("beats") or [])
+    if script is None:
+        s2 = [leaf("剧本", "pending")]
+    elif script.status == "confirmed":
+        s2 = [leaf("剧本", "done", f"{n_beats} 镜" if n_beats else "")]
+    elif sc.get("stale"):
+        s2 = [leaf("剧本", "pending", "故事已改稿，待修订")]
+    else:
+        s2 = [leaf("剧本", "waiting", "待确认")]
+
+    # S3 资产准备：全片色调卡 + 剧本 manifest 的角色设定图 / 场景图 / 道具图；状态按已归档的设定图与在途出图任务定
+    chars, scenes, props = (_manifest_names(script, k) for k in ("characters", "scenes", "props"))
+    s3: list[dict] = []
+    # 生成任务按目标归类：视频任务归所属镜头；图像任务按入参归到色调卡 / 角色 / 场景 / 道具
+    shot_tasks: dict[str, list] = {}
+    targets: dict[tuple[str, str], list] = {}
+    for t in db.scalars(select(Task).where(Task.project_id == pid)
+                        .order_by(Task.created_at.desc())).all():   # 新→旧
+        if t.kind == "video":
+            if t.shot_id:
+                shot_tasks.setdefault(t.shot_id, []).append(t)
+            continue
+        cls, name, hay = _task_marks(t)
+        if cls == "place":
+            # 场景图 / 道具图按描述首段对号；首段对不上再到描述里找剧本列的名字
+            cls = "scene" if name in scenes else "prop" if name in props else ""
+            if not cls:
+                for kind, names in (("scene", scenes), ("prop", props)):
+                    hit = next((n for n in names if n in hay), "")
+                    if hit:
+                        cls, name = kind, hit
+                        break
+        elif cls == "character" and not name:
+            name = next((n for n in chars if n in hay), "")
+        if cls:
+            targets.setdefault((cls, name), []).append(t)
+    if chars or scenes:
+        assets_info = []
+        for a in db.scalars(select(Asset).where(Asset.project_id == pid, Asset.kind == "image")).all():
+            cls, name = _asset_marks(a)
+            if cls:
+                assets_info.append((cls, name, f"{a.description or ''} {' '.join(str(t) for t in jload(a.tags_json, []))}"))
+
+        def has(cls, name) -> bool:
+            return any(c == cls and (n == name or (name and name in h)) for c, n, h in assets_info)
+
+        def stat(cls, name) -> str:
+            return _item_status(has(cls, name), targets.get((cls, name), []))
+
+        tone = generation.tone_card_of(db, pid) is not None
+        s3.append(leaf("全片色调卡", stat("tone", "")))
+        for x in chars:
+            s3.append(leaf(f"角色设定图：{x}", stat("character", x)))
+        # 场景图与道具图要等色调卡归档后才能提交（generate_image 的 waiting_tone_card 同一口径）
+        for kind, names, title in (("scene", scenes, "场景图"), ("prop", props, "道具图")):
+            for n in names:
+                status = stat(kind, n)
+                waiting = status == "pending" and not tone
+                s3.append(leaf(f"{title}：{n}", "waiting" if waiting else status, "等色调卡" if waiting else ""))
+
+    # S4 分镜提示词
+    n_shots = len(shots)
+    if sb is None:
+        s4 = [leaf("分镜提示词", "pending")]
+    elif sb.status == "draft":
+        s4 = [leaf("分镜提示词", "pending" if ss.get("stale") else "waiting",
+                   "剧本已改稿，待修订" if ss.get("stale") else "待确认")]
+    else:
+        s4 = [leaf("分镜提示词", "done", f"v{sb.version} · {n_shots} 镜" if n_shots else f"v{sb.version}")]
+        if not ss.get("anchors"):
+            s4.append(leaf("登记设定图", "pending"))
+
+    # S6 逐镜生成：每个镜头一条，在途生成任务即「正在生成」
+    s6: list[dict] = []
+    for s in shots:
+        dur = jload(s.params_json).get("duration")
+        if s.status == "done":
+            status = "done"
+        elif any(t.status not in TERMINAL for t in shot_tasks.get(s.id, [])):
+            status = "running"
+        else:
+            status = "failed" if s.status == "failed" else "pending"
+        s6.append(leaf(f"镜头 {s.idx}", status, f"{dur}s" if dur else ""))
+
+    # S8 剪辑合成（直达模式不要求剪辑计划）/ S9 成片交付
+    s8: list[dict] = []
+    if plan is not None or st["mode"] != "direct":
+        s8.append(leaf("剪辑计划", "done" if plan is not None else "pending"))
+    s8.append(leaf("成片合成", "done" if composed is not None else "pending"))
+    s9 = [leaf("成片交付", "done" if composed is not None else "pending")]
+
+    groups = [("S1", s1), ("S2", s2), ("S3", s3), ("S4", s4), ("S6", s6), ("S8", s8), ("S9", s9)]
+    if st["mode"] == "direct":
+        # 直达模式不经过故事、剧本与资产；stage_of 对没有简报的直达项目一律报 S1，当前阶段按产物自己找
+        groups = groups[3:]
+        cur = next((code for code, its in groups if any(i["status"] != "done" for i in its)), groups[-1][0])
+    else:
+        cur = st["stage"] if st["stage"] in _STAGE_NAMES else "S1"
+        if cur == "S4" and sb is None and any(i["status"] != "done" for i in s3):
+            # stage_of 见到第一张设定图就放行分镜；分镜还没建时设定图没收齐（还在出 / 出失败）
+            # 就仍停在资产准备，不提前把下一步显示成待办
+            cur = "S3"
+
+    out, past = [], True
+    for code, its in groups:
+        if code == cur:
+            out.append({"stage": code, "label": _STAGE_NAMES[code], "items": its})
+            past = False
+            continue
+        n_done = sum(1 for i in its if i["status"] == "done")
+        note = ""
+        if past:
+            if its and n_done < len(its):
+                note = f"{n_done}/{len(its)}"   # 阶段已过但条目没收齐（如只出了部分设定图）
+            elif len(its) == 1:
+                note = its[0]["note"]          # 单项阶段沿用条目附注（章数 / 镜数 / 版本）
+            elif code in ("S3", "S6"):
+                note = f"{len(its)} {'项' if code == 'S3' else '镜'}"
+        elif code in ("S3", "S6") and its:
+            note = f"{len(its)} {'项' if code == 'S3' else '镜'}"
+        out.append({"stage": code, "label": _STAGE_NAMES[code],
+                    "status": "done" if past else "pending", "note": note})
+    return out
 
 
 def _err(stage: str, msg: str) -> dict:

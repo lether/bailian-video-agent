@@ -687,11 +687,60 @@ textarea.sp-in { display: block; resize: none; overflow: hidden; min-height: 1.8
 .trace .wthink { white-space: pre-wrap; word-break: break-word; color: var(--sub); line-height: 1.6; padding: 3px 0 }
 .wait-line { align-self: center; max-width: 100%; text-align: center; font-size: 12px; line-height: 1.6; color: var(--dim); white-space: pre-wrap; word-break: break-word; animation: fade-in var(--t-med) var(--ease-out) }
 @keyframes wblink { 50% { opacity: 0 } }
-.gate { border: 1px solid var(--line); border-radius: 10px; background: #fff; padding: 11px 13px; margin-top: 6px; box-shadow: 0 1px 3px rgba(0,0,0,.06); animation: rise-in var(--t-med) var(--ease-out) }
-.gate .gt { display: flex; align-items: center; gap: 7px; font-size: 12.5px; font-weight: 700; margin-bottom: 6px }
-.gate .gt::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--lime) }
-.gate .gd { font-size: 12px; color: var(--sub); line-height: 1.6; margin-bottom: 9px; white-space: pre-wrap; word-break: break-word }
-.gate .row { display: flex; gap: 8px }
+/* 问题栏（贴在输入框内部最上方，与输入框同一张卡片，对标 QwenCode / Claude Code 的提问栏）：Agent 需要你确认或回答时出现——
+   一句问题 + 具体情况 + 可直接点的选项（问题与选项都是后端按情境给的，选项可带一句说明）+ 可直接写回答，右下角可跳过（取消这次确认并暂停） */
+.gate-bar { flex: none; margin: -12px -13px 10px; border-bottom: 1px solid var(--line2); border-radius: calc(var(--r) - 1px) calc(var(--r) - 1px) 0 0; background: var(--gray-bg2); padding: 12px 12px 7px; max-height: 46vh; overflow-y: auto; animation: rise-in var(--t-med) var(--ease-out) }
+.gate-bar + .queue-tray { margin-top: 0 } /* 问题栏与待发送队列同时出现：队列紧接在问题栏下面，不再顶到卡片上沿 */
+.gb-q { font-size: 13.5px; font-weight: 700; line-height: 1.6; color: var(--ink) }
+.gb-d { margin-top: 2px; font-size: 12px; line-height: 1.6; color: var(--sub); white-space: pre-wrap; word-break: break-word }
+.gb-opt { display: flex; align-items: center; gap: 9px; width: 100%; margin-top: 6px; padding: 7px 10px; border: 1px solid var(--line); border-radius: 9px; background: #fff; font-family: inherit; font-size: 12.5px; line-height: 1.5; color: var(--ink); text-align: left }
+.gb-opt > i { flex: none; font-style: normal; font-size: 11px; font-weight: 700; color: var(--sub) }
+button.gb-opt { cursor: pointer; transition: background-color var(--t-fast), border-color var(--t-fast), transform var(--t-fast) var(--ease-out) }
+button.gb-opt:hover { border-color: var(--dim); background: #fafafa }
+button.gb-opt:active { transform: scale(.99) }
+.gb-opt.pri, .gb-opt.pri:hover { border-color: var(--black); background: var(--black); color: var(--black-ink) }
+.gb-opt.pri > i { color: var(--black-ink); opacity: .6 }
+/* 选项可带一句说明：文字一行、说明小字一行 */
+.gb-opt .gb-t { display: flex; flex-direction: column; gap: 1px; min-width: 0 }
+.gb-opt small { font-size: 11.5px; line-height: 1.45; color: var(--sub); font-weight: 400 }
+.gb-opt.pri small { color: var(--black-ink); opacity: .72 }
+.gb-free { cursor: text } /* 自由输入行：点整行都能把焦点放进输入框 */
+.gb-free input { flex: 1; min-width: 0; border: none; outline: none; background: transparent; font-family: inherit; font-size: 12.5px; color: var(--ink); padding: 0 }
+.gb-free input::placeholder { color: var(--dim) }
+.gb-send { flex: none; display: flex; align-items: center; justify-content: center; width: 22px; height: 22px; padding: 0; border: none; border-radius: 6px; background: var(--black); color: var(--black-ink); cursor: pointer }
+.gb-send:disabled { background: var(--faint); cursor: not-allowed }
+.gb-send:not(:disabled):hover { background: #000 }
+.gb-foot { display: flex; justify-content: flex-end; margin-top: 3px }
+.gb-skip { border: none; background: transparent; color: var(--sub); font-family: inherit; font-size: 12px; padding: 3px 8px; border-radius: 6px; cursor: pointer }
+.gb-skip:hover { color: var(--ink); background: var(--gray-bg) }
+/* 任务框（对话区顶部，对标 QwenCode 的任务框）：任务名 + 进度，下面是产线此刻要做的事（后端按产物与在途任务推导）——
+   转圈=正在生成，勾=已完成，空心圈=待生成，琥珀圈=待确认，红叹号=失败；条目多时列表内滚动，点标题行折叠 */
+.task-box { flex: none; margin: 6px 16px 0; border: 1px solid var(--line); border-radius: 10px; background: #fff; overflow: hidden; animation: rise-in var(--t-med) var(--ease-out) }
+.tb-head { display: flex; align-items: center; gap: 8px; width: 100%; padding: 8px 10px 8px 12px; border: none; background: transparent; font-family: inherit; text-align: left; cursor: pointer }
+.tb-head:hover { background: var(--gray-bg2) }
+.tb-title { flex: 1; min-width: 0; font-size: 12.5px; font-weight: 700; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+.tb-stat { flex: none; font-size: 11.5px; font-weight: 500; color: var(--sub); white-space: nowrap }
+.tb-chev { flex: none; display: flex; color: var(--sub); transition: transform var(--t-fast) var(--ease-out) }
+.tb-chev.open { transform: rotate(180deg) }
+.tb-steps { padding: 6px 12px 8px 14px; border-top: 1px solid var(--line2); display: flex; flex-direction: column; gap: 1px; max-height: 42vh; overflow-y: auto }
+.tb-step { display: flex; align-items: center; gap: 8px; min-height: 24px; font-size: 12px; line-height: 1.5; color: var(--sub) }
+.tb-step.done { color: var(--dim) }
+.tb-step.run { color: var(--ink); font-weight: 600 }
+.tb-step.sub { padding-left: 18px; font-weight: 400; color: var(--sub) } /* 当前阶段下的逐项（镜头、设定图） */
+.tb-ic { flex: none; display: flex; align-items: center; justify-content: center; width: 14px; height: 14px }
+.tb-ic.done { color: #3f9142 }
+.tb-ic.fail { color: #d64545; font-size: 12px; font-weight: 800 }
+.tb-ic .ring { width: 11px; height: 11px; border-radius: 50%; border: 1.5px solid var(--faint) }
+.tb-step.wait .tb-ic .ring { border-color: #e0a23a } /* 待确认 / 等前置产物 */
+.tb-step.wait .tb-note { color: #b7791f }
+.tb-step.fail { color: #b03a2a }
+.tb-step.fail .tb-note { color: #b03a2a }
+.tb-spin { width: 12px; height: 12px; border-radius: 50%; border: 2px solid var(--line); border-top-color: var(--black); animation: send-spin .9s linear infinite }
+.tb-tag { flex: none; font-size: 11px; font-weight: 500; line-height: 1.6; padding: 0 6px; border-radius: 999px; background: var(--gray-bg2); color: var(--sub) }
+.tb-tag.run { background: var(--gray-bg); color: var(--ink) }
+.tb-tag.fail { background: #fdecea; color: #b03a2a }
+.tb-note { font-weight: 400; color: var(--sub); white-space: nowrap }
+.tb-step.done .tb-note { color: var(--dim) }
 .gbtn { border: 1px solid var(--line); background: #fff; border-radius: 999px; padding: 5px 14px; font-size: 12px; font-weight: 600; color: var(--ink); text-decoration: none; display: inline-flex; align-items: center; gap: 4px }
 .gbtn:hover { border-color: var(--dim) }
 .gbtn.pri { background: var(--black); border-color: var(--black); color: var(--black-ink) }
@@ -711,14 +760,19 @@ textarea.sp-in { display: block; resize: none; overflow: hidden; min-height: 1.8
 .att-ext { font-size: 10px; font-weight: 600; letter-spacing: .04em; color: var(--sub) }
 .att-x { position: absolute; top: 3px; right: 3px; width: 16px; height: 16px; padding: 0; border: none; border-radius: 50%; background: rgba(24,24,27,.72); color: #fff; font-size: 13px; line-height: 1; display: flex; align-items: center; justify-content: center; cursor: pointer; transition: background var(--t-fast) }
 .att-x:hover { background: var(--black) }
-/* 发送 / 停止合一的一个按钮（对标 Qoder 输入框右下角）：没有内容=灰色圆角方块、不可点；有内容=高亮可发；
-   生成中 / 待确认=变成圆形并转圈表示处理中，点击停止；停止收尾中=仍在转圈但不可点；暂停态不另设恢复形态（发送「继续」恢复） */
+/* 右下角唯一的按钮，按会话状态换形态（对标 Qoder）：没有内容=灰色圆角方块、不可点；有内容=高亮可发；
+   运行中且没有内容=圆形转圈、点击停止，停止收尾中转圈放慢且不可点；
+   运行中写了内容=绿色时钟的「排队」形态，点击排进待发送队列、不打断当前回合。不另设第二个按钮 */
 .send { width: 34px; height: 34px; border-radius: 10px; border: none; background: var(--faint); color: var(--black-ink); display: flex; align-items: center; justify-content: center; flex: none; position: relative; transition: background var(--t-fast), border-radius var(--t-med), transform var(--t-fast) var(--ease-out) }
 .send:disabled { cursor: not-allowed }
-.send.ready, .send.stop { background: var(--black); cursor: pointer }
-.send.ready:hover, .send.stop:hover { background: #000 }
-.send.stop { border-radius: 50% }
-.send.ready:active, .send.stop:not(.stopping):active { transform: scale(.92) }
+.send.ready, .send.stop, .send.queue { cursor: pointer }
+.send.ready { background: var(--black) }
+.send.ready:hover { background: #000 }
+.send.queue { background: #45c052; color: #fff }
+.send.queue:hover { background: #3aa846 }
+.send.stop { border-radius: 50%; background: var(--black) }
+.send.stop:hover { background: #000 }
+.send.ready:active, .send.queue:active, .send.stop:not(.stopping):active { transform: scale(.92) }
 .send-stop { width: 10px; height: 10px; border-radius: 2px; background: currentColor }
 .send-spin { position: absolute; inset: 3px; border-radius: 50%; border: 2px solid rgba(247,248,250,.22); border-top-color: currentColor; border-right-color: currentColor; animation: send-spin .9s linear infinite }
 .send.stop.stopping { cursor: default }
@@ -756,20 +810,25 @@ textarea.sp-in { display: block; resize: none; overflow: hidden; min-height: 1.8
 .msg.ai:hover .msg-copy { opacity: 1 }
 .msg-copy:hover { color: var(--ink); background: var(--gray-bg) }
 
-/* 待发送队列（输入框上方的队列栏）：Agent 回复期间发出的消息不进聊天记录，排在这里等回复结束后按顺序发送；
-   每行 = 拖动把手 + 消息 + 插话 / 编辑 / 删除 */
-.queue-tray { flex: none; margin: 10px 16px 0; border: 1px solid var(--line); border-radius: var(--r); background: #fff; box-shadow: 0 1px 3px rgba(0,0,0,.05); max-height: 42vh; overflow-y: auto; overflow-x: hidden; animation: rise-in var(--t-med) var(--ease-out) }
-.qrow { position: relative; display: flex; align-items: center; gap: 8px; min-height: 44px; padding: 6px 8px 6px 4px; font-size: 13px; line-height: 1.5; color: var(--ink) }
+/* 待发送队列（贴在输入框内部上方，与输入框同一张卡片）：Agent 回复期间发出的消息不进聊天记录，排在这里等回复结束后按顺序发送；
+   每行平时只是「小图标 + 单行消息」，悬停才显出拖动把手与插话 / 编辑 / 删除 */
+.queue-tray { flex: none; margin: -12px -13px 10px; border-bottom: 1px solid var(--line2); border-radius: calc(var(--r) - 1px) calc(var(--r) - 1px) 0 0; background: var(--gray-bg2); max-height: 30vh; overflow-y: auto; overflow-x: hidden; animation: rise-in var(--t-med) var(--ease-out) }
+.qrow { position: relative; display: flex; align-items: center; gap: 8px; min-height: 34px; padding: 3px 8px 3px 6px; font-size: 13px; line-height: 1.5; color: var(--ink) }
 .qrow + .qrow { border-top: 1px solid var(--line2) }
 .qrow.dragging { opacity: .4 }
 .qrow.drop-above::before, .qrow.drop-below::after { content: ""; position: absolute; left: 6px; right: 6px; height: 2px; background: var(--black); pointer-events: none }
 .qrow.drop-above::before { top: -2px }
 .qrow.drop-below::after { bottom: -2px }
-.qgrip { flex: none; display: flex; padding: 6px 2px; color: var(--dim); cursor: grab; user-select: none }
+.qgrip { flex: none; display: flex; padding: 4px 2px; color: var(--dim); cursor: grab; user-select: none }
 .qgrip:active { cursor: grabbing }
+.qg-msg { display: flex }
+.qg-dots { display: none }
 .qrow:hover .qgrip { color: var(--sub) }
+.qrow:hover .qg-msg { display: none }
+.qrow:hover .qg-dots { display: flex }
 .qtext { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--body) }
-.qacts { flex: none; display: flex; align-items: center; gap: 1px }
+.qacts { flex: none; display: flex; align-items: center; gap: 1px; opacity: 0; pointer-events: none; transition: opacity var(--t-fast) }
+.qrow:hover .qacts, .qrow:focus-within .qacts, .qrow.editing .qacts { opacity: 1; pointer-events: auto }
 .qact { display: flex; align-items: center; gap: 3px; border: none; background: transparent; color: var(--sub); font-family: inherit; font-size: 12px; font-weight: 600; line-height: 1; padding: 6px 7px; border-radius: 6px; cursor: pointer; white-space: nowrap }
 .qact:hover { color: var(--ink); background: var(--gray-bg2) }
 .qact.qnow:hover { color: var(--black); background: var(--gray-bg) }
@@ -781,6 +840,8 @@ textarea.sp-in { display: block; resize: none; overflow: hidden; min-height: 1.8
 /* 编辑态：消息换成输入框，保存 / 取消取代「插话、编辑、删除」 */
 .qrow.editing { align-items: flex-start; padding-top: 8px; padding-bottom: 8px }
 .qrow.editing .qgrip { opacity: .35; cursor: default }
+.qrow.editing .qg-msg { display: flex }
+.qrow.editing .qg-dots { display: none }
 .qrow.editing .qacts { margin-top: 3px }
 .qedit { flex: 1; min-width: 0; padding: 6px 9px; border: 1px solid var(--line); border-radius: 8px; background: #fff; color: var(--ink); font-family: inherit; font-size: 13px; line-height: 1.5; resize: none; overflow: hidden; outline: none }
 .qedit:focus { border-color: var(--dim) }
@@ -894,6 +955,9 @@ textarea.sp-in { display: block; resize: none; overflow: hidden; min-height: 1.8
 .ad-comp-bar { display: flex; align-items: center; gap: 8px }
 .ad-comp-bar select { border: 1px solid var(--line2); border-radius: 8px; background: var(--gray-bg); padding: 6px 8px; font-family: inherit; font-size: 12px; color: #3f3f46; outline: none; max-width: 190px }
 #ad-send { flex: none; min-width: 96px; justify-content: center }
+/* 素材对话编辑线程：复用内联改稿 ct-* 样式；线程在输入框上方，长了自身滚动 */
+.ad-talk { max-height: 220px; overflow-y: auto; padding-right: 2px }
+.ad-talk-prompt { font-family: inherit; font-size: 12.5px; line-height: 1.7; max-height: 180px }
 /* 版本切换（同一张图在工作台出过不止一版时显示）与「生成中」遮罩 */
 .ad-vers { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--sub); white-space: nowrap }
 .ad-ver { width: 22px; height: 22px; padding: 0; border: 1px solid var(--line2); border-radius: 6px; background: var(--gray-bg); cursor: pointer; font-size: 15px; line-height: 1; color: var(--sub) }

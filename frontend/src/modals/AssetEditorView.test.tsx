@@ -5,7 +5,6 @@ import { adOnTask } from "../assetEditor";
 import { confirmStore, settleConfirm } from "../confirm";
 import { store } from "../state";
 import { jsonBody, mockFetch, tail, WS_EMPTY } from "../test/mockApi";
-import { yuan } from "../util";
 
 /* 素材工作台（预览弹层里的图片精修窗口）：描述 / 标签就地编辑、版本链、直接生成、参考图、角色卡语音、删除 */
 const MODELS = { models: [{ id: "m1", type: "image", price_per_image_cents: 50 }], defaults: { image: "m1" } };
@@ -22,6 +21,7 @@ const adState = (aid: string, patch: any = {}) => ({
   picker: false,
   refs: [],
   prompt: "少年渔夫站在船头",
+  talk: { msgs: [], busy: false, draft: "" },
   model: "m1",
   size: "1024*1024",
   gen: null,
@@ -80,7 +80,7 @@ describe("AssetEditorView", () => {
     expect(document.querySelectorAll("#ad-tags .chip")).toHaveLength(1);
     expect(document.querySelector(".ad-media img")).toHaveAttribute("src", "/api/assets/c1v1/file");
     expect(document.getElementById("preview-download")).toHaveAttribute("href", "/api/assets/c1v1/file");
-    expect(document.getElementById("ad-send")).toHaveTextContent(`➤ ${yuan(55)}`); // 50 分单价含 10% 余量
+    expect(document.getElementById("ad-send")).toHaveTextContent("➤ 发送指令"); // 发送编辑指令（免费改写），出图费用在提案的「应用并生成」上
     expect((document.getElementById("ad-model") as HTMLSelectElement).value).toBe("m1");
   });
 
@@ -96,7 +96,7 @@ describe("AssetEditorView", () => {
     expect(document.querySelector(".ad-vers")).toHaveTextContent("第 2/2 版");
     expect(document.getElementById("ad-next")).toBeDisabled();
     expect(document.getElementById("ad-prev")).toBeEnabled();
-    expect((document.getElementById("ad-comp-prompt") as HTMLTextAreaElement).value).toBe("少年渔夫站在船头"); // 带入这一版的原始描述
+    expect((document.getElementById("ad-comp-prompt") as HTMLTextAreaElement).value).toBe(""); // 对话指令输入框为空（切版开新线程）
   });
 
   it("描述：点文字进入编辑并聚焦，失焦自动保存；Esc 取消不保存", async () => {
@@ -145,33 +145,47 @@ describe("AssetEditorView", () => {
     expect(calls.filter((c) => c.method === "PATCH")).toHaveLength(1);
   });
 
-  it("直接生成：⌘/Ctrl+Enter 提交，进行中显示遮罩并禁用按钮；任务完成后切到新版本", async () => {
+  it("对话编辑：⌘/Ctrl+Enter 发送指令出改写提案（不直接出图），应用并生成才提交且当前图作参考底图；任务完成后切到新版本", async () => {
     let extra: any[] = [];
     const { calls } = ws({
+      revise: { prompt: "少年渔夫站在船头，背景是海边", note: "背景换海边" },
       generate: { task_id: "t1", status: "QUEUED", est_cents: 55 },
       assets: () => [...extra, ...ASSETS()], // 素材库与后端同序：新 → 旧
     });
     open("c1v1");
-    const prompt = document.getElementById("ad-comp-prompt") as HTMLTextAreaElement;
-    fireEvent.change(prompt, { target: { value: "少年渔夫站在船头，黄昏" } });
-    fireEvent.keyDown(prompt, { key: "Enter", metaKey: true });
+    const input = document.getElementById("ad-comp-prompt") as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: "把背景换成海边" } });
+    fireEvent.keyDown(input, { key: "Enter", metaKey: true });
+    await act(async () => {
+      await vi.waitFor(() => expect(store.get().ad!.talk.msgs.some((m) => m.role === "ai")).toBe(true));
+    });
+    // 提案制：只发改写请求，未出图
+    const rev = calls.find((c) => c.url === "/api/assets/c1v1/revise");
+    expect(rev!.method).toBe("POST");
+    expect(jsonBody(rev!.body)).toMatchObject({ instruction: "把背景换成海边", prompt: "少年渔夫站在船头" });
+    expect(calls.filter((c) => c.url.endsWith("/generate"))).toHaveLength(0);
+    expect(document.querySelector(".ct-a .ct-note")).toHaveTextContent("背景换海边");
+    expect(store.get().ad!.gen).toBeNull();
+    // 应用并生成：改写提示词填入、当前图挂为参考底图
+    fireEvent.click(document.getElementById("ad-apply-1") as HTMLElement);
     await act(async () => {
       await vi.waitFor(() => expect(store.get().ad!.gen!.taskId).toBe("t1"));
     });
     const post = calls.find((c) => c.url === "/api/assets/c1v1/generate");
     expect(post!.method).toBe("POST");
-    expect(jsonBody(post!.body)).toMatchObject({ prompt: "少年渔夫站在船头，黄昏", model: "m1", size: "1024*1024", refs: [], session_id: "s1", force: false });
+    expect(jsonBody(post!.body)).toMatchObject({ prompt: "少年渔夫站在船头，背景是海边", model: "m1", size: "1024*1024", refs: ["c1v1"], session_id: "s1", force: false });
+    expect(store.get().ad!.talk.msgs[1]).toMatchObject({ role: "ai", state: "applied" });
     expect(store.get().toasts.some((t) => t.text === "已提交生成，预估 ¥0.55")).toBe(true);
     expect(document.getElementById("ad-gen-stage")).toHaveTextContent("生成中…");
     expect(document.getElementById("ad-send")).toBeDisabled();
     expect(document.getElementById("ad-send")).toHaveTextContent("生成中…");
     expect(document.getElementById("ad-regen")).toBeDisabled();
-    // 生成中直接改描述不影响在途任务
+    // 生成中再输指令不影响在途任务
     fireEvent.change(document.getElementById("ad-comp-prompt") as HTMLElement, { target: { value: "改成夜晚" } });
     expect(store.get().ad!.gen!.taskId).toBe("t1");
 
     // 任务完成：新版本入库后自动切到它，版本链多一版
-    extra = [{ id: "c9", kind: "image", description: "少年渔夫 · 定妆照", model: "m1", parent_asset_id: "c1v1", raw_prompt: "少年渔夫站在船头，黄昏", created_at: 1700007200, character: "阿满" }];
+    extra = [{ id: "c9", kind: "image", description: "少年渔夫 · 定妆照", model: "m1", parent_asset_id: "c1v1", raw_prompt: "少年渔夫站在船头，背景是海边", created_at: 1700007200, character: "阿满" }];
     await act(async () => {
       await adOnTask({ task_id: "t1", status: "ARCHIVED", result_asset_id: "c9" }, "已入库");
     });
@@ -182,22 +196,29 @@ describe("AssetEditorView", () => {
     expect(document.getElementById("ad-send")).toBeEnabled();
   });
 
-  it("提交失败：遮罩撤下、按钮恢复并提示原因；同参数再点沿用上次的请求号（后端去重）", async () => {
+  it("应用并生成失败：遮罩撤下、提案回到待处理可重试并提示原因；同参数再点沿用上次请求号（后端去重）", async () => {
     const { calls } = ws({
+      revise: { prompt: "少年渔夫站在船头，黄昏", note: "改黄昏" },
       generate: () => {
         throw new Error("网络连接失败");
       },
     });
     open("c1v1");
+    fireEvent.change(document.getElementById("ad-comp-prompt") as HTMLElement, { target: { value: "改成黄昏" } });
     fireEvent.click(document.getElementById("ad-send") as HTMLElement);
+    await act(async () => {
+      await vi.waitFor(() => expect(store.get().ad!.talk.msgs.some((m) => m.role === "ai")).toBe(true));
+    });
+    fireEvent.click(document.getElementById("ad-apply-1") as HTMLElement);
     await act(async () => {
       await vi.waitFor(() => expect(store.get().toasts.some((t) => t.text === "生成失败：网络连接失败")).toBe(true));
     });
     expect(store.get().ad!.gen).toBeNull();
     expect(store.get().ad!.retry).toBeTruthy();
-    expect(document.getElementById("ad-send")).toBeEnabled();
+    expect(store.get().ad!.talk.msgs[1]).toMatchObject({ role: "ai", state: "pending" }); // 失败回到待处理
+    expect(document.getElementById("ad-apply-1")).toBeEnabled();
     // 参数没变再点一次：沿用上次的请求号，后端据此去重
-    fireEvent.click(document.getElementById("ad-send") as HTMLElement);
+    fireEvent.click(document.getElementById("ad-apply-1") as HTMLElement);
     await act(async () => {
       await vi.waitFor(() => expect(calls.filter((c) => c.url.endsWith("/generate"))).toHaveLength(2));
     });

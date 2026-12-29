@@ -38,6 +38,7 @@ class ToolContext:
     session: object
     confirm_override: bool = False  # 用户已确认挂起调用：豁免本次闸口
     worker_role: str = ""           # 调用方 Worker 角色（计费归属/Trace 可观测）
+    answer: dict | None = None      # 用户在问题栏的答复（选定的选项 value/label 或写下的 text）：挂起的调用重入时带回
 
 
 def register(name: str, description: str, parameters: dict, handler):
@@ -47,7 +48,7 @@ def register(name: str, description: str, parameters: dict, handler):
 def _ensure_loaded():
     global _loaded
     if not _loaded:
-        from . import assets, compose, dispatch, frames, generation, pipeline, review, storyboard, subagent  # noqa: F401
+        from . import assets, ask, compose, dispatch, frames, generation, pipeline, review, storyboard, subagent  # noqa: F401
         _loaded = True
 
 
@@ -118,7 +119,8 @@ def _validate_args(schema: dict, args: dict):
     return None
 
 
-async def dispatch(db, session, call: dict, confirm_override: bool = False, worker_role: str = ""):
+async def dispatch(db, session, call: dict, confirm_override: bool = False, worker_role: str = "",
+                   answer: dict | None = None):
     _ensure_loaded()
     name = call.get("name", "")
     tool = _TOOLS.get(name)
@@ -138,7 +140,7 @@ async def dispatch(db, session, call: dict, confirm_override: bool = False, work
         return {"error": err}
     project = db.get(Project, session.project_id)
     ctx = ToolContext(db=db, project=project, session=session,
-                      confirm_override=confirm_override, worker_role=worker_role)
+                      confirm_override=confirm_override, worker_role=worker_role, answer=answer)
     # Pre：策略钩子（权限层，与执行层分离）；钩子可返回结构化错误 dict（如 missing_stage）
     for hook in _PRE_HOOKS:
         err = hook(ctx, name, args)

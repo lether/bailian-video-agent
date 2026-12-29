@@ -67,7 +67,13 @@ async def compose_video(ctx, args):
         if args.get("force"):
             raise ConfirmationRequired("review_override", {
                 "unreviewed_shots": failed,
-                "message": "以下镜头的检查结论为不合格，强制合成需要用户确认。",
+                "question": "有镜头检查不合格，仍要强制合成吗？",
+                "message": f"镜头 {'、'.join(str(i) for i in failed)} 的检查结论为不合格，强制合成需要你确认。",
+                "options": [
+                    {"label": "仍要强制合成", "approve": True},
+                    {"label": "先不合成，处理这些镜头", "approve": False},
+                ],
+                "hint": "想先怎么处理这些镜头？写在这里",
             })
         return {"error": f"合成闸门：镜头 {failed} 的检查结论为不合格。"
                          "请向用户说明并等用户决定（重做该镜或确认强制合成）；确需强制合成传 force=true（将触发用户确认）。",

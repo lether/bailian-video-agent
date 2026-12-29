@@ -1,9 +1,10 @@
-/* 聊天条目渲染：用户/系统消息、AI 回复（气泡 + 执行轨迹 + Worker 嵌套块 + 试听条 + 确认闸门）。
+/* 聊天条目渲染：用户/系统消息、AI 回复（气泡 + 执行轨迹 + Worker 嵌套块 + 试听条）。
    轨迹里的 HTML 行由事件层拼好（文本已转义），这里原样插入；文本行是动态行（思考 / 进度 / 流式正文）。
-   每条回复单独订阅：流式更新只重绘被改写的那一条，其余条目保持原引用不重渲染 */
+   每条回复单独订阅：流式更新只重绘被改写的那一条，其余条目保持原引用不重渲染。
+   确认闸门不在消息流里画（那一条由 ChatPanel 滤掉，问题见输入框上方的问题栏 GateBar） */
 import { memo } from "react";
 import { toggleAdAudio } from "../assetEditor";
-import { resolveGate, setTraceOpen, setWorkerOpen, workerName, type AiTurn, type ChatItem, type HtmlRow, type TraceRow, type WorkerRow, type WorkerRowBlock } from "../chat";
+import { setTraceOpen, setWorkerOpen, workerName, type AiTurn, type ChatItem, type HtmlRow, type TraceRow, type WorkerRow, type WorkerRowBlock } from "../chat";
 import { mdToHtml } from "../markdown";
 import { store } from "../state";
 import { useStore } from "../store";
@@ -63,20 +64,6 @@ const AiTurnView = memo(function AiTurnView({ t }: { t: AiTurn }) {
           </div>
         );
       })}
-      {t.gate && (
-        <div className="gate">
-          <div className="gt">{t.gate.title}</div>
-          <div className="gd">{t.gate.desc}</div>
-          <div className="row">
-            <button type="button" className="gbtn pri" onClick={() => void resolveGate(true)}>
-              ✓ 确认执行
-            </button>
-            <button type="button" className="gbtn" onClick={() => void resolveGate(false)}>
-              ✎ 我要改
-            </button>
-          </div>
-        </div>
-      )}
     </div>
   );
 });

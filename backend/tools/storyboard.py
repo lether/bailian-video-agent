@@ -295,20 +295,38 @@ async def select_shot_asset(ctx, args):
             "note": "已切换产物，旧的检查结论作废（不自动重新检查）；是否重做该镜由用户决定。"}
 
 
-def confirm_storyboard(db, project, storyboard_id: str, source: str = "user") -> dict:
+def candidates_choice(answer) -> int:
+    """用户在问题栏的答复里选定的每镜条数（开始生成闸口的选项值 candidates:N，见 generation）；
+    没选、选的不是条数选项或值不合法时返回 0。"""
+    value = str((answer or {}).get("value") or "")
+    if not value.startswith("candidates:"):
+        return 0
+    try:
+        return int(value.split(":", 1)[1])
+    except ValueError:
+        return 0
+
+
+def confirm_storyboard(db, project, storyboard_id: str, source: str = "user", candidates: int = 0) -> dict:
     """分镜确认（用户确认点）：置 confirmed + canon 决策留痕。
 
     storyboard_confirm 工具、「分镜未确认」生成闸口（loop.resume 同意）与界面确认按钮共用，口径一致；
     source 记录确认来自对话还是界面（"ui"）。
+    candidates：用户在开始生成的问题栏选定的每镜条数（>0 才记），写进分镜 spec.gen_candidates，
+    generate_video 未指定 candidates 时按它出。
     """
     sb = db.get(Storyboard, storyboard_id) if storyboard_id else None
     if sb is None or sb.project_id != project.id:
         return {"error": f"分镜不存在: {storyboard_id}"}
+    spec = jload(sb.spec_json)
+    changed = bool(spec.pop("stale", None))    # 重新确认即认可按新剧本调整后的分镜
+    if candidates > 0:
+        spec["gen_candidates"] = candidates
+        changed = True
+    if changed:
+        sb.spec_json = jdump(spec)
     if sb.status != "confirmed":
         sb.status = "confirmed"
-        spec = jload(sb.spec_json)
-        if spec.pop("stale", None):    # 重新确认即认可按新剧本调整后的分镜
-            sb.spec_json = jdump(spec)
         n = len(db.scalars(select(Shot).where(Shot.storyboard_id == sb.id)).all())
         canon.record_decision(db, project,
                               f"S4 分镜 v{sb.version} 确认：{n}镜，风格={spec.get('style', '')}，"
@@ -550,7 +568,8 @@ registry.register(
     select_shot_asset,
 )
 registry.register(
-    "storyboard_confirm", "用户确认分镜提示词后调用，解锁该分镜的视频生成。",
+    "storyboard_confirm", "用户在对话里明确同意按这份分镜开始生成、且要求不再确认时调用，解锁该分镜的视频生成。"
+    "一般不必调用：派发生成时系统会在问题栏请用户确认分镜并选择每个分镜出几条（每镜默认出 1 条）。",
     {"type": "object", "properties": {"storyboard_id": {"type": "string"}}, "required": ["storyboard_id"]},
     storyboard_confirm,
 )

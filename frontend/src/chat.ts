@@ -8,17 +8,37 @@ import { esc, fmtClock, toast } from "./util";
 import { markActivity } from "./wait";
 import type { WorkerCall, ToolRun } from "./state";
 
-/* 后端挂起的确认请求（事件 payload / pending 接口） */
+/* 后端挂起的确认请求（事件 payload / pending 接口）。问题、说明与选项都由后端按情境给出：
+   确定性闸口（预算 / 开始生成 / 合成）由触发闸口的工具写，其余要用户拍板的事由 Supervisor 经 ask_user 提问 */
 export interface GateInfo {
   reason?: string;
   detail?: any;
   tool?: string;
   call?: { name?: string };
 }
-/* 对话里的闸门卡片（已算好标题与说明） */
+/* 问题栏的一个选项：approve=true 表示选它即同意挂起的这次调用继续执行；
+   value 是回传给后端的选项值（ask_user 据此知道用户选了什么，开始生成闸口据此定每个分镜出几条） */
+export interface GateOption {
+  label: string;
+  description?: string;
+  value?: string;
+  approve: boolean;
+}
+/* 用户在问题栏的答复：选定的选项（value / label）或写下的回答（text） */
+export interface GateAnswer {
+  value?: string;
+  label?: string;
+  text?: string;
+}
+/* 确认闸门（问题栏的数据）：不画在消息流里，挂在一条不显示的回复上，由输入框上方的问题栏（GateBar）读取渲染。
+   title 是问给用户的一句话，desc 是这次确认的具体情况，options 是可直接点的选项，hint 是自由输入行的占位提示
+   （空=不提供自由输入），textIsAnswer 表示自由输入是「回答这个问题」还是「退回并把这句话作为修改意见发给 Agent」 */
 export interface GateCard {
   title: string;
   desc: string;
+  options: GateOption[];
+  hint: string;
+  textIsAnswer: boolean;
 }
 export interface HtmlRow {
   k: "html";
@@ -73,12 +93,6 @@ export interface SysMsg {
   text: string;
 }
 export type ChatItem = UserMsg | SysMsg | AiTurn;
-
-const GATE_TITLES: Record<string, string> = {
-  budget: "需要你确认：预算超限",
-  review_override: "需要你确认：强制合成",
-  storyboard: "需要你确认：分镜并开始生成",
-};
 
 const WORKER_NAMES: Record<string, string> = {
   "story-writer": "故事创作",
@@ -461,16 +475,46 @@ export const hasWorkerCall = (role: string, name?: string) => {
 };
 export const callTurnId = (role: string) => store.get().workerCalls[role]?.turnId;
 
-/* ---------- 确认闸门卡片 ---------- */
+/* ---------- 确认闸门（问题栏） ---------- */
+/* 后端没带选项的确认：退回成「要不要继续这一步」 */
+const FALLBACK_OPTIONS: GateOption[] = [
+  { label: "同意，继续执行", approve: true },
+  { label: "不同意，我要改", approve: false },
+];
+/* 后端给的选项 → 问题栏的选项：没写 approve 的按同意处理（提问的选项都是回答，没有退回一说） */
+const optionsOf = (raw: any): GateOption[] => {
+  const list: GateOption[] = (Array.isArray(raw) ? raw : [])
+    .map((o: any) => ({
+      label: String((o && o.label) || "").trim(),
+      ...(o && o.description ? { description: String(o.description) } : {}),
+      ...(o && o.value ? { value: String(o.value) } : {}),
+      approve: !(o && o.approve === false),
+    }))
+    .filter((o: GateOption) => o.label);
+  return list.length ? list : FALLBACK_OPTIONS;
+};
+/* 问题栏的内容全部来自后端：question 是标题、message 是具体情况、options 是选项、hint 是自由输入的占位提示；
+   都没有时才退回成「要不要继续执行这一步」 */
 export function renderGate(info: GateInfo): void {
   const s = store.get();
-  const reason = info.reason || "";
-  const detail = info.detail || {};
-  const tool = info.tool || (info.call && info.call.name) || "";
-  const title = GATE_TITLES[reason] || `需要你确认：${tool || reason || "执行"}`;
-  const desc = detail.message || JSON.stringify(detail, null, 1).slice(0, 400);
+  const d = info.detail || {};
+  const tool = info.tool || (info.call && info.call.name) || info.reason || "";
+  const question = String(d.question || "").trim();
+  const message = String(d.message || "").trim();
+  // 没有标题时用说明当标题；两者都没有才把后端带来的字段原样摆出来
+  const desc = question ? message : message ? "" : Object.keys(d).length ? JSON.stringify(d, null, 1).slice(0, 400) : "";
+  const card: GateCard = {
+    title: question || message || `要继续执行「${tool || "这一步"}」吗？`,
+    desc,
+    options: optionsOf(d.options),
+    hint: typeof d.hint === "string" ? d.hint : "想调整哪里？写在这里",
+    textIsAnswer: !!d.text_answer,
+  };
+  // 同一个确认已经在栏里（重连后按 /pending 对齐会再报一次）：不重建，保住栏里已经写了还没发的修改意见
+  const shown = s.gateTurnId != null ? s.chat.find((c) => c.id === s.gateTurnId) : null;
+  if (shown && shown.k === "ai" && shown.gate && shown.gate.title === card.title && shown.gate.desc === card.desc) return;
   const t = mkAi(null);
-  t.gate = { title, desc };
+  t.gate = card;
   const chat = s.gateTurnId != null ? s.chat.filter((c) => c.id !== s.gateTurnId) : s.chat;
   store.set({ chat: [...chat, t], gateTurnId: t.id });
 }
@@ -479,15 +523,17 @@ export function clearGate(): void {
   if (s.gateTurnId == null) return;
   store.set({ chat: s.chat.filter((c) => c.id !== s.gateTurnId), gateTurnId: null });
 }
-export async function resolveGate(approved: boolean): Promise<void> {
+export async function resolveGate(approved: boolean, answer?: GateAnswer): Promise<void> {
   const s = store.get();
   if (!s.sid) return;
   clearGate();
   try {
-    await jpost(`/api/sessions/${s.sid}/confirmations`, { approved });
+    // answer：用户选定的选项或写下的回答，回传给挂起的那次调用（ask_user 取用；开始生成闸口据此定每个分镜出几条）
+    await jpost(`/api/sessions/${s.sid}/confirmations`, answer ? { approved, answer } : { approved });
     store.set({ busy: true });
     markActivity(); // 等待指示从确认这一刻起计时
-    addSys(approved ? "已确认，Agent 继续执行…" : "已退回，请在输入框说明修改意见");
+    const said = answer && (answer.text || answer.label);
+    addSys(approved ? (said ? `已回复：${said}` : "已确认，Agent 继续执行…") : "已退回，请在输入框说明修改意见");
     if (!approved) {
       const el = document.querySelector<HTMLTextAreaElement>("#input");
       if (el) el.focus();

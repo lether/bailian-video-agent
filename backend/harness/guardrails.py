@@ -233,12 +233,28 @@ async def chat_guarded(session_id: str, call, pause_blocks: bool = False):
 
 
 class ConfirmationRequired(Exception):
-    """闸口触发：Loop 挂起，等待用户确认后从断点续跑。"""
+    """闸口触发：Loop 挂起，等待用户确认后从断点续跑。
+
+    detail 里的问题与选项由发起方按情境写好（question / message / options / hint / text_answer），
+    前端问题栏只负责呈现：确定性闸口（预算、分镜确认、合成）由触发闸口的工具写，
+    其余要用户拍板的事由 Supervisor 经 ask_user 工具提问。选项的 value 随用户的答复回传给挂起的调用。
+    """
 
     def __init__(self, reason: str, detail: dict):
         self.reason = reason
         self.detail = detail
         super().__init__(reason)
+
+
+def declined(detail: dict | None = None, in_worker: bool = False) -> dict:
+    """用户在问题栏里没有同意这次调用（选了「先不…」）时回给 Agent 的工具结果。
+    带上当时问的那句话：问的是什么、用户没同意的就是什么，Agent 据此弄清怎么改，而不是一律去降成本。"""
+    asked = str((detail or {}).get("question") or "").strip()
+    head = f"用户选择了不继续（问题栏里问的是「{asked}」）。" if asked else "用户拒绝了本次执行。"
+    tail = ("请调整方案，或结束任务并把需要用户决定的事写进交接 summary 交由 Supervisor 询问用户，不要原样重试。"
+            if in_worker else
+            "请弄清用户想怎么调整（拿不准就用 ask_user 问）再改方案，不要原样重试。")
+    return {"rejected": True, "message": head + tail}
 
 
 def call_failed(result) -> bool:
@@ -261,6 +277,10 @@ def committed_cents(db, project_id: str) -> int:
     return sum(t.cost_est_cents for t in rows)
 
 
+def _yuan(cents: int) -> str:
+    return f"¥{cents / 100:.2f}"
+
+
 def check_budget(db, project, est_cents: int):
     if project.budget_cents is None:
         return
@@ -271,5 +291,12 @@ def check_budget(db, project, est_cents: int):
             "spent_cents": project.spent_cents,
             "committed_cents": committed,
             "this_est_cents": est_cents,
-            "message": "本次生成将使项目累计花费超出预算，需要用户确认。",
+            "question": "本次生成会超出项目预算，还要继续吗？",
+            "message": f"本次生成将使项目累计花费超出预算：预算 {_yuan(project.budget_cents)} · 已花 {_yuan(project.spent_cents)}"
+                       f" · 在途 {_yuan(committed)} · 本次预计 {_yuan(est_cents)}。",
+            "options": [
+                {"label": "同意，按这个花费继续", "approve": True},
+                {"label": "不继续，我要调整", "approve": False},
+            ],
+            "hint": "想换个更省的做法？写在这里",
         })

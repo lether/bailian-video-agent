@@ -147,6 +147,7 @@ class MessageIn(BaseModel):
 
 class ConfirmIn(BaseModel):
     approved: bool
+    answer: Optional[dict] = None   # 用户在问题栏选定的选项（value/label）或写下的回答（text），回传给挂起的那次调用
 
 
 class QueueEditIn(BaseModel):
@@ -449,7 +450,7 @@ async def confirm(sid: str, body: ConfirmIn):
             raise HTTPException(404, "会话不存在")
         if s.status != "awaiting_confirmation":
             raise HTTPException(409, "没有待确认事项")
-    _spawn(lambda db: loop.resume(db, sid, body.approved))
+    _spawn(lambda db: loop.resume(db, sid, body.approved, body.answer))
     return {"accepted": True, "approved": body.approved}
 
 
@@ -882,6 +883,66 @@ async def generate_asset_version(aid: str, body: AssetGenerateIn):
         return r
 
 
+class AssetReviseIn(BaseModel):
+    instruction: str
+    prompt: str = ""          # 当前图的生成提示词（不传则用素材留存的原始描述）
+    description: str = ""
+    history: list[dict] = []   # 本图内联对话过往提案 [{instruction, prompt, note}]，保多轮连贯
+
+
+_ASSET_REVISE_SYS = """你是图片编辑提示词改写师。用户对着一张已有的图片下自然语言编辑指令，你结合「当前图的生成提示词」与「本次编辑指令」，改写出一条新的完整生成提示词。
+硬约束：
+- 编辑指令是相对当前图的修改诉求（如「把背景换成海边」「光线暖一点」「让人物笑起来」），不是从零写一张新图：把诉求融合进原提示词，只调整相关部分；
+- 原图中未被要求改动的主体、构图、风格、光线与细节一律保留，不得顺手重写或删减；
+- 输出可直接用于图像生成的完整提示词本身，不要解释、不要分点、不要引号包裹。
+严格输出 JSON（不要 markdown 围栏）：{"prompt": "改写后的完整生成提示词", "note": "一句话改动说明"}"""
+
+
+@app.post("/api/assets/{aid}/revise")
+async def revise_asset_prompt(aid: str, body: AssetReviseIn):
+    """素材工作台·对话编辑提案：聚焦 LLM 把「当前图提示词 + 编辑指令」改写成新提示词，只返提案不写库、不出图；
+    前端确认后带新提示词走 /generate 出新一版（与故事/剧本内联改稿同一提案制）。"""
+    if not body.instruction.strip():
+        raise HTTPException(400, "编辑指令不能为空")
+    with session_scope() as db:
+        a = db.get(Asset, aid)
+        if a is None:
+            raise HTTPException(404, "素材不存在")
+        if a.kind != "image":
+            raise HTTPException(400, "只有图片素材能在工作台里编辑")
+        meta = jload(a.meta_json, {})
+        t = db.get(Task, meta.get("task_id")) if meta.get("task_id") else None
+        tp = jload(t.params_json, {}) if t is not None else {}
+        cur_prompt = (body.prompt.strip() or tp.get("raw_prompt") or tp.get("prompt")
+                      or (tp.get("input") or {}).get("prompt") or a.description or "")
+        desc = (body.description or a.description or "").strip()
+    messages = [{"role": "system", "content": _ASSET_REVISE_SYS}]
+    for h in (body.history or [])[-4:]:
+        messages.append({"role": "user", "content": f"过往编辑指令：{h.get('instruction', '')}"})
+        messages.append({"role": "assistant", "content": f"过往改写提示词：{h.get('prompt', '')}\n过往改动说明：{h.get('note', '')}"})
+    messages.append({"role": "user", "content": "\n\n".join(x for x in [
+        f"# 当前图的生成提示词\n{cur_prompt}",
+        f"# 素材描述\n{desc}" if desc else "",
+        f"# 本次编辑指令\n{body.instruction.strip()}",
+    ] if x)})
+    resp = await llm.chat(messages, model=config.default_model("reasoning"), stream=False)
+    if resp.get("truncated"):
+        raise HTTPException(502, "AI 改写输出因内容过长被截断，未形成完整提案；请缩小修改范围后重试")
+    raw = (resp.get("text") or "").strip()
+    if raw.startswith("```"):
+        raw = raw.strip("`")
+        if raw.lstrip().lower().startswith("json"):
+            raw = raw.lstrip()[4:]
+    try:
+        out = json.loads(raw[raw.index("{"):raw.rindex("}") + 1])
+        prompt = str(out["prompt"]).strip()
+        if not prompt:
+            raise ValueError("empty")
+    except (ValueError, KeyError, TypeError):
+        raise HTTPException(502, "AI 未返回有效改写提案（需 JSON），请重试或换种说法")
+    return {"prompt": prompt, "note": str(out.get("note") or "").strip()}
+
+
 @app.delete("/api/assets/{aid}")
 def delete_asset(aid: str):
     """素材精修·删除：被分镜选片占用拦截（409）；清锚点/refs 引用后删库删文件。"""
@@ -1251,7 +1312,8 @@ def get_stage(pid: str):
         p = db.get(Project, pid)
         if p is None:
             raise HTTPException(404, "项目不存在")
-        return pipeline.stage_of(db, p)
+        # 任务框的待办清单随阶段一起下发：所在阶段展开到具体条目（pipeline.todo_of），前端不自己拼固定步骤
+        return {**pipeline.stage_of(db, p), "items": pipeline.todo_of(db, p)}
 
 
 @app.get("/api/projects/{pid}/brief")

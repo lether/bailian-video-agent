@@ -484,8 +484,8 @@ def _notify_wake_cap(session_id: str):
         log.exception("自动唤醒上限提示落库失败")
 
 
-async def resume(db, session_id: str, approved: bool):
-    """闸口确认后续跑：执行/拒绝挂起的工具调用，然后继续 Loop。"""
+async def resume(db, session_id: str, approved: bool, answer: dict | None = None):
+    """闸口确认后续跑：执行/拒绝挂起的工具调用（answer 是用户在问题栏选定的选项或写下的回答），然后继续 Loop。"""
     session = db.get(Session, session_id)
     if session is None or session.status != "awaiting_confirmation":
         raise RuntimeError("会话没有待确认事项")
@@ -507,7 +507,7 @@ async def resume(db, session_id: str, approved: bool):
         if not approved:
             # 退回：用户接着会说明怎么改——不让模型在没看到意见的情况下先把本轮跑完（见 take_feedback）
             expect_feedback(session_id)
-        await _resume_pending(db, session, project, pending, approved, partial, outcome)
+        await _resume_pending(db, session, project, pending, approved, partial, outcome, answer=answer)
     except TurnStopped:
         _finalize_stop(db, session, project, partial)  # 确认后的执行被停止中断
     except Exception as e:
@@ -522,10 +522,11 @@ async def resume(db, session_id: str, approved: bool):
 
 
 async def _resume_pending(db, session, project, pending: dict, approved: bool, partial: list[str],
-                          outcome: dict | None = None):
+                          outcome: dict | None = None, answer: dict | None = None):
     """执行挂起的那次调用并把结果交回 Loop；停止与意外异常由 resume 统一收尾。
 
     partial：续跑期间已上屏但尚未落库的流式正文（由 resume 持有，收尾时随说明保留）。
+    answer：用户在问题栏的答复（选项 value/label 或写下的 text），带给挂起的调用。
     """
     from ..tools import registry
 
@@ -534,14 +535,17 @@ async def _resume_pending(db, session, project, pending: dict, approved: bool, p
     if approved and pending.get("reason") == "storyboard":
         # 「分镜未确认」闸口同意 = 用户确认该分镜并开始生成：落 confirmed + canon 决策留痕。
         # 旧实现只放行当次调用，下一镜生成会再次弹同一闸口（同意后仍反复确认）。
+        # 问题栏里同时选定的每镜条数（candidates:N）记入分镜，之后每镜默认按它生成。
         from ..tools import storyboard
-        storyboard.confirm_storyboard(db, project, (pending.get("detail") or {}).get("storyboard_id"))
+        storyboard.confirm_storyboard(db, project, (pending.get("detail") or {}).get("storyboard_id"),
+                                      candidates=storyboard.candidates_choice(answer))
 
     worker_env = pending.get("worker")
     if worker_env:
         # Worker 内层闸口挂起：确认后从 Worker 断点重入，外层 dispatch_worker 调用拿到完整交接结果
         try:
-            result = await workers.resume_worker(db, session, project, worker_env, approved)
+            result = await workers.resume_worker(db, session, project, worker_env, approved, answer=answer,
+                                                 detail=pending.get("detail"))
         except ConfirmationRequired as cr:
             # 重入后又触发新闸口：再次挂起（信封更新）
             session.status = "awaiting_confirmation"
@@ -562,11 +566,12 @@ async def _resume_pending(db, session, project, pending: dict, approved: bool, p
             result = {"error": errors.error_text(e)}
     elif approved:
         try:
-            result = await registry.dispatch(db, session, call, confirm_override=True)
+            result = await registry.dispatch(db, session, call, confirm_override=True, answer=answer)
         except Exception as e:  # TurnStopped 不在此捕获：交给 resume 统一停止收尾
             result = {"error": errors.error_text(e)}
     else:
-        result = {"rejected": True, "message": "用户拒绝了本次执行。请调整方案（降低成本/换档位）或询问用户意向，不要原样重试。"}
+        # 退回原因跟着这一次的问题走（见 guardrails.declined），不写死成某一种闸口的说法
+        result = guardrails.declined(pending.get("detail"))
     result_full = json.dumps(result, ensure_ascii=False)
     _save_message(db, session_id, "tool", {
         "tool_call_id": call["id"], "name": call["name"], "result": result_full,

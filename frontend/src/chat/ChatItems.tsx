@@ -38,7 +38,6 @@ const AiTurnView = memo(function AiTurnView({ t }: { t: AiTurn }) {
     <div className="msg ai">
       <div className="who">
         <span className="badge">AI 导演</span>
-        {"片语 Agent"}
         <span className="msg-time">{t.ts}</span>
         {t.hasBubble && (
           <button type="button" className="msg-copy" title="复制原文" onClick={() => void copyText(t.text)}>

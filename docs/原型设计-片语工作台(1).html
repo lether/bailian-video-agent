@@ -1783,7 +1783,7 @@
                 <div class="chat-body" id="chatBody">
                     <div class="msg user">做一个 30 秒汽车短片：肌肉车在昏暗车库逆光登场，男主搭毛巾、点火弹射起步，夕阳公路扬长而去。电影感，重低音卡点。</div>
                     <div class="msg ai">
-                        <div class="who"><span class="badge">AI 导演</span>片语 Agent</div>
+                        <div class="who"><span class="badge">AI 导演</span></div>
                         <div class="bubble">收到。规划为 <b>3 场景 / 10 镜 / 30s</b>：逆光登场 → 引擎苏醒 →
                             扬长而去。风格锁定「电影感·高对比逆光」，声音计划含环境声、音效与 8–10s 重低音卡点。剧本初稿已写入左侧工作区。</div>
                         <details class="trace">
@@ -1796,7 +1796,7 @@
                         </details>
                     </div>
                     <div class="msg ai" id="gateMsg">
-                        <div class="who"><span class="badge">AI 导演</span>片语 Agent</div>
+                        <div class="who"><span class="badge">AI 导演</span></div>
                         <div class="gate">
                             <div class="gt">需要你确认：剧本</div>
                             <div class="gd">3 场景 / 30s / 预估 API 费用 <b>¥3.5</b>（预算上限 ¥5）。确认后按 1:1 单镜映射切 10
@@ -1850,7 +1850,7 @@
             document.getElementById('mediaCount').textContent = '3 个';
             document.getElementById('gateBadge').textContent = '9';
             var g = document.getElementById('gateMsg');
-            g.innerHTML = '<div class="who"><span class="badge">AI 导演</span>片语 Agent</div><div class="bubble">✅ 剧本已确认。进入 <b>S3 分镜</b>：10 镜已写入故事版（1:1 单镜映射），<span class="ref">@男主</span> 定妆三视图生成中。分镜完成后需你再确认一次，才开始逐镜生成（预算 ¥5 封顶）。</div>';
+            g.innerHTML = '<div class="who"><span class="badge">AI 导演</span></div><div class="bubble">✅ 剧本已确认。进入 <b>S3 分镜</b>：10 镜已写入故事版（1:1 单镜映射），<span class="ref">@男主</span> 定妆三视图生成中。分镜完成后需你再确认一次，才开始逐镜生成（预算 ¥5 封顶）。</div>';
             var cb = document.getElementById('chatBody'); cb.scrollTop = cb.scrollHeight;
         }
     </script>

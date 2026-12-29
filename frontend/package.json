@@ -3,7 +3,7 @@
   "private": true,
   "version": "1.0.0",
   "type": "module",
-  "description": "片语 · 智能融合工作台前端（React + TypeScript + Vite）",
+  "description": "Happywan AI导演前端（React + TypeScript + Vite）"
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit -p tsconfig.json && vite build",

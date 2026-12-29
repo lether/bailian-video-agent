@@ -169,6 +169,6 @@ def test_transition_text_and_bgm_contract():
         assert "场末转场" not in text and "点选" not in text       # 只在每场最后一镜定转场、页面点选枚举的旧做法退役
         assert "BGM" in text                                            # 配乐写进音效，视频模型自动生成
     assert "不写背景音乐" not in skill and "配乐不进剧本" not in skill
-    for text in (storyboarder, skills.load("wan-video-prompting")):
+    for text in (storyboarder, skills.load("happywan-video-prompting")):
         assert "transition_note" in text and "BGM" in text
     assert "transition_note" in workers.SCRIPT_CRITIQUE_PROMPT

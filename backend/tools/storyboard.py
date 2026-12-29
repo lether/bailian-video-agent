@@ -490,7 +490,7 @@ registry.register(
                                    "有附带时生成自动升级 r2v 参考模式"},
         "total_duration": {"type": "integer"},
         "shots": {"type": "array", "items": {"type": "object", "properties": {
-            "prompt": {"type": "string", "description": "本条生成提示词（写法见工具说明与 wan-video-prompting），如『橘猫从窗台跃上屋顶，尾巴轻扫，中景缓慢推近』；"
+            "prompt": {"type": "string", "description": "本条生成提示词（写法见工具说明与 happywan-video-prompting），如『橘猫从窗台跃上屋顶，尾巴轻扫，中景缓慢推近』；"
                        "禁止『生成一个…视频』『视频Ns』等指令/参数式写法与时长核算算式（会被拦截）"},
             "duration": {"type": "integer",
                          "description": f"秒，2–{config.max_video_duration()}（一条 = 一次生成；多镜条 = 条内各镜头时长之和，尽量组织到上限）"},

@@ -21,6 +21,7 @@ import {
   seamDefault,
   setSeam,
   setSel,
+  splitClip,
   startReplace,
   tlCompose,
   tlPointerDrag,
@@ -62,6 +63,15 @@ const SVG_REDO = (
   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
     <path d="m15 14 5-5-5-5" />
     <path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H13" />
+  </svg>
+);
+const SVG_SPLIT = (
+  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+    <circle cx="6" cy="6" r="3" />
+    <circle cx="6" cy="18" r="3" />
+    <path d="M20 4 8.12 15.88" />
+    <path d="M14.47 14.48 20 20" />
+    <path d="M8.12 8.12 12 12" />
   </svg>
 );
 const SVG_SEAM = (
@@ -218,7 +228,8 @@ export function TimelineView() {
   const zoomPx = M.tlZoomPx(zoom, scrollW, total);
   const playKind = play ? play.kind : "timeline";
   const dirty = M.tlDirty(tl);
-  const inTl = useMemo(() => new Set<ClipKey>(order), [order]);
+  // 素材库按「来源」判断是否在轨上：镜头/素材只要有一段（含剪断出的分段）在时间线上就算已在时间线
+  const inTl = useMemo(() => new Set<ClipKey>(order.map(M.tlBase)), [order]);
   const chosen = useMemo(() => new Set<string>(shots.map((s: any) => s.chosen_asset_id).filter(Boolean)), [shots]);
   const subBoxes = useMemo(() => M.layoutSubs(spans, subs, zoomPx), [spans, subs, zoomPx]);
   const bgmLayout = useMemo(() => M.layoutBgms(src, total, bgms, zoomPx), [src, total, bgms, zoomPx]);
@@ -684,6 +695,10 @@ export function TimelineView() {
             <button className="tbtn" id="tl-redo" title="重做（Ctrl+Y）" disabled={!tl.redo.length} onClick={redoStep}>
               {SVG_REDO}
             </button>
+            <button className="tbtn wide" id="tl-split" title="在播放头处把片段剪成两段（Ctrl/⌘+B）；播放头不在片段上或离片段两端不足 0.3 秒时剪不了" disabled={!order.length} onClick={splitClip}>
+              {SVG_SPLIT}
+              <span style={{ marginLeft: 4 }}>分割</span>
+            </button>
             <span className={"tl-dirty" + (dirty ? "" : " hidden")} id="tl-dirty">
               ● 有新改动
             </span>
@@ -705,15 +720,6 @@ export function TimelineView() {
                 ＋
               </button>
             </span>
-            <button
-              className="gbtn"
-              id="tl-previewbtn"
-              title="按当前时间线快速生成低清预览：不入库、不消耗生成额度"
-              disabled={!!busy || !order.length}
-              onClick={() => void tlCompose(true)}
-            >
-              {busy === "preview" ? "生成中…" : "预览"}
-            </button>
             <button className="gbtn pri" id="tl-compose" title="保存剪辑计划并合成成品视频" disabled={!!busy || !order.length} onClick={() => void tlCompose(false)}>
               {busy === "final" ? "合成中…" : "合成成品"}
             </button>
@@ -832,11 +838,11 @@ export function TimelineView() {
                         data-idx={String(key)}
                         data-pos={sp.pos}
                         style={{ left: sp.start * zoomPx, width: Math.max(10, (sp.end - sp.start) * zoomPx) }}
-                        title={`${name}${M.tlTrimmed(src, trims, key) ? " · 已剪切" : ""} · 拖动排序，拉左右边缘剪切`}
+                        title={`${name}${M.tlTrimmed(src, trims, key) ? " · 已剪切" : ""} · 拖动排序，拉左右边缘剪切，Ctrl/⌘+B 在播放头处剪断`}
                         onClick={(e) => {
                           if (inEl(e, ".tl-th,.tl-del")) return;
                           if (replace && !free) {
-                            void replaceShot(key as number); // 替换模式：点镜头片段完成替换
+                            void replaceShot(M.tlBase(key) as number); // 替换模式：点镜头片段（含它剪断出的分段）完成替换
                             return;
                           }
                           setSel({ type: "clip", idx: key });

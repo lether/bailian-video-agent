@@ -361,8 +361,8 @@ def _script_transitions(ctx, shots) -> list:
     """从最新剧本取各镜 transition 意图（本镜接下一镜的转场方式：相邻两镜之间都算，不限于场末），
     映射成剪辑 seams 口径（cut 硬切为缺省不列；全片最后一镜之后没有下一条，也不列——片尾淡出由提示词师
     写进最后一条提示词的结尾）。按分镜条覆盖的剧本镜头区间（beat_idx–beat_idx_end）找这一镜所在的分镜条：
-    它恰是条末才落剪辑缝（after_shot_idx 为该条的 idx，缝位=其后）；转场位置落在多镜条内部（提示词师没有在
-    那一镜之后断开，转场由这条视频自己完成）时不落缝。"""
+    它恰是条末才落剪辑缝（after_shot_idx 为该条的 idx，缝位=其后）；转场位置落在多镜条内部（
+    叠化/黑场/白场并条时写在条内换镜处，由这条视频自己完成）时不落缝。"""
     s = ctx.db.scalars(select(Script).where(Script.project_id == ctx.project.id)
                        .order_by(Script.created_at.desc()).limit(1)).first()
     if s is None:
@@ -484,7 +484,7 @@ registry.register(
     "storyboard_create",
     "把创作需求拆解为结构化分镜脚本（草稿）。一条分镜 = 一次 HappyWan 生成（一段连续视频）："
     f"单次生成最长 {config.max_video_duration()} 秒，一次生成里可以连续参考多个场景、人物与道具并多次切镜，"
-    f"所以尽量把连续的剧本镜头组织到 {config.max_video_duration()} 秒一条（duration = 条内各镜头时长之和；"
+    f"所以尽量把连续的剧本镜头组织到 {config.max_video_duration()} 秒一条（duration 取整数秒：条内各镜头时长之和，各镜可带小数、零头并进末镜；"
     "只有要单独重做、单独换参考或首尾帧咬合的才单独成条，不要一个剧本镜头一条）。"
     "每条 prompt 是可直接提交视频模型的生成提示词（一次写成，无需再优化）："
     "单镜条按 HappyWan 官方公式写成一段（主体+场景+动作或事件+参考素材如有，按需补美学/风格化与景别运镜），"
@@ -511,7 +511,7 @@ registry.register(
             "prompt": {"type": "string", "description": "本条生成提示词（写法见工具说明与 happywan-video-prompting），如『橘猫从窗台跃上屋顶，尾巴轻扫，中景缓慢推近』；"
                        "禁止『生成一个…视频』『视频Ns』等指令/参数式写法与时长核算算式（会被拦截）"},
             "duration": {"type": "integer",
-                         "description": f"秒，2–{config.max_video_duration()}（一条 = 一次生成；多镜条 = 条内各镜头时长之和，尽量组织到上限）"},
+                         "description": f"秒（整数），2–{config.max_video_duration()}（一条 = 一次生成；多镜条 = 条内各镜头时长之和，各镜可带小数、零头并进末镜，尽量组织到上限）"},
             "resolution": {"type": "string", "enum": ["480P", "720P", "1080P"],
                            "description": "分辨率；不传用项目设定的分辨率（全片统一）"},
             "mode": {"type": "string", "enum": ["t2v", "i2v", "r2v"]},

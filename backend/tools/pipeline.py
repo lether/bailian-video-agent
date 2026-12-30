@@ -306,6 +306,24 @@ def sync_beat_transition(b) -> None:
         b["transition"] = transition_of(note)
 
 
+def sync_beat_duration(b) -> None:
+    """一镜时长可带小数、不必取整（按动作与台词实际需要估到几就是几）：落库时保留两位小数。"""
+    v = b.get("duration_sec") if isinstance(b, dict) else None
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        b["duration_sec"] = round(v, 2)
+
+
+def beats_total(beats):
+    """全片总时长（秒）：各镜时长相加后取两位小数，小数秒相加不带浮点误差（3.6 + 4.1 不显示成 7.699…）。"""
+    total = 0
+    for b in beats if isinstance(beats, list) else []:
+        sync_beat_duration(b)
+        v = b.get("duration_sec") if isinstance(b, dict) else None
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            total += v
+    return round(total, 2)
+
+
 # 台词不单独成段，写在画面里人物开口的那个动作节点上（一行「角色名（语气）：台词」，与前端 spDialLine 是同一条规则）：
 # 落库时从画面认出这一行，同步三个台词字段——音色试听、改稿摘录、提示词声音段都从字段取台词原话
 _DIALOGUE_LINE = re.compile(r"^(?![-\[{\"'])([^：:（(）)\s]{1,10})\s*(?:[（(]([^）)]*)[）)])?\s*[:：]\s*(.*)$")
@@ -336,7 +354,7 @@ async def script_create(ctx, args):
     err = _bad_transition(beats)
     if err:
         return {"error": err}
-    total = sum(b.get("duration_sec", 0) for b in beats)
+    total = beats_total(beats)
     s = Script(project_id=ctx.project.id, brief_id=brief.id,
                content_json=jdump({"beats": beats, "manifest": _normalize_manifest(args.get("manifest")),
                                    "total_duration_sec": total}))
@@ -380,7 +398,7 @@ async def script_update(ctx, args):
                              "idx+remove 不得超过镜头数，remove 缺省等于新镜数）"}
         patched = {"idx": at, "removed": rm, "added": len(beats)}
         beats = old[:at] + beats + old[at + rm:]
-    total = sum(b.get("duration_sec", 0) for b in beats)
+    total = beats_total(beats)
     manifest = _normalize_manifest(args.get("manifest")) if args.get("manifest") is not None else c.get("manifest") or {}
     s.content_json = jdump({"beats": beats, "manifest": manifest, "total_duration_sec": total})
     s.status = "draft"
@@ -439,6 +457,30 @@ def validate_subtitles(subs: list, total: float):
         if not 0 <= s.get("start_sec", -1) < s.get("end_sec", 0) <= total + 0.1:
             return f"字幕 {i + 1} 区间非法（成片总时长 {total:.2f}s）: {s}"
     return None
+
+
+def parse_clip_key(key):
+    """剪辑计划 order 的片段键 → (基础键, 分段序号)；非法键返回 None。
+    基础键：int = 镜头 idx（画面取选片）；"a:<asset_id>" = 素材片段。剪辑台把一个片段从中间剪断后，
+    同一来源成为多段，各段的键为 "<基础键>#<序号>"（序号从 1 起，如 3#1、a:<asset_id>#2）：
+    画面仍取同一素材，入出点各自独立，trims 条目以 piece 字段对应到分段；未剪断的片段序号为 None。"""
+    if type(key) is int:
+        return key, None
+    if not isinstance(key, str):
+        return None
+    base, sep, piece = key.rpartition("#")   # 没有 # 时 base 为空串、piece 为整串
+    if not sep:
+        # 未剪断的片段：镜头片段只认 int（"0" 这类写法不算，否则会与 0 绕过片段不得重复的检查）
+        return (key, None) if key.startswith("a:") and len(key) > 2 else None
+    try:
+        n = int(piece)
+    except ValueError:
+        return None
+    if not base or n < 1 or str(n) != piece:
+        return None
+    if base.isdecimal():
+        return int(base), n
+    return (base, n) if base.startswith("a:") and len(base) > 2 else None
 
 
 async def edit_plan_create(ctx, args):
@@ -646,12 +688,12 @@ registry.register(
     "声音：ambience=[环境] 环境底噪、sfx=[音效] 音效，没有就留空；"
     "需要配乐的段落，在 sfx 末尾另起一句写「BGM：情绪/风格/乐器/节奏」（如「BGM：轻快的尤克里里拨弦，中速」），视频模型据此自动生成配乐，不写则不加；"
     "剧本只写戏，不写来源章节等出处标注。"
-    "每镜时长由内容决定、不设固定秒数（动作与台词实际需要多久就填多久，不为凑镜数切碎、不靠拉长空等）；"
+    "每镜时长由内容决定、不设固定秒数（动作与台词实际需要多久就填多久，可带小数、不必取整；不为凑镜数切碎、不靠拉长空等）；"
     "画面写足制作级细节（机位与空间关系/环境与光线/动作链/表情与反应；字数不设限制，不以字数论丰满）；"
     "一镜一个叙事目的、最多一句台词一个说话人，一场多镜（至少 3 镜）；"
     "相邻两镜之间的转场用一句文字说明（transition_note，本镜接下一镜，写在音效之后的那一段）：如「叠化，雨声先行」「黑场停一秒再起」「硬切，动作接动作」——"
     "同一时空的连续动作硬切可不写；全片最后一镜只在需要片尾淡出/闪白时写（如「转场：淡出至黑，收尾」）；"
-    "并按文字填 transition（cut 硬切缺省 / dissolve 叠化 / fadeblack 黑场 / fadewhite 白场：文字里写了叠化/黑场/白场的，提示词师在这一镜之后断开、剪辑在缝上落实）；"
+    "并按文字填 transition（cut 硬切缺省 / dissolve 叠化 / fadeblack 黑场 / fadewhite 白场：文字里写了叠化/黑场/白场的，提示词师并条时写进换镜处，恰在分镜条末的才由剪辑在缝上落实）；"
     "一场多长由戏决定：不设场次时长上限，不为对齐生成时长凑时长、压时长或拆场（地点、时间或人物目标变化即另起一场）；"
     "预计超过 20 镜时分批写（每批不超过 20 镜：首批用本工具，后续 script_update mode=append）。草稿需用户确认。"
     "synopsis 直达模式（简报 synopsis=true）下可据概要简报直接产剧本，与概要一并确认。",
@@ -665,7 +707,7 @@ registry.register(
                                 "ambience=[环境]、sfx=[音效，需要配乐时另起一句「BGM：情绪/风格/乐器/节奏」，模型自动生成配乐]；这句台词同时填 speaker/emotion/dialogue_or_narration（与画面里那一行一致）；"
                                 "transition=本镜接下一镜的转场（cut 缺省/dissolve 叠化/fadeblack 黑场/fadewhite 白场），"
                                 "transition_note=同一处转场的文字说明（页面台本显示为「转场：…」；两者一致，文字说明怎么接，枚举照文字填）；"
-                                "单镜时长由内容决定（不设固定秒数），画面写足制作级细节（字数不设限制），一镜最多一句台词一个说话人"},
+                                "单镜时长由内容决定（不设固定秒数，可带小数、不必取整），画面写足制作级细节（字数不设限制），一镜最多一句台词一个说话人"},
         "manifest": {"type": "object", "description": "S3 资产清单（随剧本一并产出，定妆照/场景/道具准备依据）：键名用英文 "
                     "characters/scenes/props，条目为字符串或 {name, appearance/description} 对象；"
                     "角色外观逐字描述写入后成身份锁源头"},

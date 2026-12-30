@@ -5,7 +5,7 @@ import { ensureTl, resetTlState, tlRuntime } from "../timeline/tlActions";
 import { tlHud } from "../timeline/tlLive";
 import { TimelineView } from "./TimelineView";
 
-/* 剪辑视图：空态 / 素材库与轨道 / 转场弹层 / 字幕 / 配乐 / 剪切拖动 / 拖放入轨 / 缩放 / 试看素材 */
+/* 剪辑视图：空态 / 素材库与轨道 / 转场弹层 / 字幕 / 配乐 / 剪切拖动 / 分割 / 拖放入轨 / 缩放 / 试看素材 */
 const SB = {
   storyboard_id: "sb1",
   title: "灯塔",
@@ -53,7 +53,6 @@ describe("TimelineView", () => {
     expect(document.getElementById("tl-editbar")).toHaveClass("hidden");
     expect(document.getElementById("tl-tracks")).toHaveClass("hidden");
     expect(document.getElementById("tl-play")).toBeDisabled();
-    expect(document.getElementById("tl-previewbtn")).toBeDisabled();
     expect(document.getElementById("tl-title")).toHaveTextContent("剪辑");
     expect(document.getElementById("tl-left-body")).toBeEmptyDOMElement();
     fireEvent.click(document.getElementById("tl-subadd")!);
@@ -187,6 +186,33 @@ describe("TimelineView", () => {
     fireEvent.click(undo);
     expect(store.get().tl.trims[1]).toBeUndefined();
     expect(document.getElementById("tl-total")).toHaveTextContent("总时长 00:13.00");
+  });
+
+  it("分割：点工具栏「分割」在播放头处把片段剪成两段，后半段选中，片长不变，可撤销", () => {
+    tlHud.set({ seek: 3 });
+    render(<TimelineView />);
+    const split = document.getElementById("tl-split")!;
+    expect(split).toBeEnabled();
+    expect(split).toHaveTextContent("分割");
+    fireEvent.click(split);
+    expect(store.get().tl.order).toEqual([0, "0#1", 1]);
+    expect(store.get().tl.trims).toEqual({ 0: { in_sec: 0, out_sec: 3 }, "0#1": { in_sec: 3, out_sec: 5 } });
+    const clips = document.querySelectorAll("#tl-track .tl-clip");
+    expect(clips).toHaveLength(3);
+    expect(clips[1]).toHaveAttribute("data-idx", "0#1");
+    expect(clips[1]).toHaveClass("shot", "on");
+    expect(clips[1].querySelector("b")).toHaveTextContent("镜 01");
+    expect(clips[1].querySelector("em")).toHaveTextContent("2.0s");
+    expect(document.getElementById("tl-total")).toHaveTextContent("总时长 00:13.00");
+    expect(document.getElementById("tl-extras")).toHaveTextContent("片段 00:03.00 – 00:05.00 · 已剪切");
+    expect(document.getElementById("tl-dirty")).not.toHaveClass("hidden");
+    // 素材库里镜 01 仍显示「已在时间线」：它还有一段在轨上
+    expect(q('#tl-left-body .tl-seg[data-shot="0"] small')).toHaveTextContent("已在时间线");
+
+    fireEvent.click(document.getElementById("tl-undo")!);
+    expect(store.get().tl.order).toEqual([0, 1]);
+    expect(store.get().tl.trims).toEqual({});
+    expect(document.querySelectorAll("#tl-track .tl-clip")).toHaveLength(2);
   });
 
   it("拉片段边缘时缩放固定：片段条随拖动直接伸缩，画布随片长延长，「适配」后回到铺满", () => {

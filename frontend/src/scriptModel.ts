@@ -13,6 +13,9 @@ export const BEAT_TEXT_FIELDS = [
 export const SP_TRANS_NAME: Record<string, string> = { dissolve: "叠化", fadeblack: "黑场", fadewhite: "闪白" };
 export const spTransNote = (b: any): string => String(b.transition_note || SP_TRANS_NAME[b.transition] || "").trim();
 
+/* 秒数取两位小数：镜头时长可带小数（不取整），逐镜相加的起止秒不带浮点误差（3.6 + 4.1 显示成 7.7，不是 7.699…） */
+const r2 = (x: number) => Math.round(x * 100) / 100;
+
 /* 分场：场 = 场景名相同的连续镜头。返回每镜的场序号/是否场首镜/起始秒，以及各场的首镜序号、镜数、结束秒与场名 */
 export function scriptScenes(beats: any[]) {
   const norm = (s: unknown) => String(s || "").trim();
@@ -30,7 +33,7 @@ export function scriptScenes(beats: any[]) {
     head[i] = i === headIdx[si];
     size[si] += 1;
     start[i] = t;
-    t += Number(b.duration_sec) || 0;
+    t = r2(t + (Number(b.duration_sec) || 0));
     end[si] = t;
   });
   return { sceneOf, head, start, headIdx, size, end, name, count: name.length };
@@ -48,7 +51,7 @@ export function tableOf(beats: any[], spans: [number, number][]) {
     end: spans.map(([, size], si) => {
       const [from] = spans[si];
       let t = 0;
-      for (let i = from; i < from + size; i++) t += Number(beats[i] && beats[i].duration_sec) || 0;
+      for (let i = from; i < from + size; i++) t = r2(t + (Number(beats[i] && beats[i].duration_sec) || 0));
       return t;
     }),
   };

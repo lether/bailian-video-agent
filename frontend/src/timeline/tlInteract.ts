@@ -18,6 +18,7 @@ import {
   redoStep,
   removeBgm,
   removeClip,
+  splitClip,
   tlPointerDrag,
   tlRuntime,
   tlSpans,
@@ -355,7 +356,8 @@ export function tlDrop(e: DragE, lane: "video" | "audio"): void {
 }
 
 /* ---------- 快捷键 ---------- */
-/* 时间线快捷键：空格播放 · ←→ 定位（Shift ±5s）· Delete 删除所选 · +-/0 缩放 · Ctrl+Z/Y 撤销重做。
+/* 时间线快捷键：空格播放 · ←→ 定位（Shift ±5s）· Ctrl/⌘+B 在播放头处分割片段 · Delete 删除所选 · +-/0 缩放
+   · Ctrl+Z/Y 撤销重做。
    剪辑视图在前台才响应（预览弹层、确认框打开期间不响应）；返回 true 表示已处理 */
 export function tlKeys(e: KeyboardEvent): boolean {
   const s = store.get(), t = s.tl;
@@ -384,6 +386,11 @@ export function tlKeys(e: KeyboardEvent): boolean {
   if (mod && k === "y") {
     e.preventDefault();
     redoStep();
+    return true;
+  }
+  if (mod && k === "b") {
+    e.preventDefault();
+    splitClip();
     return true;
   }
   if (typing || mod) return false;

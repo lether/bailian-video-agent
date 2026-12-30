@@ -1140,6 +1140,87 @@ async def test_ui_edit_plan_free_clips(db, session, project, monkeypatch, fake_p
     assert probes == [str(old)]
 
 
+async def test_ui_edit_plan_split_pieces(db, session, project, monkeypatch, fake_provider):
+    """剪辑台分割：片段从中间剪断后同一来源成为两段（order 键 "<基础键>#<序号>"，trims 以 piece 对应），
+    各段入出点独立；镜头只要有一段在片里就不算移出；合成按各段入出点取同一素材，闸门按镜头去重。"""
+    from pathlib import Path
+    from fastapi.testclient import TestClient
+    from backend.app import app
+
+    bid = await _brief(db, session)
+    await _script(db, session, bid)
+    sb = await _sb(db, session)
+    await _reviewed_shots(db, sb)
+    db.commit()
+    captured = {}
+
+    async def fake_dur(path):
+        return {"/tmp/fake_upload.mp4": 6.0, "/tmp/fake_clip.mp4": 4.0}.get(path, 0)
+
+    async def fake_concat_plan(clips, seams, out, **kw):
+        captured.update(clips=clips, seams=seams)
+        Path(out).parent.mkdir(parents=True, exist_ok=True)
+        Path(out).write_bytes(b"composed")
+        return str(out)
+
+    async def fake_probe(path):
+        return {"duration_sec": 10.0}
+
+    monkeypatch.setattr(ffmpeg, "probe_duration", fake_dur)
+    monkeypatch.setattr(ffmpeg, "concat_plan", fake_concat_plan)
+    monkeypatch.setattr(ffmpeg, "probe_info", fake_probe)
+    client = TestClient(app)
+    pid = project.id
+    up = Asset(project_id=pid, kind="video", source="uploaded", path="/tmp/fake_upload.mp4",
+               description="上传: 片头.mp4", meta_json=jdump({"duration_sec": 6.0}))
+    db.add(up)
+    db.commit()
+    fk = "a:" + up.id
+    # 镜 0 剪成 0–2s / 2–4s 两段，素材片段剪成 1–3s / 3–5s 两段
+    order = [0, "0#1", fk, fk + "#1", 1]
+    trims = [{"shot_idx": 0, "in_sec": 0, "out_sec": 2},
+             {"shot_idx": 0, "piece": 1, "in_sec": 2, "out_sec": 4},
+             {"asset_id": up.id, "in_sec": 1, "out_sec": 3},
+             {"asset_id": up.id, "piece": 1, "in_sec": 3, "out_sec": 5}]
+    body = {"storyboard_id": sb["storyboard_id"], "order": order, "excluded": [2], "trims": trims,
+            "seams": [{"after_idx": i, "transition": "cut"} for i in range(4)]}
+
+    def post(**over):
+        return client.post(f"/api/projects/{pid}/edit-plan", json={**body, **over})
+
+    # 分段键：序号从 1 起的整数，基础键仍是镜头 idx 或 a:<asset_id>；重复键、非法键 → 400
+    assert post(order=[0, "0#0"]).status_code == 400
+    assert post(order=[0, "0#x"]).status_code == 400
+    assert post(order=[0, "x:" + up.id + "#1"]).status_code == 400
+    assert post(order=[0, 0]).status_code == 400
+    # 剪断的几段仍属于原镜头：镜头 0 有一段在片里，不能再记入 excluded
+    assert post(excluded=[0, 2]).status_code == 400
+    # trim 的分段序号非法 / 对应的分段未入片 → 400
+    assert post(trims=trims[:2] + [{"shot_idx": 0, "piece": 0, "in_sec": 2, "out_sec": 4}]).status_code == 400
+    assert post(trims=trims + [{"shot_idx": 2, "piece": 1, "in_sec": 0, "out_sec": 1}]).status_code == 400
+    r = post()
+    assert r.status_code == 200, r.text
+    plan_id = r.json()["edit_plan_id"]
+    content = client.get(f"/api/projects/{pid}/edit-plan").json()["content"]
+    assert content["order"] == order and content["excluded"] == [2]
+    # 合成：五段按 order 各取同一素材的不同区间
+    r = client.post(f"/api/edit-plans/{plan_id}/compose", json={})
+    assert r.status_code == 200, r.text
+    assert r.json()["shots"] == 5 and "拼接 5 个片段" in r.json()["note"]
+    assert [(c["path"], c["in_sec"], c["out_sec"]) for c in captured["clips"]] == [
+        ("/tmp/fake_clip.mp4", 0, 2), ("/tmp/fake_clip.mp4", 2, 4),
+        ("/tmp/fake_upload.mp4", 1, 3), ("/tmp/fake_upload.mp4", 3, 5),
+        ("/tmp/fake_clip.mp4", 0, None)]
+    assert [s["after_idx"] for s in captured["seams"]] == [0, 1, 2, 3]
+    # 合成闸门：镜头 0 的两段都不合格，也只按镜头报一次
+    db.expire_all()
+    db.get(Shot, sb["shots"][0]["shot_id"]).last_review_json = jdump({"pass": False})
+    db.commit()
+    r = client.post(f"/api/edit-plans/{plan_id}/compose", json={})
+    assert r.status_code == 409
+    assert r.json()["detail"]["blocked_shots"] == [0]
+
+
 async def test_ui_edit_plan_effect_and_bgm_tracks(db, session, project, monkeypatch, fake_provider):
     """转场样式与多轨配乐：effect 白名单校验、落库缺省叠化；bgm_tracks 逐条校验并透传执行层。"""
     from pathlib import Path
@@ -2535,3 +2616,71 @@ def test_seam_continuity_rules_contract():
         assert banned not in doc, banned
     review = skills.load("review-craft")
     assert "五类断裂" in review and "跨镜连续" in review
+
+
+def test_script_transitions_do_not_force_storyboard_breaks():
+    """剧本里的叠化/黑场/白场不再强制分镜断条（用户裁定：视频模型能在一条视频里做出黑场等转场）：
+    分镜尽量组织到单次上限一条，转场并条时写进换镜处、由这条视频完成，只有恰在条末的才由剪辑在缝上落实。
+    分镜师提示词、自检修订轮、主 Skill、分镜模板、接缝参考与审查清单口径一致——只改一处，审查会把并条后的分镜打回去。"""
+    from backend.harness import skills, workers
+    from backend.tools import registry
+
+    registry._ensure_loaded()
+    docs = {
+        "分镜师提示词": workers.WORKERS["storyboarder"]["system"],
+        "自检修订轮": workers.STORYBOARD_CRITIQUE_PROMPT,
+        "主 Skill": skills.load("happywan-video-prompting"),
+        "分镜模板": skills.load("happywan-video-prompting", ref="templates/storyboard-template.md"),
+        "接缝参考": skills.load("happywan-video-prompting", ref="references/seam-craft.md"),
+        "审查清单": skills.load("review-craft"),
+    }
+    for name, text in docs.items():
+        # 「不必断开成条」是新口径：查旧说法时先把它摘掉，其余出现「断开成条」的都算残留
+        for stale in ("在那一镜之后断开", "断开成条", "转场留给剪辑", "那一镜之后断条"):
+            assert stale not in text.replace("不必断开成条", ""), (name, stale)
+        assert "换镜处" in text, name
+    for name, text in (("剧本模板", skills.load("happywan-video-prompting", ref="templates/script-template.md")),
+                       ("编剧规则", skills.load("screenwriting-craft")),
+                       ("编剧工具说明", registry._TOOLS["script_create"]["description"])):
+        for stale in ("在那一镜之后断开", "断开成条", "剪辑会在那一镜之后落实", "提示词师在这一镜之后断开"):
+            assert stale not in text, (name, stale)
+    assert "不必断开成条" in docs["分镜师提示词"]
+
+
+async def test_script_beat_duration_allows_decimals(db, session):
+    """剧本镜头时长不卡整数（用户裁定：提示词的时点可带小数）：duration_sec 可带小数并原样落库（保留两位），
+    总时长按两位小数汇总——小数秒相加不带浮点误差（工具结果、页面上不出现 7.699…）；整数稿的总时长仍是整数。"""
+    from backend.tools import pipeline
+    bid = await _brief(db, session)
+    r = await registry.dispatch(db, session, _call("script_create", {"brief_id": bid, "beats": [
+        {"idx": 0, "scene": "老屋", "action": "他推门进来", "duration_sec": 3.6},
+        {"idx": 1, "scene": "老屋", "action": "她回头", "duration_sec": 4.1},
+        {"idx": 2, "scene": "码头", "action": "船离岸", "duration_sec": 2.5},
+    ]}))
+    assert r["total_duration_sec"] == 10.2 and isinstance(r["total_duration_sec"], float)   # 3.6 + 4.1 + 2.5，不带浮点误差
+    assert [b["duration_sec"] for b in jload(db.get(Script, r["script_id"]).content_json)["beats"]] == [3.6, 4.1, 2.5]
+    r2 = await registry.dispatch(db, session, _call("script_update", {     # patch 改一镜：小数照常参与重算
+        "script_id": r["script_id"], "mode": "patch", "idx": 2, "remove": 1,
+        "beats": [{"idx": 2, "scene": "码头", "action": "船离岸", "duration_sec": 2.554}]}))
+    assert r2["total_duration_sec"] == 10.25                        # 3.6 + 4.1 + 2.554 → 落库 2.55（两位小数）
+    assert pipeline.beats_total([{"duration_sec": 4}, {"duration_sec": 8}]) == 12
+
+
+def test_script_beat_duration_decimals_contract():
+    """「镜头时长不取整」各层口径一致（用户裁定）：编剧提示词、script_create 说明、编剧 Skill、剧本模板都写明可带小数，
+    示例里带小数秒（模型照着示例写，全是整数示例就会写成整数）；提示词师主 Skill 与 storyboard_create 说明写明
+    条内各镜照剧本带小数、条级 duration 仍取整数（接口只收整数秒），零头并进末镜。"""
+    from backend.harness import skills, workers
+
+    registry._ensure_loaded()
+    for name, text in (("编剧提示词", workers.WORKERS["screenwriter"]["system"]),
+                       ("编剧工具说明", registry._TOOLS["script_create"]["description"]),
+                       ("编剧 Skill", skills.load("screenwriting-craft")),
+                       ("剧本模板", skills.load("happywan-video-prompting", ref="templates/script-template.md"))):
+        assert "可带小数" in text and "不必取整" in text, name
+    tpl = skills.load("happywan-video-prompting", ref="templates/script-template.md")
+    assert '"duration_sec": 3.5' in tpl
+    for name, text in (("主 Skill", skills.load("happywan-video-prompting")),
+                       ("分镜工具说明", registry._TOOLS["storyboard_create"]["description"])):
+        assert "可带小数" in text and "零头并进末镜" in text, name
+    assert "0–3.6 秒" in skills.load("happywan-video-prompting")      # 时间段示例带小数秒：条内时点照剧本写

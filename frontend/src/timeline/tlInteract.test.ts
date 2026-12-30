@@ -1,11 +1,12 @@
 import { fireEvent } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { initialTl, store } from "../state";
-import { addBgm, closeSeamPop, ensureTl, openSeamPop, resetTlState, tlRuntime, tlTotal, undoStep } from "./tlActions";
+import { addBgm, closeSeamPop, ensureTl, insertClip, openSeamPop, removeClip, resetTlState, splitClip, tlRuntime, tlTotal, undoStep } from "./tlActions";
 import { tlAddSub, tlApplyZoomAnchor, tlBgmTouchReset, tlDragTrim, tlDrop, tlKeys, tlSetBgm, tlSetZoom, tlZoomPx } from "./tlInteract";
 import { tlHud } from "./tlLive";
+import * as M from "./tlModel";
 
-/* 视图侧动作：字幕新增、配乐编辑的撤销粒度、拖放落点、片段边缘拖动、快捷键、缩放锚点 */
+/* 视图侧动作：字幕新增、配乐编辑的撤销粒度、拖放落点、片段边缘拖动、快捷键、缩放锚点、片段分割 */
 const SB = {
   storyboard_id: "sb1",
   shots: [
@@ -153,6 +154,127 @@ describe("tlInteract", () => {
     expect(tlKeys(key("Escape"))).toBe(true);
     expect(store.get().tl.seamPop).toBeNull();
     closeSeamPop();
+  });
+
+  it("分割：Ctrl/⌘+B 在播放头处把片段剪成两段，两段入出点相接、片长不变，可撤销；离片段两端不足 0.3 秒不剪", () => {
+    tlHud.set({ seek: 3 });
+    expect(tlKeys(key("b", { ctrlKey: true }))).toBe(true);
+    let t = store.get().tl;
+    expect(t.order).toEqual([0, "0#1", 1]);
+    expect(t.trims[0]).toEqual({ in_sec: 0, out_sec: 3 });
+    expect(t.trims["0#1"]).toEqual({ in_sec: 3, out_sec: 5 });
+    expect(t.sel).toEqual({ type: "clip", idx: "0#1" }); // 选中后半段
+    expect(tlTotal()).toBe(13); // 剪断不改变片长
+    expect(t.undo).toHaveLength(1);
+    undoStep();
+    t = store.get().tl;
+    expect(t.order).toEqual([0, 1]);
+    expect(t.trims).toEqual({});
+    expect(t.sel).toBeNull();
+
+    // 已剪断的片段可以再剪：分段序号顺延
+    splitClip(); // 播放头仍在 3s
+    tlHud.set({ seek: 4 });
+    splitClip();
+    t = store.get().tl;
+    expect(t.order).toEqual([0, "0#1", "0#2", 1]);
+    expect(t.trims["0#1"]).toEqual({ in_sec: 3, out_sec: 4 });
+    expect(t.trims["0#2"]).toEqual({ in_sec: 4, out_sec: 5 });
+
+    // 离片段两端不足 0.3 秒：不剪，提示把播放头往中间移
+    tlHud.set({ seek: 4.2 });
+    expect(tlKeys(key("b", { metaKey: true }))).toBe(true);
+    expect(store.get().tl.order).toEqual([0, "0#1", "0#2", 1]);
+    expect(store.get().toasts[store.get().toasts.length - 1].text).toContain("不足 0.3 秒");
+  });
+
+  it("分割后缝位顺延：两段之间硬切，原片段后面的转场留给后半段；叠化重叠区里剪的是所选片段", () => {
+    store.set({ tl: { ...store.get().tl, seams: { 0: { transition: "xfade", fade_sec: 0.5, effect: "fade" } } } });
+    tlHud.set({ seek: 3 });
+    splitClip();
+    let t = store.get().tl;
+    expect(t.order).toEqual([0, "0#1", 1]);
+    expect(t.seams[0]).toBeUndefined();
+    expect(t.seams[1]).toEqual({ transition: "xfade", fade_sec: 0.5, effect: "fade" });
+    expect(tlTotal()).toBe(12.5);
+
+    // 播放头 4.7s 同时压着「0#1」（成片 3–5s）与镜 2（叠化后从 4.5s 起）：剪所选的那一段
+    tlHud.set({ seek: 4.7 });
+    store.set({ tl: { ...store.get().tl, sel: { type: "clip", idx: 1 } } });
+    splitClip();
+    expect(store.get().tl.order).toEqual([0, "0#1", 1]); // 镜 2 的开头只剩 0.2s：剪不了
+    store.set({ tl: { ...store.get().tl, sel: { type: "clip", idx: "0#1" } } });
+    splitClip();
+    t = store.get().tl;
+    expect(t.order).toEqual([0, "0#1", "0#2", 1]);
+    expect(t.trims["0#1"]).toEqual({ in_sec: 3, out_sec: 4.7 });
+    expect(t.trims["0#2"]).toEqual({ in_sec: 4.7, out_sec: 5 });
+    expect(t.seams[0]).toBeUndefined();
+    expect(t.seams[1]).toBeUndefined();
+    // 叠化仍在后半段与镜 2 之间；后半段只剩 0.3s，叠化按既有规则压到相邻片段较短者以内（0.25s）
+    expect(t.seams[2].transition).toBe("xfade");
+    expect(t.seams[2].fade_sec).toBeCloseTo(0.25, 5);
+  });
+
+  it("剪断不改变字幕位置：起点在剪断点及之后的字幕归后半段，压在剪断点上的留在前半段；合成载荷与计划恢复按分段往返", () => {
+    store.set({
+      tl: {
+        ...store.get().tl,
+        subSeq: 3,
+        subs: [
+          { id: 1, clip: 0, start: 0.5, end: 1.5, text: "前" },
+          { id: 2, clip: 0, start: 1.5, end: 2.5, text: "跨" },
+          { id: 3, clip: 0, start: 2, end: 3.5, text: "后" },
+        ],
+      },
+    });
+    tlHud.set({ seek: 2 });
+    splitClip();
+    const src = M.tlSrcOf(SB, ASSETS), t = store.get().tl;
+    expect(t.subs.map((s) => [s.clip, s.start, s.end])).toEqual([[0, 0.5, 1.5], [0, 1.5, 2.5], ["0#1", 0, 1.5]]);
+    const p = M.tlPayload(src, t);
+    expect(p.order).toEqual([0, "0#1", 1]);
+    expect(p.trims).toEqual([{ shot_idx: 0, in_sec: 0, out_sec: 2 }, { shot_idx: 0, piece: 1, in_sec: 2, out_sec: 5 }]);
+    expect(p.excluded).toEqual([]);
+    expect(p.subtitles).toEqual([
+      { start_sec: 0.5, end_sec: 1.5, text: "前" },
+      { start_sec: 1.5, end_sec: 2.5, text: "跨" },
+      { start_sec: 2, end_sec: 3.5, text: "后" },
+    ]);
+    // 计划落库后重开：从计划恢复出同样的分段与剪切，字幕位置不变
+    const res = M.ensureTlState(src, initialTl(), { storyboard_id: "sb1", content: p });
+    expect(res!.patch.order).toEqual([0, "0#1", 1]);
+    expect(res!.patch.trims).toEqual({ 0: { in_sec: 0, out_sec: 2 }, "0#1": { in_sec: 2, out_sec: 5 } });
+    expect((res!.patch.subs as any[]).map((s) => [s.clip, s.start, s.end])).toEqual([[0, 0.5, 1.5], [0, 1.5, 2.5], ["0#1", 0, 1.5]]);
+  });
+
+  it("素材片段同样可以剪断（载荷按 asset_id + piece 对应）；镜头只要有一段在轨上就不算移出", () => {
+    insertClip("a:v3");
+    tlHud.set({ seek: 15 }); // 素材片段排在片尾（成片 13–17s）
+    splitClip();
+    const src = M.tlSrcOf(SB, ASSETS);
+    let t = store.get().tl;
+    expect(t.order).toEqual([0, 1, "a:v3", "a:v3#1"]);
+    expect(t.trims["a:v3"]).toEqual({ in_sec: 0, out_sec: 2 });
+    expect(t.trims["a:v3#1"]).toEqual({ in_sec: 2, out_sec: 4 });
+    expect(M.tlAsset(src, "a:v3#1")!.id).toBe("v3");
+    expect(M.tlPayload(src, t).trims).toEqual([
+      { asset_id: "v3", in_sec: 0, out_sec: 2 },
+      { asset_id: "v3", piece: 1, in_sec: 2, out_sec: 4 },
+    ]);
+
+    // 镜头 1 剪成两段后移出前半段：镜头仍有一段在片里，不算移出；两段都移出才进 excluded
+    tlHud.set({ seek: 2 });
+    splitClip(); // 所选的「a:v3#1」不在播放头下：剪播放头所在的镜 1
+    removeClip(0);
+    t = store.get().tl;
+    let p = M.tlPayload(src, t);
+    expect(p.order).toEqual(["0#1", 1, "a:v3", "a:v3#1"]);
+    expect(p.excluded).toEqual([]);
+    removeClip("0#1");
+    p = M.tlPayload(src, store.get().tl);
+    expect(p.order).toEqual([1, "a:v3", "a:v3#1"]);
+    expect(p.excluded).toEqual([0]);
   });
 
   it("缩放以指针处的时间点为锚：缩放生效后该时间点滚回原视口位置", () => {

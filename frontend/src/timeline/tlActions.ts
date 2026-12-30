@@ -5,7 +5,7 @@ import { appConfirm } from "../confirm";
 import { assetById } from "../assetModel";
 import { initialTl, store } from "../state";
 import type { ClipKey, TlBgm, TlSeam, TlState } from "../state";
-import { shortId, toast } from "../util";
+import { fmtT, shortId, toast } from "../util";
 import { refreshWorkspace } from "../workspace";
 import { tlHud, tlLiveStop } from "./tlLive";
 import * as M from "./tlModel";
@@ -147,11 +147,13 @@ export function ensureTl(): void {
   const res = M.ensureTlState(src, t, s.editPlan);
   if (!res) return;
   let subs = res.patch.subs as TlState["subs"], removed = 0;
-  // 选片已更换的片段重置了剪切：把它的字幕收进片段内，再以收敛后的状态为基线
+  // 选片已更换/剪切失效的片段重置了剪切：把它的字幕收进片段内（镜头被剪成几段时逐段收），再以收敛后的状态为基线
   for (const i of res.shrunk) {
-    const r = M.clampSubs(src, res.patch.trims as TlState["trims"], subs, i);
-    subs = r.subs;
-    removed += r.removed;
+    for (const k of (res.patch.order as ClipKey[]).filter((x) => M.tlBase(x) === i)) {
+      const r = M.clampSubs(src, res.patch.trims as TlState["trims"], subs, k);
+      subs = r.subs;
+      removed += r.removed;
+    }
   }
   const next: TlState = {
     ...t,
@@ -222,6 +224,16 @@ export function tlPointerDrag(
 }
 
 /* ---------- 片段 ---------- */
+/* 缝位顺延：序号 ≥ from 的缝各后移一位（这个位置起插入了片段，其后的缝都跟着后移） */
+function shiftSeams(seams: Record<string, TlSeam>, from: number): Record<string, TlSeam> {
+  const out: Record<string, TlSeam> = {};
+  for (const k of Object.keys(seams)) {
+    if (+k < from) out[k] = seams[k];
+    else out[+k + 1] = seams[k];
+  }
+  return out;
+}
+
 /* 片段加入时间线：pos 缺省加到末尾。中间插入时其后各缝位顺延，被拆开的那条缝回到硬切 */
 export function insertClip(key: ClipKey, pos?: number): void {
   const t = store.get().tl;
@@ -229,16 +241,53 @@ export function insertClip(key: ClipKey, pos?: number): void {
   const at = Math.max(0, Math.min(pos ?? t.order.length, t.order.length));
   edit((c) => {
     pushUndo(c);
-    const seams: Record<string, TlSeam> = {};
-    for (const k of Object.keys(c.seams)) {
-      if (+k < at - 1) seams[k] = c.seams[k];
-      else if (+k >= at) seams[+k + 1] = c.seams[k];
-    }
+    const seams = shiftSeams(c.seams, at);
+    delete seams[at - 1]; // 被新片段拆开的那条缝回到硬切（新片段与后一片段之间的新缝位也不设转场）
     c.order.splice(at, 0, key);
     c.seams = seams;
     c.sel = { type: "clip", idx: key };
   });
   tlRuntime.scrollClip = key; // 新片段可能落在可视区外（已缩放或横向滚动过）：渲染后滚到可见
+}
+
+/* 在播放头处把片段从中间剪断：原片段保留前半（出点移到剪断点），后半成为紧随其后的新片段（同一素材的
+   下一段，见 tlSplitAt），此后两段可各自拖动、剪切、移除。剪哪一段见 tlSplitTarget；两段之间硬切，
+   原片段后面的转场留给后半段。字幕：起点在剪断点及之后的归后半段（相对新片段起点），
+   压在剪断点上的留在前半段、位置不变——剪断本身不改变画面与字幕的位置 */
+export function splitClip(): void {
+  const s = store.get(), t = s.tl, src = M.tlSrcOf(s.sb, s.assets);
+  const at = tlHud.get().seek || 0;
+  const key = M.tlSplitTarget(M.tlSpansOf(src, t.order, t.trims, t.seams), t.sel && t.sel.type === "clip" ? t.sel.idx : null, at);
+  if (key == null) {
+    toast("请先把播放头移到要剪断的片段上", "");
+    return;
+  }
+  const r = M.tlSplitAt(src, t, key, at);
+  if (!r) {
+    toast(`剪断点离「${M.tlClipName(src, key)}」的开头或结尾不足 ${M.TL_MIN_SPLIT} 秒，把播放头往片段中间移一移再剪`, "");
+    return;
+  }
+  const { cut, newKey } = r;
+  const tr = t.trims[key] || {};
+  const inS = tr.in_sec || 0, out = tr.out_sec ?? M.tlDur(src, key);
+  const off = +(cut - inS).toFixed(2); // 剪断点在片段内的时间 = 后半段的起点
+  const pos = t.order.indexOf(key);
+  edit((c) => {
+    pushUndo(c);
+    const trims = { ...c.trims };
+    trims[key] = { in_sec: inS, out_sec: cut };
+    trims[newKey] = { in_sec: cut, out_sec: out };
+    c.trims = trims;
+    c.seams = shiftSeams(c.seams, pos); // 两段之间的新缝位（pos）不设转场即硬切；原缝位 pos 及之后各后移一位
+    c.order.splice(pos + 1, 0, newKey);
+    c.subs = c.subs.map((x) =>
+      x.clip === key && x.start >= off - 1e-6
+        ? { ...x, clip: newKey, start: +(x.start - off).toFixed(2), end: +(x.end - off).toFixed(2) }
+        : x,
+    );
+    c.sel = { type: "clip", idx: newKey };
+  });
+  toast(`已在 ${fmtT(at)} 处剪断「${M.tlClipName(src, key)}」：片段分成两段，可分别拖动、剪切或移除`, "ok");
 }
 
 /* 移出时间线：转场按缝位保存，其后各缝位前移一位；字幕随片段一起移除 */

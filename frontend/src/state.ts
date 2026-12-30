@@ -5,7 +5,9 @@ export type ViewName = "story" | "script" | "assets" | "prompt" | "media" | "tim
 export const VIEWS: ViewName[] = ["story", "script", "assets", "prompt", "media", "timeline"];
 
 /* ---------- 剪辑工作态 ---------- */
-export type ClipKey = number | string; // 数字 = 镜头 idx（画面取该镜头的选片）；"a:<asset_id>" = 素材片段
+/* 片段键：数字 = 镜头 idx（画面取该镜头的选片）；"a:<asset_id>" = 素材片段；
+   "<基础键>#<序号>"（如 3#1、a:<asset_id>#2）= 片段在剪辑台被从中间剪断后的分段，各段取同一素材、入出点各自独立 */
+export type ClipKey = number | string;
 export interface TlTrim { in_sec?: number; out_sec?: number } // 片段入点/出点（素材时间，秒）
 export interface TlSub {
   id: number;

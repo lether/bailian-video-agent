@@ -12,7 +12,7 @@ from ..harness.spec import of as project_spec
 from ..media import ffmpeg
 from ..models import Asset, EditPlan, Shot, Storyboard, jload
 from . import registry
-from .pipeline import COLOR_PRESETS
+from .pipeline import COLOR_PRESETS, parse_clip_key
 
 
 async def compose_video(ctx, args):
@@ -34,35 +34,38 @@ async def compose_video(ctx, args):
     by_idx = {s.idx: s for s in shots}
     pc = jload(plan.content_json) if plan is not None else {}
     # 入片片段：int = 镜头 idx（画面取选片，可为子集——剪辑台移出的镜头不参与合成/合成闸门）；
-    # "a:<asset_id>" = 素材片段（上传/生成的任意视频，不绑定镜头）。无计划 = 全部镜头按分镜序
+    # "a:<asset_id>" = 素材片段（上传/生成的任意视频，不绑定镜头）。无计划 = 全部镜头按分镜序。
+    # 剪断出的分段（"<基础键>#<序号>"）与基础键取同一素材，入出点各自独立
     order = pc.get("order") or list(by_idx)
     if not order or len(set(order)) != len(order):
         return {"error": "order 不能为空，且片段不得重复"}
     clips, missing, picked = [], [], []
     for key in order:
-        if isinstance(key, str) and key.startswith("a:"):
-            a = ctx.db.get(Asset, key[2:])
+        parsed = parse_clip_key(key)
+        base = parsed[0] if parsed else None
+        if isinstance(base, str):
+            a = ctx.db.get(Asset, base[2:])
             if a is None or a.project_id != ctx.project.id or a.kind != "video":
-                return {"error": f"时间线里的素材片段已被删除或不属于本项目，请回到剪辑台移除它: {key[2:]}"}
+                return {"error": f"时间线里的素材片段已被删除或不属于本项目，请回到剪辑台移除它: {base[2:]}"}
             picked.append((key, None, a))
-        elif type(key) is int and key in by_idx:
-            s = by_idx[key]
+        elif base in by_idx:
+            s = by_idx[base]
             a = ctx.db.get(Asset, s.chosen_asset_id) if s.chosen_asset_id else None
             if a is None or a.kind != "video":
                 missing.append(s.idx)
                 continue
             picked.append((key, s, a))
         else:
-            return {"error": f"order 片段键非法（应为镜头 idx 或 a:<asset_id>）: {key}"}
+            return {"error": f"order 片段键非法（应为镜头 idx、a:<asset_id>，或它们的 #分段序号）: {key!r}"}
         clips.append(a.path)
     if missing:
-        return {"error": f"以下镜头尚无可用产物，请先生成: {missing}"}
+        return {"error": f"以下镜头尚无可用产物，请先生成: {sorted(set(missing))}"}
 
     # 合成闸门：只有被检查明确判为不合格（pass=false）的入片镜头不得混入成片（force 需用户确认豁免）。
     # 未检查的镜头不拦：审查发生在生成之前，产物由用户预览定夺，不强制生成后核查。预览是草稿展示不受闸。
-    # 素材片段是用户亲手放进时间线的素材，不属于任何镜头，不参与闸门
-    failed = [s.idx for _, s, _ in picked
-              if s is not None and jload(s.last_review_json, {}).get("pass") is False]
+    # 素材片段是用户亲手放进时间线的素材，不属于任何镜头，不参与闸门。同一镜头剪成几段时按镜头去重
+    failed = sorted({s.idx for _, s, _ in picked
+                     if s is not None and jload(s.last_review_json, {}).get("pass") is False})
     if failed and not ctx.confirm_override and not preview:
         if args.get("force"):
             raise ConfirmationRequired("review_override", {
@@ -95,9 +98,13 @@ async def compose_video(ctx, args):
     trims: dict = {}
     if plan is not None:
         # 剪辑计划执行：order 重排 / 逐缝转场 / 逐片段 trim / 统一调色 / J-cut + BGM / 字幕烧录
-        # trim 按片段键对齐：镜头片段带 shot_idx，素材片段带 asset_id（键为 a:<asset_id>）
-        trims = {(t["shot_idx"] if t.get("shot_idx") is not None else "a:" + str(t.get("asset_id"))): t
-                 for t in pc.get("trims", [])}
+        # trim 按片段键对齐：镜头片段带 shot_idx，素材片段带 asset_id（键为 a:<asset_id>）；
+        # 剪断出的分段另带 piece（分段序号），键为 <基础键>#<序号>
+        def _trim_key(t):
+            base = t["shot_idx"] if t.get("shot_idx") is not None else "a:" + str(t.get("asset_id"))
+            return f"{base}#{t['piece']}" if t.get("piece") is not None else base
+
+        trims = {_trim_key(t): t for t in pc.get("trims", [])}
         plan_clips = [{"path": a.path, "in_sec": trims.get(k, {}).get("in_sec", 0),
                        "out_sec": trims.get(k, {}).get("out_sec")} for k, _, a in picked]
         audio = pc.get("audio") or {}

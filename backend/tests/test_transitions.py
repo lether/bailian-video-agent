@@ -76,7 +76,7 @@ def test_storyboard_get_exposes_transitions(db, project):
 
 def test_script_transitions_inside_multi_beat_shot(db, project):
     """多镜条（一条分镜覆盖多个剧本镜头，连续镜头组织进同一次生成）：转场位置落在条内部时由这条视频自己完成转场，
-    不落剪辑缝；那一镜恰是条末（提示词师在写了叠化/黑场的镜之后断开成条）才落在这一条之后。"""
+    不落剪辑缝；那一镜恰是条末（转场恰好落在两条分镜之间）才落在这一条之后。"""
     beats = [{"scene": "A", "action": "a0"}, {"scene": "A", "action": "a1", "transition": "dissolve"},
              {"scene": "B", "action": "a2"}, {"scene": "B", "action": "a3", "transition": "fadeblack"},
              {"scene": "C", "action": "a4"}]

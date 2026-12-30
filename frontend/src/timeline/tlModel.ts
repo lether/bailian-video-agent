@@ -20,6 +20,8 @@ export interface TlSpan {
 
 export const TL_ZMIN = 4;
 export const TL_ZMAX = 400;
+/* 剪断后每一段至少这么长（秒）：与合成「片段不足 0.3 秒不合成」同一口径 */
+export const TL_MIN_SPLIT = 0.3;
 
 /* 当前事实源投影（无分镜时为空） */
 export const tlSrcOf = (sb: any, assets: any[]): TlSrc =>
@@ -28,12 +30,28 @@ export const tlSrcOf = (sb: any, assets: any[]): TlSrc =>
 export const tlShot = (shots: any[], idx: number): any | null => shots.find((s) => s.idx === idx) || null;
 
 /* 片段键：数字 = 镜头 idx（画面取该镜头的选片）；"a:<asset_id>" = 素材片段（素材库里的任意视频，
-   不绑定镜头）。两类片段在同一轨道上任意混排，片段数不受镜头数限制 */
+   不绑定镜头）。两类片段在同一轨道上任意混排，片段数不受镜头数限制。
+   片段在剪辑台被从中间剪断后，同一来源成为多段：各段的键为 "<基础键>#<序号>"（如 3#1、a:<asset_id>#2），
+   画面仍取同一素材，入出点各自独立（trims 各存一条） */
 export const tlFreeKey = (aid: string): string => "a:" + aid;
-export const tlFreeId = (key: ClipKey): string | null =>
-  typeof key === "string" && key.startsWith("a:") ? key.slice(2) : null;
-/* data-* 读回的片段键：素材片段保持字符串，镜头片段转回数字 */
-export const tlKeyOf = (v: string | number): ClipKey => (typeof v === "string" && v.startsWith("a:") ? v : +v);
+/* data-* 读回的片段键：素材片段与分段保持字符串，镜头片段转回数字 */
+export const tlKeyOf = (v: string | number): ClipKey => (typeof v === "string" && (v.startsWith("a:") || v.includes("#")) ? v : +v);
+/* 分段键 → [基础键, 分段序号]；未剪断的片段（不是分段键）返回 null */
+export const tlPieceOf = (key: ClipKey): [ClipKey, number] | null => {
+  if (typeof key !== "string") return null;
+  const i = key.lastIndexOf("#");
+  const n = i < 0 ? NaN : Number(key.slice(i + 1));
+  return n >= 1 && Number.isInteger(n) ? [tlKeyOf(key.slice(0, i)), n] : null;
+};
+/* 片段所属的基础键：未剪断的片段即自身；分段回到它来自的那个片段（镜头 idx / 素材片段） */
+export const tlBase = (key: ClipKey): ClipKey => {
+  const p = tlPieceOf(key);
+  return p ? p[0] : key;
+};
+export const tlFreeId = (key: ClipKey): string | null => {
+  const base = tlBase(key);
+  return typeof base === "string" && base.startsWith("a:") ? base.slice(2) : null;
+};
 
 export function tlAsset(src: TlSrc, key: ClipKey): any | null {
   const aid = tlFreeId(key);
@@ -41,14 +59,14 @@ export function tlAsset(src: TlSrc, key: ClipKey): any | null {
     const a = assetById(src.assets, aid);
     return a && a.kind === "video" ? a : null;
   }
-  const s = tlShot(src.shots, key as number);
+  const s = tlShot(src.shots, tlBase(key) as number);
   return s && s.chosen_asset_id ? assetById(src.assets, s.chosen_asset_id) : null;
 }
 
-/* 片段名：镜头片段「镜 03」；素材片段用素材描述（缺失时短 ID） */
+/* 片段名：镜头片段「镜 03」；素材片段用素材描述（缺失时短 ID）。剪断出的各段沿用原片段的名 */
 export function tlClipName(src: TlSrc, key: ClipKey): string {
   const aid = tlFreeId(key);
-  if (!aid) return `镜 ${String((key as number) + 1).padStart(2, "0")}`;
+  if (!aid) return `镜 ${String((tlBase(key) as number) + 1).padStart(2, "0")}`;
   const a = assetById(src.assets, aid);
   return (a && (a.description || shortId(a.id))) || "素材已删除";
 }
@@ -57,7 +75,7 @@ export function tlClipName(src: TlSrc, key: ClipKey): string {
 export function tlDur(src: TlSrc, key: ClipKey): number {
   const a = tlAsset(src, key);
   if (tlFreeId(key)) return (a && a.duration_sec) || 0;
-  const s = tlShot(src.shots, key as number);
+  const s = tlShot(src.shots, tlBase(key) as number);
   return (a && a.duration_sec) || (s && s.params.duration) || 0;
 }
 
@@ -119,6 +137,29 @@ export function tlSubAbs(spans: TlSpan[], sub: TlSub): { start: number; end: num
 export function tlClipAt(spans: TlSpan[], t: number): ClipKey | null {
   const sp = spans.find((x) => t < x.end) || spans[spans.length - 1];
   return sp ? sp.idx : null;
+}
+
+/* 在时间点 at 处剪断哪个片段：播放头在所选片段内就剪所选片段（叠化重叠区里播放头同时压着两个片段，
+   以所选为准），否则剪播放头所在的片段；时间线上没有片段时返回 null */
+export function tlSplitTarget(spans: TlSpan[], sel: ClipKey | null, at: number): ClipKey | null {
+  if (sel != null && spans.some((x) => x.idx === sel && at >= x.start && at < x.end)) return sel;
+  return tlClipAt(spans, at);
+}
+
+/* 在成片时间 at 处把片段 key 剪成两段：返回剪断点（素材时间）与后半段的键；剪不了返回 null
+   （播放头不在该片段内，或离片段开头/结尾不足 TL_MIN_SPLIT）。
+   前半段沿用原键、出点移到剪断点；后半段是紧随其后的新片段，键取该来源下尚未用过的最小分段序号 */
+export function tlSplitAt(src: TlSrc, t: TlState, key: ClipKey, at: number): { cut: number; newKey: string } | null {
+  const sp = tlSpansOf(src, t.order, t.trims, t.seams).find((x) => x.idx === key);
+  if (!sp || at < sp.start || at >= sp.end) return null;
+  const tr = t.trims[key] || {};
+  const inS = tr.in_sec || 0, outS = tr.out_sec ?? tlDur(src, key);
+  const cut = Math.round((inS + (at - sp.start)) * 100) / 100; // 成片时间 → 素材时间
+  if (cut - inS < TL_MIN_SPLIT - 1e-6 || outS - cut < TL_MIN_SPLIT - 1e-6) return null;
+  const base = String(tlBase(key));
+  let n = 1;
+  while (t.order.includes(`${base}#${n}`)) n++;
+  return { cut, newKey: `${base}#${n}` };
 }
 
 /* 时间线快照：撤销栈与「有新改动」判断的依据（不含播放/选中/缩放等瞬时状态） */
@@ -293,8 +334,8 @@ export function ensureTlState(src: TlSrc, t: TlState, editPlan: any | null): { p
   const sig = src.sbId + ":" + src.shots.map((s: any) => s.chosen_asset_id || "-").join(",");
   if (t.sig === sig) return null;
   const avail = tlAvail(src);
-  // 片段键仍有效：镜头片段有可用选片，素材片段的素材仍在库
-  const alive = (k: ClipKey) => (tlFreeId(k) ? !!tlAsset(src, k) : avail.includes(k as number));
+  // 片段键仍有效：镜头片段（含剪断出的分段）有可用选片，素材片段的素材仍在库
+  const alive = (k: ClipKey) => (tlFreeId(k) ? !!tlAsset(src, k) : avail.includes(tlBase(k) as number));
   const prev = t.sbId === src.sbId ? t : null;
   const plan = editPlan && editPlan.storyboard_id === src.sbId ? editPlan.content : null;
   const validTrim = (key: ClipKey, tr: any): TlTrim | null => {
@@ -314,11 +355,13 @@ export function ensureTlState(src: TlSrc, t: TlState, editPlan: any | null): { p
     // 选片已更换/剪切失效的片段：素材可能更短，重建后要把它的字幕收进片段内
     shrunk = avail.filter((i) => oldChosen[i] !== (tlShot(src.shots, i).chosen_asset_id || "-"));
     order = t.order.filter(alive);
-    for (const i of avail) if (!order.includes(i)) order.push(i);
+    // 新有视频的镜头加到末尾；它已有分段在轨上（原片段被移出）的不重复加
+    for (const i of avail) if (!order.some((k) => tlBase(k) === i)) order.push(i);
     for (const k of Object.keys(t.trims)) {
       const key = tlKeyOf(k);
+      const base = tlBase(key) as number;
       // 素材已更换的镜头片段：素材可能更短，剪切不保留（下面按 shrunk 收字幕）
-      if (!order.includes(key) || (!tlFreeId(key) && oldChosen[key as number] !== (tlShot(src.shots, key as number).chosen_asset_id || "-"))) continue;
+      if (!order.includes(key) || (!tlFreeId(key) && oldChosen[base] !== (tlShot(src.shots, base).chosen_asset_id || "-"))) continue;
       const c = validTrim(key, t.trims[k]);
       if (c) trims[k] = c;
       else shrunk.push(key);
@@ -329,7 +372,9 @@ export function ensureTlState(src: TlSrc, t: TlState, editPlan: any | null): { p
   } else if (plan && Array.isArray(plan.order)) {
     order = plan.order.map(tlKeyOf).filter(alive);
     for (const x of plan.trims || []) {
-      const key = x.shot_idx != null ? x.shot_idx : x.asset_id ? tlFreeKey(x.asset_id) : null;
+      const base: ClipKey | null = x.shot_idx != null ? x.shot_idx : x.asset_id ? tlFreeKey(x.asset_id) : null;
+      // 分段的剪切条目带分段序号 piece，对应到键 "<基础键>#<序号>"
+      const key = base === null ? null : x.piece ? `${base}#${x.piece}` : base;
       if (key === null || !order.includes(key)) continue;
       const c = validTrim(key, x);
       if (c) trims[key] = c;
@@ -385,12 +430,12 @@ export function tlPayload(src: TlSrc, t: TlState): any {
   const r2 = (x: number) => Math.round(x * 100) / 100;
   const trims: any[] = [];
   for (const key of t.order) {
-    const tr = t.trims[key], aid = tlFreeId(key);
+    const tr = t.trims[key], aid = tlFreeId(key), piece = tlPieceOf(key);
     if (tr && ((tr.in_sec || 0) > 0 || (tr.out_sec ?? Infinity) < tlDur(src, key) - 0.01)) {
-      // 镜头片段按 shot_idx 对齐，素材片段按 asset_id 对齐（与后端同一口径）
-      trims.push(aid
-        ? { asset_id: aid, in_sec: tr.in_sec || 0, out_sec: tr.out_sec }
-        : { shot_idx: key, in_sec: tr.in_sec || 0, out_sec: tr.out_sec });
+      // 镜头片段按 shot_idx 对齐，素材片段按 asset_id 对齐（与后端同一口径）；剪断出的分段另带分段序号 piece
+      const head: any = aid ? { asset_id: aid } : { shot_idx: tlBase(key) };
+      if (piece) head.piece = piece[1];
+      trims.push({ ...head, in_sec: tr.in_sec || 0, out_sec: tr.out_sec });
     }
   }
   const subtitles: any[] = [];
@@ -403,7 +448,8 @@ export function tlPayload(src: TlSrc, t: TlState): any {
   return {
     storyboard_id: src.sbId,
     order: t.order.slice(),
-    excluded: src.shots.map((s: any) => s.idx).filter((i: number) => !t.order.includes(i)),
+    // 移出成片的镜头：它的任何一段（含剪断出的分段）都不在轨上才算
+    excluded: src.shots.map((s: any) => s.idx).filter((i: number) => !t.order.some((k) => tlBase(k) === i)),
     trims,
     // 逐缝转场：按成片位置覆盖全部 n-1 条缝（未设置的即硬切）
     seams: t.order.slice(0, -1).map((_, i) => {

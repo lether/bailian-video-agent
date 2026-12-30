@@ -161,7 +161,8 @@ class QueueOrderIn(BaseModel):
 class UiEditPlanIn(BaseModel):
     storyboard_id: Optional[str] = None
     # 片段键：int = 镜头 idx（画面取选片）；"a:<asset_id>" = 素材片段（上传/生成的任意视频，不绑定镜头）。
-    # 两类片段可在同一轨道任意混排，片段数不受镜头数限制（轨道不再被镜头占满）
+    # 两类片段可在同一轨道任意混排，片段数不受镜头数限制（轨道不再被镜头占满）；
+    # 片段从中间剪断后同一来源分成多段，键为 "<镜头 idx>#<序号>" 或 "a:<asset_id>#<序号>"（trims 以 piece 对应）
     order: list[Union[int, str]]
     trims: list[dict] = []
     seams: list[dict] = []
@@ -1498,7 +1499,7 @@ def save_script_beats(script_id: str, body: ScriptBeatsIn):
         old = c.get("beats") or []
         if len(body.beats) != len(old):
             raise HTTPException(400, "镜头数不一致：内联编辑不增删镜头，增删请走对话 Agent")
-        from .tools.pipeline import mark_storyboards_stale, transition_of
+        from .tools.pipeline import beats_total, mark_storyboards_stale, transition_of
         merged = []
         for i, (ob, nb) in enumerate(zip(old, body.beats)):
             mb = dict(ob)
@@ -1513,7 +1514,7 @@ def save_script_beats(script_id: str, body: ScriptBeatsIn):
                 raise HTTPException(400, f"第 {i + 1} 镜画面与台词不能同时为空")
             merged.append(mb)
         c["beats"] = merged
-        c["total_duration_sec"] = sum(b.get("duration_sec", 0) for b in merged)
+        c["total_duration_sec"] = beats_total(merged)   # 镜头时长可带小数：总时长取两位小数，不带浮点误差
         c.pop("stale", None)
         s.content_json = jdump(c)
         s.status = "draft"
@@ -1793,7 +1794,7 @@ def get_ledger(pid: str):
 # ---------- 剪辑手动工作台（确定性白名单写，与 Agent 的 edit_plan_create/compose_video 等效） ----------
 @app.post("/api/projects/{pid}/edit-plan")
 async def save_ui_edit_plan(pid: str, body: UiEditPlanIn):
-    """保存剪辑计划：排序/剪切/逐缝转场/字幕/BGM，合成粗成品（白名单确定性写）。"""
+    """保存剪辑计划：排序/剪切/分割/逐缝转场/字幕/BGM，合成粗成品（白名单确定性写）。"""
     with session_scope() as db:
         if db.get(Project, pid) is None:
             raise HTTPException(404, "项目不存在")
@@ -1805,9 +1806,16 @@ async def save_ui_edit_plan(pid: str, body: UiEditPlanIn):
         idxs = [s.idx for s in shots]
         by_shot = {s.idx: s for s in shots}
 
+        from .tools.pipeline import parse_clip_key
+
         def _clip_asset(key):
             """片段键 → (镜头|None, 素材|None)：int = 镜头（画面取选片）；"a:<asset_id>" = 素材片段
-            （上传/生成的任意视频，不绑定镜头，归属本项目且为视频即可）。"""
+            （上传/生成的任意视频，不绑定镜头，归属本项目且为视频即可）。
+            剪断出的分段（"<基础键>#<序号>"）与它的基础键取同一素材，入出点见 trims 里对应 piece 的条目"""
+            parsed = parse_clip_key(key)
+            if parsed is None:
+                raise HTTPException(400, f"order 片段键非法: {key!r}（镜头 idx、a:<asset_id>，或它们的 #分段序号）")
+            key = parsed[0]
             if isinstance(key, str):
                 if not key.startswith("a:"):
                     raise HTTPException(400, f"order 片段键非法: {key}（镜头 idx 或 a:<asset_id>）")
@@ -1827,8 +1835,9 @@ async def save_ui_edit_plan(pid: str, body: UiEditPlanIn):
         if not order or len(set(order)) != len(order):
             raise HTTPException(400, "order 不能为空，且片段不得重复")
         picked = [_clip_asset(k) for k in order]            # 与 order 对齐：[(镜头, 素材)]
-        if not set(body.excluded) <= set(idxs) \
-                or set(body.excluded) & {k for k in order if isinstance(k, int)}:
+        # 剪断出的分段仍属于原镜头：镜头只要有一段在片里就不算移出
+        covered = {b for k in order for b in (parse_clip_key(k)[0],) if type(b) is int}
+        if not set(body.excluded) <= set(idxs) or set(body.excluded) & covered:
             raise HTTPException(400, "excluded 必须是未入片的镜头 idx，且不得与 order 重叠")
         missing = [s.idx for s, a in picked if s is not None and (a is None or a.kind != "video")]
         if missing:
@@ -1858,10 +1867,19 @@ async def save_ui_edit_plan(pid: str, body: UiEditPlanIn):
             raise HTTPException(400, f"片段读不到素材时长，请重新上传后再加入时间线: {nodur}")
 
         def _trim_key(t):
-            """trim 条目 → 片段键：镜头片段带 shot_idx，素材片段带 asset_id"""
+            """trim 条目 → 片段键：镜头片段带 shot_idx，素材片段带 asset_id；剪断出的分段另带 piece（分段序号）"""
             if t.get("shot_idx") is not None:
-                return t["shot_idx"]
-            return "a:" + t["asset_id"] if t.get("asset_id") else None
+                base = t["shot_idx"]
+            elif t.get("asset_id"):
+                base = "a:" + t["asset_id"]
+            else:
+                return None
+            piece = t.get("piece")
+            if piece is None:
+                return base
+            if type(piece) is not int or piece < 1:
+                raise HTTPException(400, f"trim 分段序号非法（piece 需为不小于 1 的整数）: {t}")
+            return f"{base}#{piece}"
 
         tb = {}
         for t in body.trims:

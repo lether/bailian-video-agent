@@ -22,7 +22,7 @@ C 是直达接力（story-writer 落库小说 → screenwriter 改编 → storyb
 | art_style_prefix | storyboard_create.style | 全局风格/光线/色调 |
 | character_index / CHAR_xxx | characters 逐字块 + asset_tag | 本名+外观，不用编号 |
 | shots[].shot_id / scene_id | idx + beat_idx + beat_idx_end | 镜号自动编号，覆盖的剧本镜头区间显式填 |
-| shots[].duration | shots[].duration | 2-45s 整数（一条 = 一次生成，条内各镜头时长之和，连续镜头尽量组织到 45 秒一条） |
+| shots[].duration | shots[].duration | 2-45s 整数（一条 = 一次生成，条内各镜头时长之和，各镜可带小数、零头并进末镜；连续镜头尽量组织到 45 秒一条） |
 | shots[].description_cn | shots[].prompt | 中文生成提示词（按 HappyWan 官方公式/四要素一次写成，落库即可生成） |
 | shots[].image_prompt / video_prompt | shots[].prompt（一次写成） | 分镜阶段直接写生成提示词，无单独优化阶段 |
 | shots[].characters | anchors 登记 + 按名字按需附带 + characters 注入 | 参考图 asset_id |

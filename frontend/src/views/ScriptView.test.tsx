@@ -59,6 +59,20 @@ describe("ScriptView", () => {
     expect(document.getElementById("btn-confirm-script")).toBeInTheDocument();
   });
 
+  it("镜头时长可带小数：标题行照原值显示，场次起止秒不带浮点误差", () => {
+    reset({ script: { script_id: "s1", status: "draft", content: { total_duration_sec: 10.2, beats: [
+      { duration_sec: 3.6, scene: "老屋客厅", action: "他推门进来", speaker: "", emotion: "", dialogue_or_narration: "", ambience: "", sfx: "" },
+      { duration_sec: 4.1, scene: "老屋客厅", action: "她回头", speaker: "", emotion: "", dialogue_or_narration: "", ambience: "", sfx: "" },
+      { duration_sec: 2.5, scene: "码头", action: "船离岸", speaker: "", emotion: "", dialogue_or_narration: "", ambience: "", sfx: "" },
+    ] } } });
+    scriptSync();
+    render(<ScriptView />);
+    expect(document.querySelector("#screenplay .script-beat .sp-title")).toHaveTextContent("镜头 1 — 3.6秒");
+    const metas = document.querySelectorAll("#screenplay .scene-meta");
+    expect(metas[0]).toHaveTextContent("场景 1 · 2 镜 · 0–7.7 秒");
+    expect(metas[1]).toHaveTextContent("场景 2 · 1 镜 · 7.7–10.2 秒");
+  });
+
   it("台本文本直接改：按分段回填字段并标记未保存，原文保留在输入框", async () => {
     reset({ script: { script_id: "s1", status: "draft", content: { beats: BEATS } } });
     scriptSync();

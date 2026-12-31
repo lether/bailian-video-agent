@@ -19,9 +19,10 @@ from sqlalchemy import select
 from .. import config
 from ..db import session_scope
 from ..harness import events
+from ..harness.refs import latest_versions, version_family, version_links
 from ..models import (
     ARCHIVED, CANCELLED, CONTENT_BLOCKED, DOWNLOADING, FAILED, POLLING, QUEUED,
-    SUBMITTING, TERMINAL, TIMEOUT, Asset, Ledger, Project, Shot, Task, jdump, jload,
+    SUBMITTING, TERMINAL, TIMEOUT, Asset, Ledger, Project, Shot, Storyboard, Task, jdump, jload,
 )
 from ..providers import generation
 from ..providers.errors import ProviderError
@@ -63,6 +64,39 @@ def settle_shot(db, t: Task):
     shot.status = "done" if shot.chosen_asset_id else "failed"
 
 
+def rebind_versions(db, project_id: str, old_ids, new_id: str):
+    """分镜绑定换版：全部分镜 anchors 与逐镜显式 refs 里指向旧版本的引用改为新版本。
+    角色设定图与全片色调卡本就按名字 / 入库先后取最新一版；场景锚点图、道具图与逐镜显式引用靠这里跟随换版。
+    旧实现锚点与显式 refs 不随版本继承：工作台重出一张图后，分镜仍绑着老照片，逐镜生成继续拿旧图当参考。"""
+    olds = {x for x in old_ids if x and x != new_id}
+    if not olds:
+        return
+    sbs = db.scalars(select(Storyboard).where(Storyboard.project_id == project_id)).all()
+    if not sbs:
+        return
+    for sb in sbs:
+        spec = jload(sb.spec_json, {})
+        anchors = [x for x in (spec.get("anchors") or [])]
+        if olds & set(anchors):
+            spec["anchors"] = list(dict.fromkeys(new_id if x in olds else x for x in anchors))
+            sb.spec_json = jdump(spec)
+    for sh in db.scalars(select(Shot).where(Shot.storyboard_id.in_([s.id for s in sbs]))).all():
+        refs = [x for x in jload(sh.refs_json, [])]
+        if olds & set(refs):
+            sh.refs_json = jdump(list(dict.fromkeys(new_id if x in olds else x for x in refs)))
+
+
+def rebind_stale_versions(db):
+    """启动补绑：换版接管绑定上线前归档的新版本没接管分镜绑定（分镜仍指着老照片），
+    按出图任务留存的换版关系，把各张图旧版本的绑定统一到最新一版。幂等，可随每次启动重复执行。"""
+    for pid in db.scalars(select(Task.project_id).where(Task.status == ARCHIVED).distinct()).all():
+        groups: dict[str, set[str]] = {}
+        for old, new in latest_versions(db, pid).items():
+            groups.setdefault(new, set()).add(old)
+        for new, olds in groups.items():
+            rebind_versions(db, pid, olds, new)
+
+
 class TaskEngine:
     def __init__(self, tick_interval: float = 2.0, submit_concurrency: int | None = None):
         self.tick_interval = tick_interval
@@ -81,6 +115,7 @@ class TaskEngine:
     async def start(self):
         with session_scope() as db:
             self.recover(db)
+            rebind_stale_versions(db)
         self._stop.clear()
         self._task = asyncio.create_task(self._loop(), name="bv-task-engine")
 
@@ -208,6 +243,8 @@ class TaskEngine:
             loop.schedule_auto_wake(sid, "[系统事件] 生成任务已终态：" + "；".join(items)
                                     + "。请继续推进：视频产物已归档，向用户交代预览即可——不要自动核查视频、"
                                       "不要自动重生成（用户看过预览后明确要求重做某镜时才生成）；"
+                                      "产物带自动技术检测硬性标记的镜头（快照 tech_flags：整条大部分是黑帧或冻结帧）"
+                                      "向用户如实提一句、由用户决定怎么处理；"
                                       "图像素材按产线阶段推进"
                                       "（全片色调卡归档后，派 asset-manager 续产角色设定图与场景锚点图）；"
                                       "失败按错误语义处理；"
@@ -321,8 +358,8 @@ class TaskEngine:
             return
         try:
             assets = []
-            # 素材工作台出的新版本：沿用被编辑素材的标签与角色名（角色卡身份、音色绑定不因换版而断）；
-            # 锚点是分镜里的显式绑定，不随版本继承（要用新版当锚点，需在分镜里重新登记）
+            # 素材工作台出的新版本：沿用被编辑素材的标签与角色名（「锚点」标记、角色卡身份不因换版而断），
+            # 并接管它在分镜里的绑定（见下方 rebind_versions）
             parent = db.get(Asset, params["parent_asset_id"]) if params.get("parent_asset_id") else None
             for url in urls:
                 a = await archive.archive_url(
@@ -337,7 +374,7 @@ class TaskEngine:
                              if params.get("tone_card") else {})},
                 )
                 if parent is not None:
-                    a.tags_json = jdump([x for x in jload(parent.tags_json, []) if x != "锚点"])
+                    a.tags_json = jdump(jload(parent.tags_json, []))
                     pm = jload(parent.meta_json, {})
                     if pm.get("character"):
                         am = jload(a.meta_json, {})
@@ -379,6 +416,11 @@ class TaskEngine:
                 shot.status = "done"
                 if not shot.chosen_asset_id:
                     shot.chosen_asset_id = assets[0].id
+        # 素材工作台换版：新版本接管同一张图各旧版本在分镜里的绑定（anchors 与逐镜显式 refs，含退回旧版重出的兄弟版本），
+        # 之后逐镜生成、提示词页引用列、Worker 快照拿到的都是新图；工作台一次只出一张
+        if parent is not None:
+            fam = version_family(version_links(db, t.project_id), parent.id)
+            rebind_versions(db, t.project_id, fam, assets[0].id)
         self._notify(db, t, extra={"asset_ids": [a.id for a in assets]})
 
     def _notify(self, db, t: Task, extra: dict | None = None):

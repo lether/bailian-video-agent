@@ -39,7 +39,9 @@ async def _sb(db, session, n=3, **kw):
     r = await registry.dispatch(db, session, _call("storyboard_create", {
         "shots": [{"prompt": f"镜{i}", "duration": 4, "resolution": "480P",
                    "beat_idx": i, "shot_size": "中", "camera": "固定",
-                   "seam_to_next": "cut"} for i in range(n)], **kw}))
+                   "seam_to_next": "cut",
+                   # 状态账本：两条以上分镜逐条必填（各镜地点不同，不触发账本跳变）
+                   "state": {"time": "白天", "location": f"场{i}"}} for i in range(n)], **kw}))
     assert "storyboard_id" in r, r
     await registry.dispatch(db, session, _call("storyboard_confirm", {"storyboard_id": r["storyboard_id"]}))
     return r
@@ -98,9 +100,13 @@ async def test_multi_character_voice_refs_in_one_entry(db, session, project):
             "镜头一｜0–4 秒：甲坐在画面左侧的方桌旁、朝向右侧的乙，把茶杯放到桌面后抬眼看向乙，开口：「灯亮着。」\n"
             "镜头二｜4–8 秒：硬切；乙仍立在画面右侧、朝向左侧的甲，微微点头后低声回应：「那就等她回来。」")
     only_a = "茶馆内，甲独自坐在画面左侧的方桌旁，抬眼看向右侧的木窗：「灯亮着。」"
+    st_both = {"time": "黄昏", "location": "茶馆", "light": "天光从右侧木窗斜入",
+               "characters": [{"name": "甲", "look": "青布长衫", "hold": "无"},
+                              {"name": "乙", "look": "灰色短打", "hold": "无"}]}
     r = await registry.dispatch(db, session, _call("storyboard_create", {"shots": [
-        {"prompt": both, "duration": 8, "beat_idx": 0, "beat_idx_end": 1},
-        {"prompt": only_a, "duration": 4, "beat_idx": 2}]}))
+        {"prompt": both, "duration": 8, "beat_idx": 0, "beat_idx_end": 1, "state": st_both},
+        {"prompt": only_a, "duration": 4, "beat_idx": 2,
+         "state": {**st_both, "characters": st_both["characters"][:1]}}]}))   # 乙离场：账本只记在场角色
     assert "warning" not in r, r                      # 两人名字都在正文：没有音色落空，也没有样本被挂进逐镜 audio_refs
     s_both, s_a = (db.get(Shot, s["shot_id"]) for s in r["shots"])
     line = "的说话音色参考 @音频{}，不使用原台词、音乐或其他声音。"
@@ -128,8 +134,9 @@ async def test_create_quality_gates(db, session, project):
     good = ("橘猫蹲在窗台，尾巴垂在窗沿；橘猫缓慢转头看向镜头，耳朵轻抖。"
             "中景固定机位，起幅拍窗台全貌，落幅停在橘猫的脸。只留窗外风声，无配乐。")
     r = await registry.dispatch(db, session, _call("storyboard_create", {
-        "shots": [{"prompt": good, "duration": 4, "beat_idx": i} for i in range(3)]}))
-    assert "storyboard_id" in r and "warning" not in r, r       # 覆盖全部 3 镜：无需续写
+        "shots": [{"prompt": good, "duration": 4, "beat_idx": i,
+                   "state": {"time": "午后", "location": "窗台"}} for i in range(3)]}))
+    assert "storyboard_id" in r and "warning" not in r, r       # 覆盖全部 3 镜、账本齐全：无需续写
     shot = db.get(Shot, r["shots"][0]["shot_id"])
     assert shot.prompt == good                                  # 提示词原样落库，无需再优化
     await registry.dispatch(db, session, _call("storyboard_confirm", {"storyboard_id": r["storyboard_id"]}))
@@ -159,12 +166,14 @@ async def test_append_to_continues_draft(db, session, project):
     await _script(db, session, bid)
     r = await registry.dispatch(db, session, _call("storyboard_create", {
         "total_duration": 12,
-        "shots": [{"prompt": f"镜{i}", "duration": 4, "resolution": "480P", "beat_idx": i} for i in range(2)]}))
+        "shots": [{"prompt": f"镜{i}", "duration": 4, "resolution": "480P", "beat_idx": i,
+                   "state": {"time": "白天", "location": "海边"}} for i in range(2)]}))
     sb_id = r["storyboard_id"]
     assert "尚未写完" in r["warning"] and f'append_to="{sb_id}"' in r["warning"]
     r2 = await registry.dispatch(db, session, _call("storyboard_create", {
         "append_to": sb_id, "total_duration": 12,
-        "shots": [{"prompt": "镜尾", "duration": 4, "resolution": "480P", "beat_idx": 2}]}))
+        "shots": [{"prompt": "镜尾", "duration": 4, "resolution": "480P", "beat_idx": 2,
+                   "state": {"time": "白天", "location": "海边"}}]}))
     assert r2["storyboard_id"] == sb_id and r2["version"] == 1          # 同一草稿版本
     assert [s["idx"] for s in r2["shots"]] == [0, 1, 2] and "warning" not in r2
     assert r2["est_total_cents"] > r["est_total_cents"]                 # 含此前批次整份重算
@@ -185,11 +194,13 @@ async def test_multi_beat_shot_organizes_generation(db, session, project):
     await _script(db, session, bid)                               # 3 个剧本镜头
     multi = ("雨夜的灯塔下，守望者立在礁石上。镜头一｜0–4 秒：中景固定机位，守望者抬头看向塔顶，只有海浪声；"
              "镜头二｜4–8 秒：硬切；近景缓推，塔灯扫过守望者的脸，塔灯转动的机械声随之掠过；无配乐。")
+    ledger = {"time": "雨夜", "location": "灯塔下的礁石", "light": "塔灯每隔几秒扫过一次",
+              "characters": [{"name": "守望者", "look": "黑色雨衣", "hold": "无"}]}
     r = await registry.dispatch(db, session, _call("storyboard_create", {"shots": [
-        {"prompt": multi, "duration": 8, "beat_idx": 0, "beat_idx_end": 1},
-        {"prompt": "守望者转身走回塔门", "duration": 4, "beat_idx": 2},
+        {"prompt": multi, "duration": 8, "beat_idx": 0, "beat_idx_end": 1, "state": ledger},
+        {"prompt": "守望者转身走回塔门", "duration": 4, "beat_idx": 2, "state": ledger},
     ]}))
-    assert "storyboard_id" in r and "warning" not in r, r          # 两条覆盖全部 3 镜：不用续写
+    assert "storyboard_id" in r and "warning" not in r, r          # 两条覆盖全部 3 镜、账本接得上：不用续写
     assert [s["beat_span"] for s in r["shots"]] == [[0, 1], [2, 2]]
     p = jload(db.get(Shot, r["shots"][0]["shot_id"]).params_json)
     assert (p["beat_idx"], p["beat_idx_end"], p["duration"]) == (0, 1, 8)
@@ -260,9 +271,11 @@ async def test_storyboard_update_anchors_and_binding_notes(db, session, project)
         "anchors": [sheet.id],
         "shots": [
             {"prompt": "窗台上的少年低声说：「爷爷。」", "duration": 4, "beat_idx": 0,
-             "refs": [extra.id], "audio_refs": [voice.id]},
+             "refs": [extra.id], "audio_refs": [voice.id],
+             "state": {"time": "傍晚", "location": "窗台", "characters": [{"name": "林拾", "look": "旧棉布衬衫"}]}},
             {"prompt": "废弃工厂里，林拾把搪瓷缸放回桌上，说：「爷爷。」", "duration": 8,
-             "beat_idx": 1, "beat_idx_end": 2},
+             "beat_idx": 1, "beat_idx_end": 2,
+             "state": {"time": "傍晚", "location": "废弃工厂", "characters": [{"name": "林拾", "look": "旧棉布衬衫"}]}},
         ]}))
     sb_id = r["storyboard_id"]
     assert r["anchors"] == [sheet.id]
@@ -305,6 +318,122 @@ async def test_storyboard_update_anchors_and_binding_notes(db, session, project)
     assert "场景锚点图未绑" not in ru3["warning"]
     uprops = registry.openai_schemas(["storyboard_update"])[0]["function"]["parameters"]["properties"]
     assert "anchors" in uprops
+
+
+async def test_state_ledger_stored_and_gap_fill_keeps_asset(db, session, project):
+    """状态账本（长视频连续性）：每条分镜附 state（时间与天气 / 地点 / 光线 / 出场角色的服装身体状态与持物 / 关键道具），
+    规范化后落 params_json，不进提示词正文；两条以上分镜漏填 → 系统检测报「状态账本缺失」；
+    storyboard_update 只传 state 时只补账本：已选产物与状态保留；改了提示词才作废产物，账本沿用不丢。"""
+    bid = await _brief(db, session)
+    await _script(db, session, bid)
+    clip = Asset(project_id=project.id, kind="video", source="generated", path="/tmp/clip.mp4")
+    db.add(clip)
+    db.flush()
+    state = {"time": "傍晚", "location": "海边", "light": "夕阳低角度从海面照来", "ambience": "海浪声",
+             "characters": [{"name": "少年", "look": "白衬衫", "hold": "空手", "position": "礁石上，面向大海", "emotion": "兴奋"}],
+             "props": [{"name": "纸飞机"}]}
+    # 账本规范化：道具写成字符串、角色写成 {名字: 描述} 也收成统一结构
+    from backend.tools import storyboard
+    norm = storyboard._norm_state({**state, "props": ["纸飞机"],
+                                   "characters": {"少年": "白衬衫", "": "没有名字的不收"}})
+    assert norm["props"] == [{"name": "纸飞机"}] and norm["characters"] == [{"name": "少年", "look": "白衬衫"}]
+    assert storyboard._norm_state({}) is None and storyboard._norm_state("傍晚") is None   # 空对象 / 字符串当没填
+    r = await registry.dispatch(db, session, _call("storyboard_create", {"shots": [
+        {"prompt": "海边，少年跑上礁石", "duration": 8, "beat_idx": 0, "beat_idx_end": 1, "state": state},
+        {"prompt": "海边，少年张开手，纸飞机飞向海面", "duration": 4, "beat_idx": 2},
+    ]}))
+    assert "storyboard_id" in r
+    assert "状态账本缺失：1 条分镜没有填 state（分镜 1）" in r["warning"] and "状态账本跳变" not in r["warning"]
+    s0 = db.get(Shot, r["shots"][0]["shot_id"])
+    p0 = jload(s0.params_json)
+    assert p0["state"]["characters"] == [{"name": "少年", "look": "白衬衫", "hold": "空手",
+                                          "position": "礁石上，面向大海", "emotion": "兴奋"}]
+    assert p0["state"]["props"] == [{"name": "纸飞机"}]
+    assert p0["state"]["light"] == "夕阳低角度从海面照来" and p0["duration"] == 8   # 账本与产线字段并列存放
+    assert "白衬衫" not in s0.prompt                                # 账本不进提示词正文
+    assert "state" not in jload(db.get(Shot, r["shots"][1]["shot_id"]).params_json)
+    # 只补 state：不算改动内容，已选产物与状态保留
+    s1 = db.get(Shot, r["shots"][1]["shot_id"])
+    s1.chosen_asset_id, s1.status = clip.id, "done"
+    db.flush()
+    moved = {"name": "纸飞机", "where": "海面上空", "status": "越飞越远"}
+    r2 = await registry.dispatch(db, session, _call("storyboard_update", {
+        "storyboard_id": r["storyboard_id"],
+        "shots": [{"idx": 1, "state": {**state, "props": [moved]}}]}))
+    assert "warning" not in r2, r2                              # 账本补齐且接得上（道具易手不是服装 / 持物跳变）
+    n1 = db.get(Shot, r2["shots"][1]["shot_id"])
+    assert n1.chosen_asset_id == clip.id and n1.status == "done"
+    assert jload(n1.params_json)["state"]["props"] == [moved]
+    # 只改产线记录（景别 / 接缝预设）同样不作废产物
+    n0 = db.get(Shot, r2["shots"][0]["shot_id"])
+    n0.chosen_asset_id, n0.status = clip.id, "done"
+    db.flush()
+    r2b = await registry.dispatch(db, session, _call("storyboard_update", {
+        "storyboard_id": r2["storyboard_id"],
+        "shots": [{"idx": 0, "shot_size": "近", "seam_to_next": "bridge"}]}))
+    m0 = db.get(Shot, r2b["shots"][0]["shot_id"])
+    assert m0.chosen_asset_id == clip.id and m0.status == "done"
+    assert jload(m0.params_json)["seam_to_next"] == "bridge" and "warning" not in r2b, r2b
+    # 改了提示词：产物作废待重生成，账本沿用
+    r3 = await registry.dispatch(db, session, _call("storyboard_update", {
+        "storyboard_id": r2b["storyboard_id"],
+        "shots": [{"idx": 1, "prompt": "海边，少年追着纸飞机跑下礁石"}]}))
+    n1 = db.get(Shot, r3["shots"][1]["shot_id"])
+    assert n1.status == "pending" and n1.chosen_asset_id is None
+    assert jload(n1.params_json)["state"]["props"] == [moved] and "warning" not in r3, r3
+
+
+async def test_coverage_order_dialogue_and_ledger_notes(db, session, project):
+    """剧情连贯的确定性检测（创建与改稿都按整份分镜重算，随自检修订轮下达）：
+    ① 剧本镜头覆盖：每个剧本镜头恰好落在一条分镜里——同一剧本镜头落进两条（区间重叠）、两条之间漏了剧本镜头都列出；
+    ② 台词逐字：分镜覆盖的剧本镜头里的台词须一字不差写进本条提示词且只写一遍，缺失 / 重复分别列出；
+    ③ 状态账本对账：同一角色的服装身体状态与持物、同一地点的时间与光线变了而后一条正文没写到新状态 → 报跳变，
+       写出了变化过程（淋湿、入夜）的不报。"""
+    bid = await _brief(db, session)
+    r = await registry.dispatch(db, session, _call("script_create", {
+        "brief_id": bid,
+        "beats": [{"idx": 0, "scene": "海边", "duration_sec": 4, "speaker": "少年", "dialogue_or_narration": "我回来了。"},
+                  {"idx": 1, "scene": "海边", "duration_sec": 4},
+                  {"idx": 2, "scene": "海边", "duration_sec": 4, "speaker": "少年", "dialogue_or_narration": "灯还亮着。"},
+                  {"idx": 3, "scene": "海边", "duration_sec": 4}],
+        "manifest": {"characters": ["少年"], "scenes": ["海边"], "props": []}}))
+    await registry.dispatch(db, session, _call("script_confirm", {"script_id": r["script_id"]}))
+    ledger = {"time": "傍晚", "location": "海边", "light": "夕阳低角度从海面照来",
+              "characters": [{"name": "少年", "look": "白衬衫", "hold": "空手"}]}
+    night = {**ledger, "time": "深夜", "light": "堤坝上路灯的冷白光",
+             "characters": [{"name": "少年", "look": "湿透的白衬衫", "hold": "空手"}]}
+    # ① 重叠 + ② 重复 + ③ 跳变：分镜 1 把剧本第 0 镜又覆盖了一遍、分镜 2 把同一句台词写了两遍；
+    #    分镜 2 的账本凭空变了（衣服湿透、入了夜、换了光源），正文没写变化过程
+    r = await registry.dispatch(db, session, _call("storyboard_create", {"shots": [
+        {"prompt": "少年跑上礁石，说：「我回来了。」", "duration": 4, "beat_idx": 0, "state": ledger},
+        {"prompt": "少年站在礁石上，说：「我回来了。」", "duration": 4, "beat_idx": 0, "beat_idx_end": 1, "state": ledger},
+        {"prompt": "少年望向灯塔：「灯还亮着。」风吹过，他又说：「灯还亮着。」", "duration": 8,
+         "beat_idx": 2, "beat_idx_end": 3, "state": night},
+    ]}))
+    warn = r["warning"]
+    assert "剧本镜头覆盖有误：1 处（分镜 1 的区间 [0, 1] 与分镜 0 的 [0, 0] 重叠（剧本第 0 镜 被重复覆盖））" in warn
+    assert "台词重复：1 处（分镜 2（「灯还亮着。」写了 2 遍））" in warn
+    assert "状态账本跳变：1 处（分镜 1→2（" in warn
+    for jump in ("「少年」服装与身体状态从「白衬衫」变为「湿透的白衬衫」",
+                 "时间与天气从「傍晚」变为「深夜」", "光线从「夕阳低角度从海面照来」变为「堤坝上路灯的冷白光」"):
+        assert jump in warn, jump
+    assert "台词缺失" not in warn and "状态账本缺失" not in warn and "尚未写完" not in warn
+    # 漏镜 + 台词缺失：分镜 1 从剧本第 3 镜接起（第 2 镜没有分镜）；分镜 0 覆盖的第 0 镜有台词，正文里没写
+    r = await registry.dispatch(db, session, _call("storyboard_create", {"shots": [
+        {"prompt": "少年跑上礁石，海风吹起他的衬衫", "duration": 8, "beat_idx": 0, "beat_idx_end": 1, "state": ledger},
+        {"prompt": "少年沿着堤坝走远", "duration": 4, "beat_idx": 3, "state": ledger},
+    ]}))
+    warn = r["warning"]
+    assert "剧本镜头覆盖有误：1 处（分镜 1 从剧本第 3 镜接起，分镜 0 止于第 1 镜（中间第 2 镜没有分镜））" in warn
+    assert "台词缺失或被改写：1 处（分镜 0（剧本第 0 镜「我回来了。」））" in warn
+    assert "状态账本" not in warn and "台词重复" not in warn
+    # 状态确有变化但后一条正文写出了过程（淋湿、入夜、路灯亮起）：不报跳变；覆盖、台词、账本都合规 → 没有系统检测
+    r = await registry.dispatch(db, session, _call("storyboard_create", {"shots": [
+        {"prompt": "少年跑上礁石，说：「我回来了。」", "duration": 8, "beat_idx": 0, "beat_idx_end": 1, "state": ledger},
+        {"prompt": "一阵浪打来，白衬衫湿透了；夜色渐深，到了深夜，堤坝上路灯亮起：「灯还亮着。」",
+         "duration": 8, "beat_idx": 2, "beat_idx_end": 3, "state": night},
+    ]}))
+    assert "warning" not in r, r
 
 
 async def test_unreferenced_design_refs_checked_after_completion(db, session, project):
@@ -577,6 +706,10 @@ async def test_prompt_endpoint_guards(db, session, project):
     assert client.post(f"/api/shots/{sid}/restore-draft").status_code in (404, 405)
     r = client.post(f"/api/shots/{sid}/prompt", json={"prompt": "橘猫从窗台跃上屋顶，尾巴轻扫，中景缓慢推近"})
     assert r.status_code == 200 and r.json()["changed"] is True and "optimized" not in r.json()
+    # 每条独立生成：界面直改写了跨条承接语/条间叠化同样 400，不落库
+    r = client.post(f"/api/shots/{sid}/prompt", json={"prompt": "0–4 秒：承接上一段的吆喝声，画面叠化。橘猫跃上屋顶。"})
+    assert r.status_code == 400 and "独立生成" in r.json()["detail"]
+    assert db.get(Shot, sid).prompt.startswith("橘猫从窗台跃上屋顶")
 
 
 async def test_story_update_tool(db, session, project):
@@ -769,8 +902,9 @@ async def test_asset_workbench_generate_rest(db, session, project):
 
 
 async def test_asset_workbench_version_archive(db, project, session, fake_provider, monkeypatch):
-    """工作台出的新版本归档：继承被编辑素材的标签与角色名（锚点不继承），素材列表透出 parent_asset_id；
-    终态只发进度事件，不唤醒 Agent 续跑产线（结果由工作台界面自己收口）。"""
+    """工作台出的新版本归档：继承被编辑素材的标签与角色名，并接管它在分镜里的绑定（anchors 与逐镜显式 refs
+    都换成新图，引用顺序不变）；素材列表透出 parent_asset_id；终态只发进度事件，不唤醒 Agent 续跑产线
+    （结果由工作台界面自己收口）。"""
     import time
     from fastapi.testclient import TestClient
     from backend.app import app
@@ -785,8 +919,17 @@ async def test_asset_workbench_version_archive(db, project, session, fake_provid
     parent = Asset(project_id=project.id, kind="image", source="generated", path="/nonexistent.png",
                    description="巷口的女人", tags_json=jdump(["角色", "锚点"]),
                    meta_json=jdump({"sheet": True, "character": "女人"}))
-    db.add(parent)
+    other = Asset(project_id=project.id, kind="image", source="generated", path="/nonexistent2.png",
+                  description="巷口的猫", tags_json=jdump(["道具", "锚点"]))
+    db.add_all([parent, other])
     db.flush()
+    sb = Storyboard(project_id=project.id, version=1, status="draft",
+                    spec_json=jdump({"anchors": [other.id, parent.id]}))
+    db.add(sb)
+    db.flush()
+    sh = Shot(storyboard_id=sb.id, idx=0, prompt="女人站在巷口", refs_json=jdump([parent.id]), status="pending")
+    db.add(sh)
+    db.commit()
     r = await generate_image(ToolContext(db=db, project=project, session=session), {
         "prompt": "巷口的女人，回头", "model": config.default_model("image"), "sheet": True,
         "parent_asset_id": parent.id, "origin": "workbench", "request_id": "w1", "description": "巷口的女人"})
@@ -801,14 +944,114 @@ async def test_asset_workbench_version_archive(db, project, session, fake_provid
             db.commit()
     assert t.status == "ARCHIVED"
     db.commit()
+    db.expire_all()
     new = db.get(Asset, t.result_asset_id)
-    assert jload(new.tags_json) == ["角色"]      # 锚点是分镜里的显式绑定，不随版本继承
+    assert jload(new.tags_json) == ["角色", "锚点"]     # 新版本接替旧版当锚点：「锚点」标记一并沿用
     assert jload(new.meta_json).get("character") == "女人" and jload(new.meta_json).get("sheet") is True
     assert new.description == "巷口的女人"
+    assert jload(db.get(Storyboard, sb.id).spec_json)["anchors"] == [other.id, new.id]   # 位置不变，只换版本
+    assert jload(db.get(Shot, sh.id).refs_json) == [new.id]
     rows = TestClient(app).get(f"/api/projects/{project.id}/assets").json()
     row = next(a for a in rows if a["id"] == new.id)
     assert row["parent_asset_id"] == parent.id and row["prompt"].startswith("巷口的女人，回头")
     assert woken == []                             # 工作台任务终态不唤醒 Agent
+
+
+async def test_asset_workbench_version_takes_over_scene_anchor(db, project, session, fake_provider):
+    """场景锚点图在工作台重出后：分镜 anchors 与逐镜显式 refs 都指向新图，按名字按需附带与提示词页引用列随之换图。
+    旧实现锚点不随版本继承：按需附带的候选只认 anchors 登记的那张，新版本没登记就一直拿老照片当参考。"""
+    import time
+    from fastapi.testclient import TestClient
+    from backend.app import app
+    from backend.engine.worker import TaskEngine
+    from backend.harness.refs import DesignRefs
+    from backend.models import Task
+    from backend.tools.generation import generate_image
+    from backend.tools.registry import ToolContext
+
+    old = Asset(project_id=project.id, kind="image", source="generated", path="/tmp/pier.png",
+                description="海边码头", tags_json=jdump(["场景", "锚点"]), created_at=100.0)
+    db.add(old)
+    db.flush()
+    sb = Storyboard(project_id=project.id, version=1, status="confirmed", spec_json=jdump({"anchors": [old.id]}))
+    db.add(sb)
+    db.flush()
+    db.add_all([Shot(storyboard_id=sb.id, idx=0, prompt="海边码头的清晨，海面有雾", refs_json=jdump([]), status="pending"),
+               Shot(storyboard_id=sb.id, idx=1, prompt="远景", refs_json=jdump([old.id]), status="pending")])
+    db.commit()
+    sh_auto, sh_explicit = db.scalars(select(Shot).where(Shot.storyboard_id == sb.id).order_by(Shot.idx)).all()
+    client = TestClient(app)
+    s0, s1 = client.get(f"/api/projects/{project.id}/storyboards").json()[0]["shots"]
+    assert s0["refs"] == [old.id] and s1["refs"] == [old.id]     # 换版前：按名字附带 / 显式引用都是旧图
+    r = await generate_image(ToolContext(db=db, project=project, session=session), {
+        "prompt": "海边码头，清晨，退潮后的湿沙与系船桩", "model": config.default_model("image"),
+        "parent_asset_id": old.id, "origin": "workbench", "request_id": "w2", "description": "海边码头"})
+    t = db.get(Task, r["task_id"])
+    engine = TaskEngine()
+    for _ in range(3):                            # 提交 → 轮询 → 下载归档
+        db.commit()
+        await engine.tick_once()
+        db.refresh(t)
+        if t.next_poll_at > time.time():
+            t.next_poll_at = 0
+            db.commit()
+    assert t.status == "ARCHIVED"
+    db.commit()
+    db.expire_all()
+    new = db.get(Asset, t.result_asset_id)
+    assert new.id != old.id and jload(new.tags_json) == ["场景", "锚点"]
+    assert jload(db.get(Storyboard, sb.id).spec_json)["anchors"] == [new.id]
+    assert jload(db.get(Shot, sh_explicit.id).refs_json) == [new.id]        # 逐镜显式引用同样换版
+    assert DesignRefs(db, project, [new.id]).auto_for("海边码头的清晨，海面有雾") == [new.id]
+    s0, s1 = client.get(f"/api/projects/{project.id}/storyboards").json()[0]["shots"]
+    assert s0["refs"] == [new.id] and s0["auto_refs"] == [new.id]   # 按名字附带的是新图
+    assert s1["refs"] == [new.id] and s1["auto_refs"] == []          # 显式引用已换版，不重复附带
+
+
+async def test_rebind_stale_versions_on_startup(db, project):
+    """启动补绑：换版接管上线前归档的新版本没接管分镜绑定（分镜仍指着老照片），按出图任务留存的换版关系
+    把同一张图各旧版本（多级换版 v1→v2→v3、退回 v1 重出的兄弟版本）统一到入库最新的一版；幂等。
+    提示词页「上次生成用到的参考图」里留存的旧版 ID 也对到最新一版，不再列出老照片。"""
+    from fastapi.testclient import TestClient
+    from backend.app import app
+    from backend.engine.worker import rebind_stale_versions
+    from backend.harness.refs import latest_versions, version_family, version_links
+
+    imgs = [Asset(id=f"pier-v{i}", project_id=project.id, kind="image", source="generated", path=f"/tmp/pier-v{i}.png",
+                 description="海边码头", tags_json=jdump(["场景", "锚点"]), created_at=float(i))
+            for i in range(1, 5)]
+    keep = Asset(project_id=project.id, kind="image", source="generated", path="/tmp/keep.png", description="街灯")
+    db.add_all(imgs + [keep])
+    db.flush()
+    sb = Storyboard(project_id=project.id, version=1, status="confirmed",
+                    spec_json=jdump({"anchors": ["pier-v1", keep.id]}))
+    db.add(sb)
+    db.flush()
+    sh = Shot(storyboard_id=sb.id, idx=0, prompt="海边码头", refs_json=jdump(["pier-v1", keep.id]), status="done")
+    db.add(sh)
+    db.flush()
+    # 上线前的数据：任务记着换版关系，分镜绑定没跟着换；v1→v2→v3 之后又退回 v1 重出 v4（入库最晚）
+    db.add_all([Task(project_id=project.id, idempotency_key=f"k-pier-{n}", model_id="m", kind="image", status="ARCHIVED",
+                     result_asset_id=new, created_at=float(i),
+                     params_json=jdump({"parent_asset_id": old, "origin": "workbench"}))
+                for i, (old, new, n) in enumerate([("pier-v1", "pier-v2", 1), ("pier-v2", "pier-v3", 2),
+                                                   ("pier-v1", "pier-v4", 3)])])
+    db.add(Task(project_id=project.id, idempotency_key="k-pier-shot", model_id="m", kind="video", status="ARCHIVED",
+                shot_id=sh.id, created_at=9.0, params_json=jdump({"refs": ["pier-v1", keep.id]})))
+    db.commit()
+    fam = {"pier-v1", "pier-v2", "pier-v3", "pier-v4"}
+    assert version_family(version_links(db, project.id), "pier-v2") == fam
+    assert latest_versions(db, project.id) == {"pier-v1": "pier-v4", "pier-v2": "pier-v4", "pier-v3": "pier-v4"}
+    rebind_stale_versions(db)
+    db.commit()
+    db.expire_all()
+    assert jload(db.get(Storyboard, sb.id).spec_json)["anchors"] == ["pier-v4", keep.id]
+    assert jload(db.get(Shot, sh.id).refs_json) == ["pier-v4", keep.id]
+    rebind_stale_versions(db)                      # 幂等：再跑一次不再改写
+    db.commit()
+    assert jload(db.get(Storyboard, sb.id).spec_json)["anchors"] == ["pier-v4", keep.id]
+    s0 = TestClient(app).get(f"/api/projects/{project.id}/storyboards").json()[0]["shots"][0]
+    assert s0["refs"] == ["pier-v4", keep.id]   # 上次生成留存的 v1 对到 v4，老照片不再出现
 
 
 async def test_asset_revise_proposal_only(db, project, monkeypatch):
@@ -1558,6 +1801,72 @@ async def test_concat_plan_bgm_end_integration(tmp_path):
     assert max(rms[0], rms[4], rms[5]) < 50, rms                      # 起点前/终点后静音
 
 
+async def test_tech_check_flags(tmp_path):
+    """自动技术检测（每条视频归档后、成片后各跑一次）：整条解码一遍，探测黑帧 / 冻结帧 / 静音 / 响度与真峰值。
+    只有整条大部分是黑帧或冻结帧算硬性失败（TECH_HARD_FLAGS，合成闸门拦）；无音轨只标记；正常片段无标记。"""
+    black = tmp_path / "black.mp4"
+    await ffmpeg.run("-f", "lavfi", "-i", "color=black:duration=2:size=640x480:rate=30",
+                     "-c:v", "libx264", "-preset", "ultrafast", "-g", "1", str(black))
+    t = await ffmpeg.tech_check(black)
+    assert {"black_total", "frozen_total"} <= set(t["flags"]) and t["has_audio"] is False
+    assert t["black_ratio"] > 0.9 and t["freeze_ratio"] > 0.9
+    assert [f for f in ffmpeg.TECH_HARD_FLAGS if f in t["flags"]] == list(ffmpeg.TECH_HARD_FLAGS)
+    frozen = tmp_path / "frozen.mp4"
+    await ffmpeg.run("-f", "lavfi", "-i", "color=gray:duration=2:size=320x240:rate=30",
+                     "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
+                     "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", "-shortest", str(frozen))
+    t = await ffmpeg.tech_check(frozen)
+    assert t["flags"] == ["frozen_total"] and t["has_audio"] is True
+    assert t["fps"] == 30 and t["lufs"] is not None and t["true_peak_db"] is not None
+    assert ffmpeg.tech_labels(t["flags"]) == ["整条大部分是冻结帧"]
+    normal = tmp_path / "normal.mp4"
+    await ffmpeg.run("-f", "lavfi", "-i", "testsrc=duration=2:size=320x240:rate=30",
+                     "-c:v", "libx264", "-preset", "ultrafast", str(normal))
+    t = await ffmpeg.tech_check(normal)
+    assert t["flags"] == ["no_audio"] and "no_audio" not in ffmpeg.TECH_HARD_FLAGS   # 无音轨只标记，不拦合成
+
+
+def test_parse_tech_thresholds():
+    """检测日志解析与判定阈值：开头黑帧但不足整条 60% 只标记 black_open；有音轨却几乎不出声（≥80%）标记 mostly_silent；
+    真峰值到 0 dB 标记 clipping；检测段在文件中途结束（日志没有 end）按总时长补齐，结尾冻结只标记；
+    响度与真峰值取 ebur128 汇总段（逐帧日志里的数值不作数）。"""
+    log = (
+        "Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'x.mp4':\n"
+        "  Duration: 00:00:10.00, start: 0.000000: bitrate: 1000 kb/s\n"
+        "  Stream #0:0[0x1](und): Video: h264, yuv420p, 320x240 [SAR 1:1 DAR 4:3], 30 fps\n"
+        "  Stream #0:1[0x2](und): Audio: aac, 44100 Hz, stereo\n"
+        "[blackdetect @ 0x0] black_start:0 black_end:0.5\n"
+        "[freezedetect @ 0x0] lavfi.freezedetect.freeze_start: 9\n"
+        "[silencedetect @ 0x0] silence_start: 1\n[silencedetect @ 0x0] silence_end: 9.5\n"
+        "[Parsed_ebur128_0 @ 0x0] t: 0.2 TARGET:-23 LUFS M: -90.7 S: -120.7 I: -70.0 LUFS LRA: 0.0 LU\n"
+        "    Peak: -0.3 dBFS\n"
+        "Summary:\n\n  Integrated loudness:\n    I:         -20.0 LUFS\n"
+        "  True peak:\n    Peak:       0.1 dBFS\n"
+    )
+    t = ffmpeg._parse_tech(log)
+    assert t["duration_sec"] == 10.0 and t["has_audio"] and t["fps"] == 30
+    assert t["black"] == [{"start": 0.0, "end": 0.5}] and t["freezes"] == [{"start": 9.0, "end": 10.0}]
+    assert t["silences"] == [{"start": 1.0, "end": 9.5}] and t["silence_ratio"] == 0.85
+    assert t["lufs"] == -20.0 and t["true_peak_db"] == 0.1     # 取汇总段
+    assert set(t["flags"]) == {"black_open", "frozen_close", "mostly_silent", "clipping"}
+    assert not set(t["flags"]) & set(ffmpeg.TECH_HARD_FLAGS)   # 都是只标记类：不拦合成
+
+
+async def test_archive_runs_tech_check(db, project, tmp_path):
+    """每条视频归档后自动跑一次技术检测：结论写进素材 meta.tech（合成闸门经快照 tech_flags 读它）。"""
+    from pathlib import Path
+
+    from backend.engine import archive
+
+    src = tmp_path / "gen.mp4"
+    await ffmpeg.run("-f", "lavfi", "-i", "color=black:duration=2:size=640x480:rate=30",
+                     "-c:v", "libx264", "-preset", "ultrafast", "-g", "1", str(src))
+    a = await archive.archive_url(db, project.id, Path(src).as_uri(), "video")
+    meta = jload(a.meta_json)
+    assert meta["tech"]["duration_sec"] == pytest.approx(2.0, abs=0.1) and "black_total" in meta["tech"]["flags"]
+    assert meta["origin_url"].endswith("gen.mp4")
+
+
 @pytest.mark.parametrize("opts", [
     {"start": 1.0, "end": 4.0, "loop": True},     # 配乐块有终点
     {"start": 1.0, "out": 3.0, "loop": False},    # 素材出点早于片尾
@@ -1755,6 +2064,42 @@ async def test_storyboard_instruction_guard(db, session):
         "storyboard_id": r["storyboard_id"],
         "shots": [{"idx": 0, "prompt": "请生成一段视频3s：猫走路"}]}))
     assert "画面描述" in r2["error"]
+
+
+async def test_storyboard_independent_entry_guard(db, session):
+    """每条分镜是独立生成的一段视频（模型看不到上一条）：开头的跨条承接语（「承接上一段渐近的吆喝声」）与条间叠化
+    （开头/结尾的「画面叠化」）被工具拦下并说明怎么改；条内第二段起的「接上一镜…」、换镜处的叠化、否定式、
+    「驶上一段碎石路」这类无关写法与片尾淡出不误伤。用户现场：两条独立生成的分镜，后一条却写「承接上一段渐进的吆喝声，
+    画面叠化」——模型无从承接、开头也没有画面可以叠化。"""
+    market = "集市巷口，白雾里透着晨光，{画外传来渐近的吆喝声}。摊主站在摊台后侧，弯腰抱起一筐橘子，搬上摊台摆稳。中景固定机位。"
+    create = lambda prompt: registry.dispatch(db, session, _call("storyboard_create", {"shots": [{"prompt": prompt}]}))
+    # 跨条承接语：多镜条、单镜条、旧版「镜头一｜」写法的开头都拦
+    for prompt in (f"0–6 秒：承接上一段渐近的吆喝声，画面叠化。摊主把一筐橘子搬上摊台。",
+                   "承接上一条的吆喝声里，摊主搬起一筐橘子。",
+                   "镜头一｜0–4 秒：接上一条挥臂的动作，他收拳护住下巴。",
+                   f"集市短片概要。\n摊主外观参考@图1。\n0–6 秒：{market}\n6–10 秒：沿用上一条的机位，他擦了擦手。"):
+        r = await create(prompt)
+        assert "承接上一条" in r["error"] and "独立生成" in r["error"] and "起始状态" in r["error"], prompt
+    # 开头叠化：开头没有上一条的画面可以叠化
+    r = await create(f"0–6 秒：画面叠化进入集市。{market}")
+    assert "条间转场" in r["error"] and "剪辑" in r["error"]
+    # 结尾叠化：两条之间的转场由剪辑在接缝上完成
+    r = await create(f"0–6 秒：{market}画面叠化。{{集市嘈杂的人声}}。")
+    assert "结尾写了转场" in r["error"]
+    # 合法写法照常落库：每条写自己的起始状态与此刻听到的声音；条内第二段起可以接上一镜、可以叠化；片尾淡出照写
+    for prompt in (f"0–6 秒：{market}",
+                   f"集市短片概要。\n摊主外观参考@图1，只取外观。\n0–6 秒：{market}\n6–12 秒：叠化。接上一镜搬筐的动作，"
+                   "他直起身（承接上一段倒奶后的八分满），拍拍手上的灰。近景固定机位。",
+                   "0–6 秒：黑场中雨声先入，从黑场淡入。集市全景，摊主招手。",
+                   "0–6 秒：硬切，不做叠化。他驶上一段碎石路，走上前一段台阶，画面淡出至黑。",
+                   "0–4 秒：他抬头望向街口，停住。\n4–6 秒：叠化。他抬头。"):
+        r = await create(prompt)
+        assert "storyboard_id" in r, (prompt, r)
+    # 改稿同口径
+    r = await registry.dispatch(db, session, _call("storyboard_create", {"shots": [{"prompt": f"0–6 秒：{market}"}]}))
+    r2 = await registry.dispatch(db, session, _call("storyboard_update", {
+        "storyboard_id": r["storyboard_id"], "shots": [{"idx": 0, "prompt": "0–6 秒：延续上一条的吆喝声，摊主搬筐。"}]}))
+    assert "承接上一条" in r2["error"] and "独立生成" in r2["error"]
 
 
 # ---- 剧本扩写 / synopsis 直达 / 时长同步 ----
@@ -2243,9 +2588,10 @@ def test_advanced_formula_reference_contract():
 
 
 def test_storyboard_generation_organization_contract():
-    """组织生成口径多层一致（用户裁定）：HappyWan 一次生成可连续参考多个场景并多次切镜，提示词师尽量把连续的剧本镜头
-    组织到单次上限（45 秒）一条——写进工具描述 / 提示词师提示词 / 自检轮 / Supervisor 口径 / Skill 与模板；
-    工具 schema 提供 beat_idx_end 与 remove；旧口径「一镜剧本对应一镜分镜」「产线单镜 2–30s」退役。
+    """组织生成口径多层一致（用户裁定）：HappyWan 一次生成可连续参考多个场景并多次切镜，连续的剧本镜头按 setup 并条
+    （同一地点、同一时间段的光线、机位在轴线同一侧、同一组人物；45 秒是上限不是目标，同一 setup 内一般 10–25 秒；
+    正反打 / 换场 / 换时间天气各成一条）——写进工具描述 / 提示词师提示词 / 自检轮 / Supervisor 口径 / Skill 与模板；
+    每条附状态账本（state）；工具 schema 提供 beat_idx_end、state 与 remove；旧口径「一镜剧本对应一镜分镜」「产线单镜 2–30s」退役。
     音色：提示词师不逐镜挂音频，由系统把「音色参考」句写进提示词（提示词师提示词 / Skill / Supervisor 口径同口径）。"""
     from backend.harness import context, skills, workers
     registry._ensure_loaded()
@@ -2261,6 +2607,17 @@ def test_storyboard_generation_organization_contract():
         assert "2–30" not in text and "2-30" not in text
     assert "一条分镜" in skill and "一条 = 一次 HappyWan 生成" in skill   # 一条 = 一次生成，连续镜头组织到 45 秒一条
     assert "一镜剧本对应一镜分镜" not in skill
+    # 并镜按 setup、状态账本：工具描述 / 提示词师 / 自检轮 / Supervisor / 主 Skill 同口径
+    for text in (registry._TOOLS["storyboard_create"]["description"],
+                 workers.WORKERS["storyboarder"]["system"], workers.STORYBOARD_CRITIQUE_PROMPT,
+                 context.SYSTEM_PROMPT, skill):
+        assert "setup" in text and "10–25" in text and "state" in text, text[:60]
+    for text in (context.SYSTEM_PROMPT, skill, skills.load("review-craft")):
+        assert "45 秒是上限不是目标" in text
+    assert "正反打" in skill and "状态账本" in skill and "状态账本" in skills.load("review-craft")
+    assert "尽量接近 45" not in skill and "尽量接近 45" not in workers.WORKERS["storyboarder"]["system"]
+    sprops = registry.openai_schemas(["storyboard_create"])[0]["function"]["parameters"]["properties"]["shots"]["items"]["properties"]
+    assert "state" in sprops and "状态账本" in sprops["state"]["description"]
     for text in (workers.WORKERS["storyboarder"]["system"], skill, context.SYSTEM_PROMPT):
         assert "音色参考" in text
     props = registry.openai_schemas(["storyboard_create"])[0]["function"]["parameters"]["properties"]["shots"]["items"]["properties"]
@@ -2638,8 +2995,9 @@ def test_storyboarder_prompt_chain_contract():
     role_prompt = spec["system"]
     skill = skills.load("happywan-script-translator")
     limit = str(config.max_video_duration())
-    rule = "只有要单独重做、单独换参考或首尾帧咬合"
-    # 组织生成细则的唯一出处是主 Skill「第二段：组条」（自检清单引用一次）
+    rule = "机位在轴线同一侧"
+    # 并镜细则（按 setup 并条：同一地点、同一时间段的光线、机位同侧、同一组人物才并成一条）的唯一出处是主 Skill
+    # 「第二段：组条」（自检清单引用一次）；角色提示词只留「按 setup 组条」的口径
     assert rule not in role_prompt
     assert skill.count(rule) == 1 and "beat_idx_end" in skill
     # 角色提示词只留口径：组织生成、时间戳成段与细则指向各一句
@@ -2720,6 +3078,32 @@ def test_script_transitions_do_not_force_storyboard_breaks():
         for stale in ("在那一镜之后断开", "断开成条", "剪辑会在那一镜之后落实", "提示词师在这一镜之后断开"):
             assert stale not in text, (name, stale)
     assert "不必断开成条" in docs["分镜师提示词"]
+
+
+def test_independent_entry_contract():
+    """「每条分镜是独立生成的视频」各层同口径（用户裁定：两条是两个视频，后一条无从「承接上一段」）：
+    提示词师提示词、自检修订轮、主 Skill、分镜模板、接缝参考、审查清单与工具说明都写明——每条开头写自己的起始状态，
+    不写跨条承接语；落在两条之间的转场交剪辑、两条的提示词都不写。接缝参考里旧的「显式承接前一条」做法退役。"""
+    from backend.harness import skills, workers
+
+    registry._ensure_loaded()
+    docs = {
+        "分镜师提示词": workers.WORKERS["storyboarder"]["system"],
+        "自检修订轮": workers.STORYBOARD_CRITIQUE_PROMPT,
+        "主 Skill": skills.load("happywan-script-translator"),
+        "分镜模板": skills.load("happywan-script-translator", ref="templates/storyboard-template.md"),
+        "接缝参考": skills.load("happywan-script-translator", ref="references/seam-craft.md"),
+        "审查清单": skills.load("review-craft"),
+        "分镜工具说明": registry._TOOLS["storyboard_create"]["description"],
+    }
+    for name, text in docs.items():
+        assert "承接上一条" in text, name                 # 点名要删掉的那类话
+        assert "独立生成" in text, name                     # 为什么不能承接
+        assert "剪辑" in text or "没有写进提示词" in text, name  # 条间转场由谁完成、不写进哪条
+        assert "条首" not in text, name
+    seam = docs["接缝参考"]
+    for stale in ("后一条第一句显式承接", "用承接动词开头", "后一条第一句写「承接"):
+        assert stale not in seam, stale
 
 
 async def test_script_beat_duration_allows_decimals(db, session):

@@ -929,7 +929,8 @@ async def test_selfcheck_relayed_with_handoff(db, project, session, monkeypatch)
     """自检结论随交接带出：结论取自交接摘要里的「自检结论：」行，是否修订、修订后系统检测是否清零从 messages 推导；
     dispatch_worker 的返回与 worker_done 事件都带 selfcheck（前端轨迹行、Supervisor 如实转达）；
     没走过自检修订轮的交接不带。五步自检完整走一遍：首批落库后系统检测（分批未写完 + 场景锚点图漏绑）
-    随自检修订轮下达，续写补齐、用 anchors 补绑后清零；自检只注入一轮，续写与改稿结果不再触发。"""
+    随自检修订轮下达，续写补齐后续写结果又报首批漏填的状态账本，用 storyboard_update 补绑 anchors、
+    只给该镜补 state 后清零；自检只注入一轮，续写与改稿结果不再触发。"""
     def _call(name, args, cid):
         return {"id": cid, "name": name, "arguments": json.dumps(args, ensure_ascii=False)}
 
@@ -962,12 +963,15 @@ async def test_selfcheck_relayed_with_handoff(db, project, session, monkeypatch)
                     "append_to": sbid, "shots": [{
                         "prompt": "少年立在礁石上。镜头一｜0–4 秒：中景固定机位，少年望向海面，只有海浪声；"
                                   "镜头二｜4–8 秒：硬切；海鸟掠过，少年仍立在礁石上。只有海浪声。",
-                        "duration": 8, "beat_idx": 1, "beat_idx_end": 2}]})}]}
-        if state["n"] == 3:      # 续写结果的系统检测只剩「场景锚点图未绑」：用 anchors 整体重设补绑
+                        "duration": 8, "beat_idx": 1, "beat_idx_end": 2,
+                        "state": {"time": "白天", "location": "礁石", "light": "阴天散射光",
+                                  "characters": [{"name": "少年", "look": "白衬衫"}]}}]})}]}
+        if state["n"] == 3:      # 续写结果的系统检测剩「场景锚点图未绑」与首批漏填的账本：补绑 anchors，只给 idx 0 补 state
             sbid = json.loads([m for m in messages if m["role"] == "tool"][-1]["content"])["storyboard_id"]
             return {"text": "", "usage": {}, "tool_calls": [
                 {"id": "c3", "name": "storyboard_update", "arguments": json.dumps({
-                    "storyboard_id": sbid, "anchors": [scene.id]})}]}
+                    "storyboard_id": sbid, "anchors": [scene.id],
+                    "shots": [{"idx": 0, "state": {"time": "白天", "location": "海边"}}]})}]}
         return {"text": "分镜提示词完成，交接。\n自检结论：A/B/C/D/E 共 24 项，通过 22 项；已修订 续写 2 镜、补绑场景锚点图；遗留：无",
                 "tool_calls": [], "usage": {}}
 
@@ -977,6 +981,7 @@ async def test_selfcheck_relayed_with_handoff(db, project, session, monkeypatch)
     assert seen_last_user[2].startswith("[自检修订轮]") and seen_last_user[3].startswith("[自检修订轮]")   # 自检只注入一轮
     assert [a["tool"] for a in r["artifacts"]] == ["storyboard_create", "storyboard_create", "storyboard_update"]
     assert "场景锚点图未绑" in r["artifacts"][1]["warning"] and "尚未写完" not in r["artifacts"][1]["warning"]
+    assert "状态账本缺失：1 条分镜没有填 state（分镜 0）" in r["artifacts"][1]["warning"]   # 首批漏填的账本：续写后才对得出账
     assert r["artifacts"][2]["anchors"] == [scene.id]
     # 补登后场景图按需附带：只有正文写到「海边」的那一镜带上，另一镜（礁石 / 海面，没写「海边」）不引用
     assert [s["refs"] for s in r["artifacts"][2]["shots"]] == [[scene.id], []]
@@ -1105,22 +1110,94 @@ def test_snapshot_prologue_mirrors_ui(db, project):
 
 
 def test_reviewer_separation():
-    """生成/审查分离：审查官只做生成前审查（素材/提示词/可否生成），无创作工具、无生成触发；
-    生成督导/剪辑师不裁决；审查不触发生成（提示词契约）。"""
+    """生成/审查分离：审查官只做审查（闸口文稿 / 生成前素材与提示词 / 用户明确要求时的生成后检查），无创作工具、无生成触发；
+    生成后检查按需解封——审查官持有 review_video 与 review_continuity，但只在用户明确要求检查时调用，结论只呈报用户，
+    不据此重生成；选片（select_shot_asset）归 Supervisor；生成督导/剪辑师不裁决；审查不触发生成（提示词契约）。"""
+    from backend.harness import skills
+
     rv = workers.WORKERS["reviewer"]
-    assert {"review_report", "review_asset"} <= set(rv["tools"])
-    # 生成后的产物由用户预览定夺：审查官不持有视频核查与选片裁决工具
-    assert not {"review_video", "review_continuity", "select_shot_asset"} & set(rv["tools"])
+    assert {"review_report", "review_asset", "review_video", "review_continuity"} <= set(rv["tools"])
+    assert "select_shot_asset" not in rv["tools"]             # 选片裁决归 Supervisor：审查官只出结论
     assert not {"brief_create", "story_update", "script_create", "script_update",
                 "storyboard_create", "storyboard_update", "generate_video", "generate_image",
                 "edit_plan_create", "compose_video"} & set(rv["tools"])
     assert "审查不触发生成" in rv["system"] and "生成前审查" in rv["system"]
+    assert "生成后检查（只在用户明确要求检查时做）" in rv["system"]   # 生成后不自动核查
     assert "review-craft" in rv["skills"]
+    craft = skills.load("review-craft")
+    assert "生成后检查量规（仅在用户明确要求时做" in craft and "不触发生成" in craft
     assert "select_shot_asset" in workers.SUPERVISOR_TOOLS
     for role in ("gen-supervisor", "editor"):
         assert not {"review_video", "review_continuity", "select_shot_asset",
                     "review_report", "review_asset"} & set(workers.WORKERS[role]["tools"])
         assert "用户预览定夺" in workers.WORKERS[role]["system"]
+
+
+def test_snapshot_carries_tech_flags(db, project):
+    """快照的每条分镜带所选产物的技术检测标记（tech_flags）：归档时探测的结论随快照进 Worker 上下文；
+    没检测过的产物与未生成的镜头是空列表。"""
+    sb = Storyboard(project_id=project.id, version=1, status="confirmed")
+    db.add(sb)
+    db.flush()
+    db.add_all([Asset(id="bad", project_id=project.id, kind="video", source="generated", path="/tmp/bad.mp4",
+                      meta_json=jdump({"tech": {"flags": ["no_audio", "black_total"]}})),
+                Asset(id="old", project_id=project.id, kind="video", source="generated", path="/tmp/old.mp4")])
+    db.add_all([Shot(storyboard_id=sb.id, idx=0, prompt="x", chosen_asset_id="bad", status="done"),
+                Shot(storyboard_id=sb.id, idx=1, prompt="y", chosen_asset_id="old", status="done"),
+                Shot(storyboard_id=sb.id, idx=2, prompt="z")])
+    db.flush()
+    snap = workers.snapshot(db, project)
+    assert [s["tech_flags"] for s in snap["storyboard"]["shots"]] == [["no_audio", "black_total"], [], []]
+
+
+def test_reviewer_step_budget_scales_with_assets(db, project):
+    """审查官步数预算随待审素材数动态加步：设定图（角色/场景/道具/色调卡）+音频样本各计一步，
+    非设定图（生成候选帧）与视频产物不计；固定 14 步会在看完素材前耗尽（用户报「老是步数不够」）。"""
+    base = workers.WORKERS["reviewer"]["max_steps"]
+    # 13 份待审素材：1 色调卡 + 3 角色设定图 + 4 场景锚点图 + 2 道具图 + 3 音频样本
+    db.add(Asset(project_id=project.id, kind="image", source="generated", path="/tmp/tone.png",
+                 meta_json=jdump({"tone_card": True, "tone_note": "暖黄"})))
+    for i in range(3):
+        db.add(Asset(project_id=project.id, kind="image", source="generated", path=f"/tmp/char{i}.png",
+                     tags_json=jdump(["角色", "定妆照"])))
+    for i in range(4):
+        db.add(Asset(project_id=project.id, kind="image", source="generated", path=f"/tmp/scene{i}.png",
+                     tags_json=jdump(["场景", "锚点"])))
+    for i in range(2):
+        db.add(Asset(project_id=project.id, kind="image", source="generated", path=f"/tmp/prop{i}.png",
+                     tags_json=jdump(["道具"])))
+    for i in range(3):
+        db.add(Asset(project_id=project.id, kind="audio", source="generated", path=f"/tmp/voice{i}.mp3"))
+    # 不计步：生成候选帧（非设定图）与视频产物
+    db.add(Asset(project_id=project.id, kind="image", source="generated", path="/tmp/frame.png",
+                 tags_json=jdump(["帧", "from:x"])))
+    db.add(Asset(project_id=project.id, kind="video", source="generated", path="/tmp/v.mp4"))
+    db.flush()
+    assert workers.reviewer_step_budget(db, project, base) == base + 13
+    assert workers.reviewer_step_budget(db, project, base) > base  # 素材多时预算高于固定基础步数
+
+
+async def test_reviewer_runs_past_fixed_budget(db, project, session, monkeypatch):
+    """ wiring：run_worker 对审查官启用动态预算——素材多时实际可跑步数超过固定 14 步，
+    不再在看完素材前步数耗尽。"""
+    for i in range(16):  # 16 份设定图 → 预算 14+16=30
+        db.add(Asset(project_id=project.id, kind="image", source="generated", path=f"/tmp/s{i}.png",
+                     tags_json=jdump(["场景", "锚点"])))
+    db.flush()
+    budget = workers.reviewer_step_budget(db, project, workers.WORKERS["reviewer"]["max_steps"])
+    assert budget == 30 > 14
+    n = {"calls": 0}
+
+    async def fake_chat(messages, **kw):
+        n["calls"] += 1
+        return {"text": "", "usage": {}, "tool_calls": [
+            {"id": f"x{n['calls']}", "name": "asset_list", "arguments": "{}"}]}  # 只读成功调用，逐步推进
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    r = await workers.run_worker(db, session, project, "reviewer", "生成前审查素材")
+    assert r["steps"] == budget == 30
+    assert r["steps"] > workers.WORKERS["reviewer"]["max_steps"]
+    assert r.get("steps_exhausted") is True
 
 
 async def test_review_report_tool(db, project, session):

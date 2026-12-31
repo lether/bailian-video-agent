@@ -20,7 +20,7 @@ import re
 
 from sqlalchemy import select
 
-from ..models import Asset, Script, Task, jload
+from ..models import ARCHIVED, Asset, Script, Task, jload
 
 # 素材描述首段的分隔符：场景地点名 / 道具名约定写在描述开头，其后是补充说明
 _SEG_SPLIT = re.compile(r"[｜|，,。；;、\n（）()：:]")
@@ -142,3 +142,49 @@ class DesignRefs:
     def with_auto(self, refs, prompt) -> list[str]:
         """逐镜引用 = 显式 refs（数组顺序即提示词里的 @图N）+ 自动附带的设定图；已在显式 refs 里的不重复、不换位。"""
         return list(dict.fromkeys([str(r) for r in (refs or []) if r] + self.auto_for(prompt)))
+
+
+# ---- 素材换版（素材工作台重出一张图）----
+# 版本关系只记在出图任务参数里（parent_asset_id → 归档产物），素材本身不带版本字段；
+# 分镜绑定（anchors 与逐镜显式 refs）由归档时的新版本接管（engine.worker.rebind_versions）
+
+def version_links(db, project_id) -> list[tuple[str, str]]:
+    """换版关系 [(被编辑的旧版, 新版本)]，按出图先后。"""
+    out = []
+    for t in db.scalars(select(Task).where(Task.project_id == project_id, Task.status == ARCHIVED)
+                        .order_by(Task.created_at, Task.id)).all():
+        old = jload(t.params_json).get("parent_asset_id")
+        if old and t.result_asset_id and old != t.result_asset_id:
+            out.append((old, t.result_asset_id))
+    return out
+
+
+def version_family(links, asset_id) -> set[str]:
+    """同一张图的全部版本：沿换版关系找连通——多级换版 v1→v2→v3，以及退回旧版再重出的兄弟版本。"""
+    fam = {asset_id}
+    growing = True
+    while growing:   # 旧版可能排在其后代之后才归档（退回 v1 重出），一遍连不完就再来一遍
+        growing = False
+        for old, new in links:
+            if (old in fam or new in fam) and not (old in fam and new in fam):
+                fam |= {old, new}
+                growing = True
+    return fam
+
+
+def latest_versions(db, project_id) -> dict[str, str]:
+    """{被换版取代的旧版 ID: 同一张图的最新一版 ID}；没有换版返回空。
+    各版本取入库最晚的一版为准——与角色设定图按名字附带时「同名取最新」、素材库每条版本链只列最新一版同一口径。"""
+    links = version_links(db, project_id)
+    newer: dict[str, str] = {}
+    seen: set[str] = set()
+    for old, _ in links:
+        if old in seen:
+            continue
+        fam = version_family(links, old)
+        seen |= fam
+        alive = [a for a in (db.get(Asset, i) for i in fam) if a is not None]
+        if len(alive) > 1:
+            newest = max(alive, key=lambda a: (a.created_at or 0, a.id))
+            newer.update({a.id: newest.id for a in alive if a.id != newest.id})
+    return newer

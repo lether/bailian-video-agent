@@ -1,4 +1,5 @@
-"""长视频一致性机制回归：身份锁 / 首尾帧咬合 / 换产物作废旧检查结论 / 批量候选 / 叠化 / 按需接缝检查 / 生成前素材审查。"""
+"""长视频一致性机制回归：身份锁 / 首尾帧咬合 / 换产物作废旧检查结论 / 批量候选 / 叠化 /
+按需接缝检查（每缝 6 帧分维度 + 角色久别重现）/ 生成前素材审查 / 按需整段检查（对照状态账本与剧本）。"""
 from __future__ import annotations
 
 import json
@@ -8,7 +9,7 @@ from sqlalchemy import select
 
 from backend import config
 from backend.media import ffmpeg
-from backend.models import Asset, Shot, Storyboard, Task, jdump, jload
+from backend.models import Asset, Script, Shot, Storyboard, Task, jdump, jload
 from backend.providers import llm, upload
 from backend.tools import registry
 
@@ -356,8 +357,11 @@ async def test_crossfade_concat(tmp_path):
 
 
 async def test_review_continuity_seams(db, project, session, monkeypatch, tmp_path):
-    v1 = await _make_video(tmp_path / "a.mp4")
-    v2 = await _make_video(tmp_path / "b.mp4")
+    """按需的接缝检查：每个接缝取 6 帧（前一条最后 1 秒 3 帧 + 后一条开头 1 秒 3 帧），连同前后两条的提示词、
+    状态账本与接缝预设交视觉模型；结论按六个维度汇总（每一维单独计不合格的接缝数 dim_summary），
+    模型没写 issues 时用未通过维度的说明补齐；结果落 continuity_review 供合成决策。"""
+    v1 = await _make_video(tmp_path / "a.mp4", dur=2)
+    v2 = await _make_video(tmp_path / "b.mp4", dur=2)
     a1 = Asset(project_id=project.id, kind="video", source="generated", path=v1)
     a2 = Asset(project_id=project.id, kind="video", source="generated", path=v2)
     db.add_all([a1, a2])
@@ -365,23 +369,120 @@ async def test_review_continuity_seams(db, project, session, monkeypatch, tmp_pa
     sb = Storyboard(project_id=project.id, version=1, status="confirmed")
     db.add(sb)
     db.flush()
-    db.add_all([Shot(storyboard_id=sb.id, idx=0, prompt="x", chosen_asset_id=a1.id, status="done"),
+    db.add_all([Shot(storyboard_id=sb.id, idx=0, prompt="x", chosen_asset_id=a1.id, status="done",
+                     params_json=jdump({"state": {"time": "傍晚", "characters": [{"name": "少年", "look": "白衬衫"}]}})),
                 Shot(storyboard_id=sb.id, idx=1, prompt="y", chosen_asset_id=a2.id, status="done")])
     db.flush()
-    verdict = {"seams": [{"between": [0, 1], "pass": False, "issues": ["光线跳变"],
-                          "suggestion": "叠化", "mode": "bridge"}]}
+    verdict = {"seams": [{"between": [0, 1], "pass": True, "suggestion": "叠化", "mode": "bridge",
+                          "dims": {"space": {"pass": True}, "character": {"pass": True}, "action": {"pass": True},
+                                   "light": {"pass": False, "note": "光源方向反了"}, "style": {"pass": True},
+                                   "edit": {"pass": True}}}]}
+    seen = {}
 
     async def fake_chat(messages, **kw):
+        seen["content"] = messages[0]["content"]
         return {"text": json.dumps(verdict, ensure_ascii=False), "tool_calls": [], "usage": {}}
 
     monkeypatch.setattr(llm, "chat", fake_chat)
     r = await registry.dispatch(db, session, _call("review_continuity", {"storyboard_id": sb.id}))
-    assert r["seams"][0]["mode"] == "bridge"
-    assert "continuity_review" in jload(sb.spec_json)  # 结论落库供合成决策
+    seam = r["seams"][0]
+    assert seam["mode"] == "bridge" and seam["pass"] is False          # 以维度为准：模型写了 pass=true 也不采信
+    assert seam["issues"] == ["时间与光线：光源方向反了"]                 # 模型没写 issues：用未通过维度的说明补齐
+    assert r["failed_seams"] == [[0, 1]] and r["dim_summary"]["light"] == 1
+    assert sum(r["dim_summary"].values()) == 1 and "1 个接缝不连续（时间与光线 1）" in r["note"]
+    assert "continuity_review" in jload(sb.spec_json)                    # 结论落库供合成决策
+    assert len([p for p in seen["content"] if p.get("type") == "image_url"]) == 6   # 每缝 6 帧
+    assert "每缝 6 张图" in seen["content"][0]["text"]
+    text = seen["content"][1]["text"]                       # 该缝的说明：接缝预设 + 前后两条的提示词与账本
+    assert "接缝预设：未设（按硬切）" in text and "前一条提示词末尾" in text and "后一条提示词开头" in text
+    assert "前一条状态账本：" in text and "白衬衫" in text and "后一条状态账本：（未填）" in text
+
+
+def test_seam_verdict_dims_roll_up():
+    """单缝裁决按六个维度汇总：任一维度不过即不过，六维全过才通过；between 以库中镜头 idx 为准（模型写错不影响对齐）；
+    六维全过但模型明确判了不合格的保留模型结论（宁严勿松）；没给维度的沿用模型的总 pass。"""
+    from types import SimpleNamespace
+
+    from backend.tools import review
+
+    prev, nxt = SimpleNamespace(idx=0), SimpleNamespace(idx=1)
+    dims = {k: {"pass": True} for k, _ in review.SEAM_DIMS}
+    dims["light"] = {"pass": False, "note": "光源方向反了"}
+    v = review._seam_verdict({"between": [9, 9], "pass": True, "mode": "bridge", "dims": dims}, prev, nxt)
+    assert v["between"] == [0, 1] and v["pass"] is False and v["mode"] == "bridge"
+    assert v["dims"]["light"] == {"pass": False, "note": "光源方向反了"}
+    assert v["issues"] == ["时间与光线：光源方向反了"]
+    v = review._seam_verdict({"pass": False, "issues": ["切点落在台词中间"],
+                              "dims": {k: True for k, _ in review.SEAM_DIMS}}, prev, nxt)
+    assert v["pass"] is False and v["issues"] == ["切点落在台词中间"]
+    v = review._seam_verdict({"dims": {k: True for k, _ in review.SEAM_DIMS}}, prev, nxt)
+    assert v["pass"] is True and v["issues"] == []
+    v = review._seam_verdict({"between": [0, 1], "pass": None}, prev, nxt)
+    assert v["pass"] is None and "dims" not in v
+
+
+async def test_review_continuity_reappearance_pairs(db, project, session, monkeypatch, tmp_path):
+    """长程一致性：同一角色隔了多条分镜（REAPPEAR_GAP 条以上）再出现时，重现条的首帧与上次出现那条的末帧配对比对，
+    登记了角色设定图且文件存在的再附上作身份基准；隔得不够远的只在接缝检查里比，不另配对。"""
+    from backend.tools import review
+
+    sheet = Asset(project_id=project.id, kind="image", source="generated", path=str(tmp_path / "sheet.jpg"),
+                  meta_json=jdump({"character": "少年", "sheet": True}))
+    Path(sheet.path).write_bytes(b"jpeg")
+    clips = []
+    for i in range(5):
+        vid = await _make_video(tmp_path / f"c{i}.mp4")
+        clips.append(Asset(project_id=project.id, kind="video", source="generated", path=vid))
+    db.add(sheet)
+    db.add_all(clips)
+    db.flush()
+    sb = Storyboard(project_id=project.id, version=1, status="confirmed",
+                    spec_json=jdump({"anchors": [sheet.id]}))
+    db.add(sb)
+    db.flush()
+    boy = {"time": "白天", "characters": [{"name": "少年", "look": "白衬衫"}]}
+    for i, c in enumerate(clips):
+        db.add(Shot(storyboard_id=sb.id, idx=i, prompt=f"镜{'一二三四五'[i]}", chosen_asset_id=c.id, status="done",
+                    params_json=jdump({"state": boy} if i in (0, 4) else {})))
+    db.flush()
+    groups, seen = [], []
+
+    async def fake_chat(messages, **kw):
+        seen.append(messages[0]["content"])
+        return {"text": '{"reappearances": [{"pass": true, "issues": [], "suggestion": ""}]}',
+                "tool_calls": [], "usage": {}}
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+
+    def fake_frames(paths):
+        groups.append(list(paths))
+        return []
+
+    monkeypatch.setattr(review, "_frame_content", fake_frames)
+    r = await registry.dispatch(db, session, _call("review_continuity", {"storyboard_id": sb.id}))
+    assert r["reappearances"] == [{"pass": True, "issues": [], "suggestion": "", "character": "少年", "between": [0, 4]}]
+    assert [len(g) for g in groups] == [6, 6, 6, 6, 3]               # 4 个接缝各 6 帧 + 1 对久别重现（末帧、首帧、设定图）
+    assert [Path(p).name for p in groups[-1]] == ["p0_last.jpg", "p0_first.jpg", "sheet.jpg"]
+    assert "角色「少年」：分镜 0 → 分镜 4（中间隔了 3 条没有这个角色）" in seen[-1][1]["text"]
+    assert r["reviewed_seams"] == 4 and "久别重现不一致" not in r["note"]
+
+    # 隔得不够远（REAPPEAR_GAP 条以内）：相邻的接缝检查已覆盖，不另配对，也不为此调用视觉模型
+    sb2 = Storyboard(project_id=project.id, version=1, status="confirmed", spec_json=jdump({"anchors": [sheet.id]}))
+    db.add(sb2)
+    db.flush()
+    for i, c in enumerate(clips[:4]):
+        db.add(Shot(storyboard_id=sb2.id, idx=i, prompt=f"镜{'一二三四'[i]}", chosen_asset_id=c.id, status="done",
+                    params_json=jdump({"state": boy} if i in (0, 3) else {})))
+    db.flush()
+    seen.clear()
+    r = await registry.dispatch(db, session, _call("review_continuity", {"storyboard_id": sb2.id}, "c2"))
+    assert r["reappearances"] == [] and len(seen) == 1              # 只有接缝检查一次调用
 
 
 async def test_review_video_edge_frames(db, project, session, monkeypatch, tmp_path):
-    vid = await _make_video(tmp_path / "r.mp4")
+    """按需的整段检查（仅在用户明确要求时做）的证据面：开头 2 帧（含首帧）+ 中间 2 帧 + 结尾 2 帧（含末帧）共 6 帧——
+    单帧看不出动作走向与跨帧漂移；没有分镜时以用户给的比对要求为准。"""
+    vid = await _make_video(tmp_path / "r.mp4", dur=4)
     a = Asset(project_id=project.id, kind="video", source="generated", path=vid)
     db.add(a)
     db.flush()
@@ -396,5 +497,41 @@ async def test_review_video_edge_frames(db, project, session, monkeypatch, tmp_p
         "asset_id": a.id, "requirement": "测试画面"}))
     assert r["pass"] is True
     imgs = [p for p in seen["content"] if p.get("type") == "image_url"]
-    assert len(imgs) == 3  # 首/中/尾帧
-    assert "首帧" in seen["content"][0]["text"]
+    assert len(imgs) == 6  # 开头 2 帧 / 中间 2 帧 / 结尾 2 帧
+    assert "第一张是首帧" in seen["content"][0]["text"] and "最后一张是尾帧" in seen["content"][0]["text"]
+    assert "比对要求：\n测试画面" in seen["content"][0]["text"]   # 没有分镜时只带用户给的比对要求
+
+
+async def test_review_video_checks_shot_against_ledger_and_script(db, project, session, monkeypatch, tmp_path):
+    """按分镜核对（传 shot_id）：比对基准 = 这条的生成提示词 + 状态账本 + 所覆盖剧本镜头的原文（画面与台词），
+    结论落库到该分镜的 last_review_json（合成闸门据此拦不合格）；检查不触发任何重生成。"""
+    vid = await _make_video(tmp_path / "shot.mp4", dur=4)
+    a = Asset(project_id=project.id, kind="video", source="generated", path=vid)
+    sb = Storyboard(project_id=project.id, version=1, status="confirmed")
+    db.add_all([a, sb, Script(project_id=project.id, brief_id="b", content_json=jdump({"beats": [
+        {"idx": 0, "scene": "海边", "action": "少年跑上礁石", "speaker": "少年", "dialogue_or_narration": "我回来了。"},
+        {"idx": 1, "scene": "海边", "action": "少年望向灯塔"}]}))])
+    db.flush()
+    shot = Shot(storyboard_id=sb.id, idx=0, prompt="少年跑上礁石：「我回来了。」", chosen_asset_id=a.id, status="done",
+                params_json=jdump({"duration": 8, "beat_idx": 0, "beat_idx_end": 1,
+                                   "state": {"time": "傍晚", "location": "海边",
+                                             "characters": [{"name": "少年", "look": "白衬衫"}]}}))
+    db.add(shot)
+    db.flush()
+    seen = {}
+
+    async def fake_chat(messages, **kw):
+        seen["content"] = messages[0]["content"]
+        return {"text": '{"pass": false, "issues": ["角色状态：衣服是蓝的"], "suggestion": "重做该条"}',
+                "tool_calls": [], "usage": {}}
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    r = await registry.dispatch(db, session, _call("review_video", {"asset_id": a.id, "shot_id": shot.id}))
+    assert r["pass"] is False
+    text = seen["content"][0]["text"]
+    assert "比对要求（这条视频的生成提示词）：\n少年跑上礁石：「我回来了。」" in text
+    assert "状态账本" in text and "白衬衫" in text
+    assert ("本条覆盖的剧本镜头原文（按顺序）：\n第 0 镜：少年跑上礁石；台词/旁白（少年）：我回来了。\n第 1 镜：少年望向灯塔"
+            in text)
+    assert len([p for p in seen["content"] if p.get("type") == "image_url"]) == 6
+    assert jload(shot.last_review_json)["pass"] is False

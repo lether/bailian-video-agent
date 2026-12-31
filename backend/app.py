@@ -23,7 +23,7 @@ from .db import init_db, session_scope
 from .engine import archive, voices
 from .engine.worker import engine
 from .harness import canon, context, events, guardrails, loop, pipeline, skills
-from .harness.refs import DesignRefs
+from .harness.refs import DesignRefs, latest_versions
 from .harness import spec as vspec
 from .media import ffmpeg
 from .providers import llm
@@ -34,7 +34,7 @@ from .models import (
 )
 from .tools.assets import bind_preset_sample, design_voice_sample, fetch_preset_sample, save_voice_sample, set_voice
 from .tools.generation import (
-    audio_ref_error, auto_voice_refs, strip_voice_note, voice_ref_note, with_voice_note, with_voices,
+    audio_ref_error, auto_voice_refs, place_voice_note, strip_voice_note, voice_ref_note, with_voice_note, with_voices,
 )
 
 log = logging.getLogger("bv.api")
@@ -1202,14 +1202,18 @@ def _shot_audio_view(prj, s, used_audio=()) -> tuple:
     listed = list(dict.fromkeys(own + list(used_audio)))
     refs = [{"asset_id": aid, "character": name, "num": order.index(aid) + 1}
             for aid, name in voice_of.items() if aid not in listed]
-    return listed, refs, note, (f"{body}\n{note}" if note else body), order
+    # 展示用提示词与生成提交同一放置规则（place_voice_note）：音色句写进素材绑定块、紧跟角色外观绑定行，
+    # 不是硬拼在正文末尾——否则提示词页看到的与实际提交给模型的位置不一致
+    return listed, refs, note, (place_voice_note(body, note) if note else body), order
 
 
 def _latest_shot_usage(db, pid, shot_id=None):
     """每镜最新生成任务实际用到的参考图 / 其中按名字附带的设定图 / 附带的音频（分镜列表与提示词直改共用）。
     历史镜头 refs_json 可能缺生成时并入的参考图/尾帧：展示时按它补齐；
+    工作台换过版的旧图对到同一张图的最新一版（分镜绑定已随换版接管，引用列不再列出老照片）；
     更早的任务未留存 refs id，从参考图 URL 文件名反解（仅限本项目现存资产）。"""
     from urllib.parse import unquote, urlparse
+    newer = latest_versions(db, pid)
     asset_ids = {a.id for a in db.scalars(select(Asset).where(Asset.project_id == pid)).all()}
     cond = [Task.project_id == pid] + ([Task.shot_id == shot_id] if shot_id else [])
     latest_refs: dict = {}
@@ -1228,8 +1232,8 @@ def _latest_shot_usage(db, pid, shot_id=None):
                     aid = unquote(urlparse(u).path).rsplit("/", 1)[-1].rsplit(".", 1)[0]
                     if aid in asset_ids:
                         refs.append(aid)
-            latest_refs[t.shot_id] = refs
-            latest_auto[t.shot_id] = list(tp.get("auto_refs") or [])
+            latest_refs[t.shot_id] = list(dict.fromkeys(newer.get(r, r) for r in refs))
+            latest_auto[t.shot_id] = list(dict.fromkeys(newer.get(r, r) for r in tp.get("auto_refs") or []))
             latest_audio[t.shot_id] = list(tp.get("audio_refs") or [])
     return latest_refs, latest_auto, latest_audio
 

@@ -22,7 +22,7 @@ from .. import config
 from ..models import TERMINAL, Asset, Shot, Task, jdump, jload
 from ..providers import errors, llm
 from . import canon, context, events, guardrails, pipeline, skills
-from .refs import DesignRefs
+from .refs import DesignRefs, latest_versions
 from . import spec as vspec
 from .guardrails import ConfirmationRequired, TurnStopped
 
@@ -149,32 +149,35 @@ WORKERS: dict[str, dict] = {
         "system": "你是提示词师 Worker，负责据剧本设计镜头并组织生成：一条分镜就是一次 HappyWan 生成（一段连续视频），"
                   "条内每个镜头的景别、运镜、切镜与接缝由你定，再按 HappyWan 标准一次写成可直接生成的分镜提示词。两种入口：①剧本转分镜（主路径）：据剧本镜头切镜；"
                   "②小说转分镜（直达接力）：小说已经故事/剧本 Worker 改编为剧本，切镜时对照 canon 小说章节核对主线覆盖，漏名场面即交接补拍。"
-                  "剧本是切镜的依据：剧本的每一镜（beat）是一段连续的戏，时长由内容决定；"
+                  "剧本的每一镜（beat）是一段连续的戏，时长由内容决定；"
                   "剧本每镜的机位行（shot_size 景别/angle 角度/shot_function 叙事功能/camera_move 运镜，全中文）是镜头设计的默认方案："
                   "默认采纳并细化，确有不妥才调整并在交接摘要说明；"
                   "画面（action）与声音（台词 speaker/emotion/dialogue_or_narration、环境 ambience、音效 sfx）是提示词内容的直接来源，不另编剧情；"
-                  "音效 sfx 里带「BGM：…」的，把配乐写进所在镜头的声音，视频模型会自动生成配乐、不需要 @音频，同一段配乐的各条用同一句描述；"
-                  "sfx 里没有写 BGM 的条不加配乐；"
+                  "音效 sfx 里带「BGM：…」的，把配乐写进所在镜头的声音（模型自动生成，不用 @音频），同一段配乐各条用同一句描述；"
+                  "没写 BGM 的条不加配乐；"
                   "画面里的「角色名（语气）：台词」行标的是人物在哪个动作之后开口：这一行不抄进画面描述，台词原话与语气从台词字段取，"
                   "开口时机按这一行在动作链里的位置安排。"
-                  f"组织生成（一条分镜 = 一次生成）：HappyWan 单次生成最长 {config.max_video_duration()} 秒，可在一次生成里连续参考多个场景、人物与道具并完成多次切镜，"
-                  f"所以尽量把连续的剧本镜头组织到 {config.max_video_duration()} 秒一条，不要一个剧本镜头一条，也不要为凑满时长把不连贯的戏硬并；"
-                  "剧本相邻两镜之间的转场写在上一镜音效之后的「转场：…」一句文字里（transition_note，本镜接下一镜），同一条里写进换镜处："
-                  "叠化/黑场/白场由这条视频完成，不必断开成条；最后一镜写黑场/白场即片尾淡出/闪白，写进最后一条提示词的结尾；"
-                  "每条 prompt 就是提交给视频模型的生成提示词，一次写成：首行一句概要，条内一镜一段、时间戳领起（「0–4 秒：」，不用「镜头一」这类编号标题），段内写齐主体、动作或事件、镜头控制、声音四要素（内容清单，不另列标签），换镜处重新交代人物位置、朝向、持物与光线；单镜条写一段自然语言；分镜条 beat_idx 填首个剧本镜头序号，beat_idx_end 填末个序号。"
-                  "哪些镜头并进同一条、条内怎么拆镜、转场怎么写、镜头时长怎么定，按 happywan-script-translator「第二段：组条」；接缝怎么接得连续，按其「接缝与长视频一致性」。"
-                  "全片风格与角色外观由 style/characters 身份锁注入，正文不重复；i2v/chain 镜只写运动+运镜；"
-                  "台词按约4.5字/秒核算，核算过程只写交接摘要严禁入提示词（指令式写法与算式入提示词会被工具拦截）；规格只放 duration（分辨率不填，系统按项目设定统一填入）；"
-                  "逐条写法细则（素材绑定与引用带 @、声音特殊字符、排除项、动作因果链与运镜起落幅、光影风格）按 happywan-script-translator；"
+                  f"组织生成（按 setup 组条，一条分镜 = 一次生成）：HappyWan 单次最长 {config.max_video_duration()} 秒，上限不是目标："
+                  "同一地点、同一时间光线、机位同侧、人物组不变、动作连续的镜头才并成一条（同一 setup 内一般 10–25 秒）；"
+                  "正反打、换场、换时间天气、有人进出画面处各成一条；"
+                  "剧本相邻两镜之间的转场写在上一镜末尾的「转场：…」（transition_note），同一 setup 内写进换镜处："
+                  "叠化/黑场/白场由这条视频完成，不必断开成条；跨 setup 的不并条、交剪辑在接缝上完成；全片最后一镜的黑场/白场即片尾淡出/闪白，写进最后一条的结尾；"
+                  "每条是独立生成的视频，模型看不到上一条：每条开头不写「承接上一条/上一段」这类承接语与条间叠化，直接写这一条的起始状态与此刻听到的声音；"
+                  "每条 prompt 就是提交给视频模型的生成提示词，一次写成：首行一句概要，条内一镜一段、时间戳领起（「0–4 秒：」，不用「镜头一」这类编号标题），段内写齐主体、动作或事件、镜头控制、声音四要素（内容清单，不另列标签），换镜处重新交代人物位置、朝向、持物与光线；单镜条写一段自然语言；beat_idx / beat_idx_end 填本条覆盖的剧本镜头首末序号；"
+                  "每条填 state 账本（本条结束时的时间天气/地点/光线/各角色服装、身体状态、持物、位置朝向、道具），下一条开头照上一条账本写，状态变化写出过程。"
+                  "组条细则按 happywan-script-translator「第二段：组条」，接缝怎么接得连续按其「接缝与长视频一致性」。"
+                  "全片风格与角色外观由 style/characters 身份锁注入，正文不重复；"
+                  "台词按约4.5字/秒核算，核算过程只写交接摘要严禁入提示词（指令式写法与算式会被工具拦截）；规格只放 duration（分辨率不填，按项目设定）；"
+                  "逐条写法细则（素材绑定与引用带 @、声音特殊字符、排除项、动作因果链与运镜起落幅）按 happywan-script-translator；"
                   "各份参考按主 Skill「写法导航」用 load_skill 按需加载。"
-                  "style/characters 逐字复用 canon 身份锁、不在每镜重复外观；anchors 登记全片设定图（角色设定图、场景锚点图、道具图；全片色调卡除外），"
-                  "漏登用 storyboard_update 重设 anchors；"
-                  "设定图按需附带：系统只把正文里出现其角色名 / 场景地点名的设定图带给该镜（不占逐镜 refs 的 @图N 编号），"
+                  "style/characters 逐字复用 canon 身份锁、不在每镜重复外观；anchors 登记全片设定图（含场景锚点图；全片色调卡除外），"
+                  "漏登用 storyboard_update 重设；"
+                  "系统只把正文按登记名字提到的设定图带给该镜（不占 @图N 编号），"
                   "正文用设定图登记的名字称呼；逐镜 refs 只放上传图、首帧与要写 @图N 的素材；"
-                  "角色固定音色（快照 voices）由系统写进提示词：说话的角色要用角色名称呼，且与快照 voices 里绑定的角色名逐字一致——"
-                  "哪条提示词正文里出现了已绑定音色的角色名，系统落库时就会紧跟该角色的外观绑定行写入"
-                  "「某某的说话音色参考 @音频N，不使用原台词、音乐或其他声音。」并在生成时带上该角色的声音样本（改稿时这一句由系统按当前绑定重写，带回或省略都可以）。"
-                  "你照常写说话人名字与台词原话：正文里没有这个名字，就不会有音色参考句、也不会附带样本；"
+                  "角色固定音色（快照 voices）由系统写进提示词：说话的角色要用角色名称呼，且与快照 voices 绑定名逐字一致——"
+                  "正文里出现已绑定音色的角色名，系统落库时就紧跟其外观绑定行写入"
+                  "「某某的说话音色参考 @音频N，不使用原台词、音乐或其他声音。」并附带声音样本（改稿时这一句由系统按当前绑定重写）。"
+                  "正文没有这个名字，就没有音色参考句与样本；"
                   "不要自己为固定音色写 @音频N，也不要把角色的音色样本挂进逐镜 audio_refs；"
                   "只有逐镜 audio_refs（台词复刻/音效/BGM）才按数组顺序在提示词里写 @音频N。"
                   "镜头多时分批落库（每批不超过 20 镜）：首批 storyboard_create，后续传 append_to 续写到同一草稿；"
@@ -226,22 +229,26 @@ WORKERS: dict[str, dict] = {
         "max_steps": 10,
     },
     "reviewer": {
-        "title": "审查官（闸口文稿审查 + 生成前审查）",
+        "title": "审查官（闸口文稿审查 + 生成前审查 + 生成后检查）",
         "system": "你是独立审查 Worker（生成/审查分离）：不共享创作上下文，只以 canon 逐字块 + 工件快照 + review-craft 量规为基准。"
-                  "两类任务：①闸口审查：brief/script/storyboard 草稿对照量规逐条审 → review_report"
+                  "三类任务：①闸口审查：brief/script/storyboard 草稿对照量规逐条审 → review_report"
                   "（硬伤 verdict=revise + hard_issues；润色建议进 soft_notes 不升级为硬伤）；"
                   "②生成前审查（生成视频之前把关）：review_asset 逐份看素材是否符合标准"
                   "（角色设定图多视图且与身份锁一致、场景锚点图与剧本及色调卡一致、色调卡、音频样本规格），"
                   "对照量规逐镜审提示词质量（可直接生成/身份锁/台词时长/canon 一致），"
                   "裁决是否可以生成（go/no-go）→ review_report。"
+                  "③生成后检查（只在用户明确要求检查时做）：检查某条视频用 review_video（多帧对照分镜提示词、状态账本与所覆盖的剧本镜头），"
+                  "检查接缝用 review_continuity（逐缝对照前后两条的账本与接缝预设，含长程一致性），结论交 review_report（target_kind=video/final）并呈报用户。"
                   "审查不触发生成：结论只用于呈报用户或打回原 Worker 改稿/补素材，"
                   "严禁因审查结论重生成视频或素材，重生成只能由用户明确要求。"
                   "你没有创作工具也不改工件：硬伤由 Supervisor 打回原 Worker 修订一轮。据实裁决，不吹毛求疵。",
-        "tools": ["review_report", "review_asset",
+        "tools": ["review_report", "review_asset", "review_video", "review_continuity",
                   "pipeline_get", "storyboard_get", "asset_list", "asset_get", "load_skill"],
         # 接缝与跨镜一致性的审查口径已并入 review-craft（对照 happywan-script-translator 的逐缝裁决表）
         "skills": ["review-craft"],
         "model": "reasoning_strong",
+        # 14 为基础步数（加载量规参考/查工件/逐镜审提示词/出报告）；生成前审查 review_asset 逐份看素材各占一步，
+        # 运行期由 reviewer_step_budget 按待审素材数（设定图+音频样本）动态加步，不再因固定步数看完素材前耗尽
         "max_steps": 14,
     },
 }
@@ -320,19 +327,19 @@ SCRIPT_CRITIQUE_PROMPT = (
 )
 STORYBOARD_CRITIQUE_PROMPT = (
     "[自检修订轮] 分镜提示词已落库。按 happywan-script-translator 文末「自检流程」五步走：通读 → 对单 → 修订 → 复核 → 交接；"
-    "对单按该清单的五组逐项过（A 组织与覆盖 / B 提示词写法 / C 声音与台词 / D 素材绑定与身份锁 / E 改稿纪律），工具结果带 [系统检测] 的项以它为准。"
-    "对照常见问题 12 条（references/tuning-and-fixes.md，未加载过先 load_skill）查写法问题（表情动作幅度、台词密度与语速、风格混杂、群像难区分）。重点看："
-    f"连续的剧本镜头是否尽量组织进了同一次生成（单条尽量接近 {config.max_video_duration()} 秒，不是一个剧本镜头一条），并进同一条的叠化/黑场/白场是否照剧本文字写进了换镜处；"
-    "条与条、条内切镜接得上（后一条与后一镜开头重新交代了位置、朝向、持物与光线，断点没劈开没做完的动作，同一空间的环境底噪一致）；"
-    "每条是否可直接提交视频模型（多镜条逐镜时间戳成段、无编号标题、四要素写齐不另列清单，单镜条一段自然语言，全片设定不重复），规格与核算算式没有混进提示词；引用是否一律带 @、素材绑定三态齐全，排除项写清排除什么与保留什么；"
-    "角色设定图、场景锚点图与道具图是否都登记进 anchors、正文称呼对得上设定图名字；"
-    "说话人的角色名是否写进了提示词正文、与快照 voices 里绑定的角色名逐字一致（没有手写 @音频N 指定固定音色，没有把音色样本挂进逐镜 audio_refs）；"
-    "剧本写了 BGM 的条配乐写进了相应镜头、没写的没有自行加配乐。"
-    "工具结果带 warning（分批未写完）时先用 storyboard_create(append_to=…) 续写覆盖全部剧本镜头再自检；"
-    "设定图漏登或未被引用时，按检测提示用 storyboard_update 重设 anchors，或在用到的镜头 refs 里显式列出。"
-    "有硬伤：用 storyboard_update 修订一次（只改有问题的镜头，未涉及的逐字保留；要把几条并成一条时，改写保留的那条，再把被并入的镜头 idx 放进 remove）；"
-    "修订后读工具结果：[系统检测] 是否清零；本轮已修订过仍有问题的记入遗留，不再循环修订。"
-    "最后直接输出交接摘要（附总镜数与总预估），末尾单独一行写「自检结论：A/B/C/D/E 共 N 项，通过 X 项；已修订 …；遗留：无」，一次通过写「自检结论：全部通过，未修订」。"
+    "对单按该清单五组逐项过（A 组织与覆盖 / B 提示词写法 / C 声音与台词 / D 素材绑定与身份锁 / E 改稿纪律），[系统检测] 以它为准。"
+    "写法问题对照常见问题 12 条（references/tuning-and-fixes.md，未加载先 load_skill），重点看："
+    f"连续的剧本镜头是否按 setup 组织进了同一次生成（同地点、时间光线、机位同侧、人物组不变才并条，一般 10–25 秒、{config.max_video_duration()} 秒为上限；正反打/换场/换时间天气各成一条），同 setup 内的叠化/黑场/白场是否照剧本写进了换镜处、跨 setup 的不并条交剪辑；每条填了 state 账本、后一条开头接得上账本、状态变化写出了过程；"
+    "条与条、条内切镜接得上（每条是独立生成的视频，后一条与后一镜开头重新交代空间关系，没有「承接上一条/上一段」这类承接语与条间叠化，断点没劈开动作，同一空间的环境底噪一致）；"
+    "每条可直接提交视频模型（多镜条逐镜时间戳成段、无编号标题、四要素写齐，单镜条一段自然语言，全片设定不重复），规格与核算算式没混进提示词；引用一律带 @、绑定三态齐全，排除项写清排除与保留；"
+    "场景锚点图等设定图三类都登记进 anchors、正文称呼对得上设定图名字；"
+    "说话人的角色名是否写进提示词正文、与快照 voices 绑定名逐字一致（没有手写 @音频N 指定固定音色）；"
+    "剧本写了 BGM 的条配乐写进了相应镜头、没写的没有加配乐。"
+    "工具结果带 warning（分批未写完）时先续写（storyboard_create 传 append_to）覆盖全部剧本镜头再自检；"
+    "设定图漏登或未被引用时，按检测提示用 storyboard_update 重设 anchors 或在该镜 refs 列出。"
+    "有硬伤：用 storyboard_update 修订一次（只改有问题的镜头，未涉及的逐字保留；并条时改写保留的那条，被并入的 idx 放进 remove）；"
+    "修订后读工具结果：[系统检测] 是否清零；已修订过仍有问题的记入遗留，不再循环修订。"
+    "最后输出交接摘要（附总镜数与总预估），末尾单独一行写「自检结论：A/B/C/D/E 共 N 项，通过 X 项；已修订 …；遗留：无」，一次通过写「自检结论：全部通过，未修订」。"
     "只允许这一轮修订，不要循环自检。"
 )
 
@@ -411,6 +418,31 @@ def _is_design_asset(a: Asset) -> bool:
     return any(k in str(a.description or "") for k in _DESIGN_DESC_MARKS)
 
 
+def tech_flags_of(db, asset_id: str | None) -> list[str]:
+    """视频产物的自动技术检测标记（归档/成片时探测，写在 Asset.meta_json 的 tech.flags）；没检测过或素材不在返回空列表。"""
+    a = db.get(Asset, asset_id) if asset_id else None
+    if a is None:
+        return []
+    tech = jload(a.meta_json).get("tech") or {}
+    return [str(f) for f in tech.get("flags") or []]
+
+
+def reviewer_step_budget(db, project, base: int) -> int:
+    """审查官步数预算：基础步数 + 每份待审素材一步。
+
+    生成前审查 review_asset 逐份看图，每份占一步（单步单调用；同轮多发其余调用逐个顺延，仍各占一步）。
+    待审素材 = 全片设定图（角色/场景/道具/色调卡）+ 音频样本，数量随项目规模增长——固定步数会在
+    看完素材前耗尽，更挤不出加载量规参考与落 review_report 的步数。按素材数动态加步，基础步数留给
+    加载参考、查工件、逐镜审提示词与出报告。非设定图（如生成候选帧）与视频产物不在生成前审查范围，不计步。
+    """
+    n = 0
+    for a in db.scalars(select(Asset).where(Asset.project_id == project.id,
+                                            Asset.kind.in_(("image", "audio")))).all():
+        if a.kind == "audio" or _is_design_asset(a):
+            n += 1
+    return base + n
+
+
 def snapshot(db, project, full_story: bool = False) -> dict:
     """工件快照：DB 实时事实的确定性投影（Worker 任务书附件）。
 
@@ -458,14 +490,20 @@ def snapshot(db, project, full_story: bool = False) -> dict:
                        "audio_refs": jload(s.audio_refs_json, []),
                        "status": s.status,
                        "chosen_asset_id": s.chosen_asset_id,
+                       # 所选产物的自动技术检测结论（黑帧/冻结/静音/爆音等，归档时探测）：不合格的条在这里标出来
+                       "tech_flags": tech_flags_of(db, s.chosen_asset_id),
                        "review_pass": jload(s.last_review_json, {}).get("pass"),
                        "review_suggestion": jload(s.last_review_json, {}).get("suggestion")} for s in shots],
         }
     assets = db.scalars(select(Asset).where(Asset.project_id == project.id)
                         .order_by(Asset.created_at.desc()).limit(15)).all()
+    # 工作台换过版的旧版本不进快照：分镜绑定已由新版本接管（素材库每条版本链也只列最新一版），
+    # 留着只会让 Worker 把老照片重新登记进 anchors / refs
+    newer = latest_versions(db, project.id)
+    assets = [a for a in assets if a.id not in newer]
     # 最近 15 个之外补齐全片设定图：它们是全片参考基准（anchors 登记的来源），长项目里会被之后生成的
     # 视频与语音样本挤出前 15——Worker 看不到场景锚点图就不会把它登记进 anchors
-    seen = {a.id for a in assets}
+    seen = {a.id for a in assets} | set(newer)
     extra = [a for a in db.scalars(select(Asset).where(Asset.project_id == project.id, Asset.kind == "image")
                                    .order_by(Asset.created_at.desc()).limit(SNAPSHOT_IMAGE_SCAN)).all()
              if a.id not in seen and _is_design_asset(a)]
@@ -538,13 +576,15 @@ async def run_worker(db, session, project, role: str, task: str,
     tool_names = [t for t in spec["tools"] if not (paused_at_start and t in GENERATION_TOOLS)]
     schemas = registry.openai_schemas(tool_names)
     model = config.default_model(spec["model"])
+    # 审查官步数随待审素材数动态加步（review_asset 逐份占一步），其余角色用固定预算
+    max_steps = reviewer_step_budget(db, project, spec["max_steps"]) if role == "reviewer" else spec["max_steps"]
     events.emit(db, session.id, "worker_start", {
         "role": role, "task": task[:200], "resumed": state is not None,
         **({"paused": True} if paused_at_start else {})})
     fail_key = None       # 重复失败熔断：上一失败调用的（工具名, 参数）
     fail_count = 0
 
-    for _ in range(max(1, spec["max_steps"] - steps)):
+    for _ in range(max(1, max_steps - steps)):
         if guardrails.stop_requested(session.id):
             # 用户点停止：Worker 立即让位，外层 Supervisor 同步收尾（在途任务自然结束）
             summary = "用户已停止本轮：Worker 中断推进，未提交新生成任务。"

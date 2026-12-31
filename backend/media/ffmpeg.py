@@ -156,6 +156,146 @@ async def extract_edge_frame(video_path: str | Path, out: str | Path, position: 
     return str(out)
 
 
+async def extract_edge_frames(video_path: str | Path, out_dir: str | Path, position: str = "first",
+                              n: int = 3, window: float = 1.0) -> list[str]:
+    """抽开头/结尾一小段里的 n 帧（接缝与整段检查的证据面：只看一张首尾帧，看不出动作走向、光线变化与闪帧）。
+
+    开头取前 window 秒、结尾取末 window 秒，按 fps=n/window 均匀取；短视频的窗口自动收到时长的一半以内。
+    结尾的最后一帧换成真正的末帧（切点落在这一帧上）。帧数不足时有多少取多少。
+    """
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    dur = await probe_duration(video_path)
+    w = max(0.2, min(window, dur / 2)) if dur > 0 else window
+    pattern = out_dir / "f_%02d.jpg"
+    vf = f"fps={n / w:.4f}"
+    if position == "first":
+        await run("-t", f"{w:.3f}", "-i", str(video_path), "-vf", vf, "-q:v", "2", str(pattern))
+    else:
+        await run("-sseof", f"-{w:.3f}", "-i", str(video_path), "-vf", vf, "-q:v", "2", str(pattern))
+    paths = sorted(out_dir.glob("f_*.jpg"))
+    if not paths:
+        raise RuntimeError(f"抽不到帧: {video_path}")
+    if position != "first":
+        await extract_edge_frame(video_path, paths[-1], "last")
+    picked = paths[:n] if position == "first" else paths[-n:]
+    return [str(p) for p in picked]
+
+
+# 自动技术检测的判定阈值：只有整条不可用的技术性失败才算硬性（合成闸门拦，见 TECH_HARD_FLAGS）；
+# 无音轨、爆音、开头黑帧、结尾冻结、几乎静音只标记（可能是有意为之或由合成统一处理），供 Supervisor 与用户参考
+TECH_HARD_FLAGS = ("black_total", "frozen_total")
+TECH_FLAG_LABELS = {
+    "no_audio": "无音轨", "black_total": "整条大部分是黑帧", "frozen_total": "整条大部分是冻结帧",
+    "clipping": "爆音（真峰值到 0 dB）", "black_open": "开头黑帧", "frozen_close": "结尾冻结",
+    "mostly_silent": "几乎全程静音",
+}
+_BLACK_TOTAL = 0.6        # 黑帧累计占整条时长的比例
+_FREEZE_TOTAL = 0.5       # 冻结帧累计占整条时长的比例
+_SILENT = 0.8             # 有音轨却几乎不出声：静音累计占比
+_CLIP_DB = 0.0            # 真峰值（dBTP）达到 0 dB 视为爆音
+
+
+def tech_labels(flags) -> list[str]:
+    """技术检测标记 → 中文说明（未知标记原样保留）。"""
+    return [TECH_FLAG_LABELS.get(f, f) for f in flags or []]
+
+
+def _detect_spans(text: str, key: str) -> list[tuple[float, float]]:
+    """解析 blackdetect / freezedetect / silencedetect 的日志对（<key>_start 与 <key>_end 成对出现，
+    数值后可带空格）；文件在检测段中途结束时没有 end，按 -1 记，由调用方用总时长补齐。"""
+    out, start = [], None
+    for m in re.finditer(rf"{key}_(?:start|end):\s*(-?[\d.]+)", text):
+        if m.group(0).startswith(f"{key}_start"):
+            if start is not None:
+                out.append((start, -1.0))
+            start = float(m.group(1))
+        elif start is not None:
+            out.append((start, float(m.group(1))))
+            start = None
+    if start is not None:
+        out.append((start, -1.0))
+    return out
+
+
+def _parse_tech(text: str) -> dict:
+    """解析 ffmpeg 检测日志（blackdetect/freezedetect/silencedetect/ebur128）为结构化结果。"""
+    info = _parse_probe(text)
+    d = float(info["duration_sec"] or 0)
+    spans = {k: [(s, e if e >= 0 else d) for s, e in _detect_spans(text, k)]
+             for k in ("black", "freeze", "silence")}
+
+    def total(items):
+        return sum(max(0.0, e - s) for s, e in items)
+
+    def ratio(sec):
+        return round(min(1.0, sec / d), 3) if d > 0 else 0.0
+
+    def as_list(items):
+        return [{"start": round(s, 2), "end": round(e, 2)} for s, e in items]
+
+    # 响度与真峰值取 ebur128 的汇总段：逐帧日志里也有 I: … LUFS，不能拿第一行当整条响度
+    summary = text[text.rfind("Summary:"):] if "Summary:" in text else ""
+    lufs = re.search(r"I:\s*(-?[\d.]+|-?inf)\s*LUFS", summary)
+    peak = re.search(r"Peak:\s*(-?[\d.]+|-?inf)\s*dBFS", summary)
+    fps = re.search(r"Video:.*?(\d+(?:\.\d+)?)\s*fps", text)
+
+    def num(m):
+        try:
+            v = float(m.group(1))
+        except (TypeError, ValueError):
+            return None
+        return v if v == v and abs(v) != float("inf") else None     # 数字静音时是 -inf：JSON 里不放非有限数
+
+    black_s, freeze_s, silence_s = (total(spans[k]) for k in ("black", "freeze", "silence"))
+    flags = []
+    if not info["has_audio"]:
+        flags.append("no_audio")
+    elif d > 0 and silence_s / d >= _SILENT:
+        flags.append("mostly_silent")
+    if d > 0 and black_s / d >= _BLACK_TOTAL:
+        flags.append("black_total")
+    elif any(s <= 0.05 and e >= 0.3 for s, e in spans["black"]):
+        flags.append("black_open")
+    if d > 0 and freeze_s / d >= _FREEZE_TOTAL:
+        flags.append("frozen_total")
+    elif any(e >= d - 1.0 and e - s >= 1.0 for s, e in spans["freeze"]):
+        flags.append("frozen_close")
+    pk = num(peak) if peak else None
+    if pk is not None and pk >= _CLIP_DB:
+        flags.append("clipping")
+    return {"duration_sec": round(d, 2), "fps": num(fps) if fps else None, "has_audio": info["has_audio"],
+            "black": as_list(spans["black"]), "black_ratio": ratio(black_s),
+            "freezes": as_list(spans["freeze"]), "freeze_ratio": ratio(freeze_s),
+            "silences": as_list(spans["silence"]), "silence_ratio": ratio(silence_s),
+            "lufs": num(lufs) if lufs else None, "true_peak_db": pk, "flags": flags}
+
+
+async def tech_check(path: str | Path) -> dict:
+    """自动技术检测（每条视频归档后、成片后各跑一次）：整条解码一遍，探测黑帧 / 冻结帧 / 静音 / 响度与真峰值，
+    并从流信息取帧率。只做客观探测并给出标记（flags）：
+    硬性失败（TECH_HARD_FLAGS，合成闸门拦）：black_total 整条大部分是黑帧、frozen_total 整条大部分是冻结帧；
+    只标记：no_audio 无音轨（这条可能本就不要声音）、clipping 真峰值到 0 dB（合成时会统一响度并限峰）、
+    black_open 开头黑帧、frozen_close 结尾冻结、mostly_silent 几乎全程静音。
+    探测失败抛异常，由调用方兜底（检测不是归档/合成的前置条件）。"""
+    proc = await asyncio.create_subprocess_exec(
+        ffmpeg_bin(), "-hide_banner", "-nostats", "-i", str(path),
+        "-vf", "blackdetect=d=0.2:pix_th=0.10,freezedetect=n=0.003:d=1.0",
+        "-af", "silencedetect=n=-50dB:d=1.0,ebur128=peak=true",
+        "-f", "null", "-",
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        _, err = await asyncio.wait_for(proc.communicate(), RUN_TIMEOUT_SEC)
+    except asyncio.TimeoutError:
+        proc.kill()
+        await proc.wait()
+        raise RuntimeError(f"技术检测超时: {path}")
+    if proc.returncode != 0:
+        raise RuntimeError(f"技术检测失败: {err.decode(errors='ignore')[:500]}")
+    return _parse_tech(err.decode(errors="ignore"))
+
+
 async def thumbnail(src: str | Path, out: str | Path, is_video: bool):
     if is_video:
         await run("-ss", "0.5", "-i", str(src), "-frames:v", "1", "-vf", "scale=320:-2", str(out))

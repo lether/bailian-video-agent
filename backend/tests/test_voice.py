@@ -314,6 +314,11 @@ async def test_voice_note_after_binding_block_and_legacy_tail(db, project, sessi
     note = "林小满的说话音色参考 @音频1，不使用原台词、音乐或其他声音。"
     head, binding, shots = body.split("\n", 2)          # 概要 / 素材绑定 / 两段分镜
     assert shot.prompt == f"{head}\n{binding}\n{note}\n{shots}"   # 紧跟外观绑定行：图在前、音色在后
+    # 提示词页展示的提示词与落库/提交同一位置（展示层曾把音色句硬拼到正文末尾，与实际提交不一致）
+    client = TestClient(app)
+    db.commit()
+    shown = {s["idx"]: s for s in client.get(f"/api/projects/{project.id}/storyboards").json()[0]["shots"]}[0]["prompt"]
+    assert shown == f"{head}\n{binding}\n{note}\n{shots}" and shown.index(note) < shown.index("0–4 秒：")
     assert generation.place_voice_note("0–4 秒：林小满低头搅动咖啡。", note) == f"{note}\n0–4 秒：林小满低头搅动咖啡。"   # 没有绑定块的条：写在分镜段之前
 
     # 按角色成组（用户裁定）：两个角色各有一行外观绑定 → 各自的音色句紧跟自己的那一行（图在前、音色在后）；

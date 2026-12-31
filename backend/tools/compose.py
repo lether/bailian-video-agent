@@ -61,26 +61,43 @@ async def compose_video(ctx, args):
     if missing:
         return {"error": f"以下镜头尚无可用产物，请先生成: {sorted(set(missing))}"}
 
-    # 合成闸门：只有被检查明确判为不合格（pass=false）的入片镜头不得混入成片（force 需用户确认豁免）。
+    # 合成闸门：被检查明确判为不合格（pass=false）的入片镜头，或产物被自动技术检测判为整条不可用
+    # （meta.tech.flags 含硬性标记：整条大部分是黑帧 / 冻结帧）的入片镜头，不得混入成片（force 需用户确认豁免）。
     # 未检查的镜头不拦：审查发生在生成之前，产物由用户预览定夺，不强制生成后核查。预览是草稿展示不受闸。
     # 素材片段是用户亲手放进时间线的素材，不属于任何镜头，不参与闸门。同一镜头剪成几段时按镜头去重
     failed = sorted({s.idx for _, s, _ in picked
                      if s is not None and jload(s.last_review_json, {}).get("pass") is False})
-    if failed and not ctx.confirm_override and not preview:
+    tech_failed: dict[int, list[str]] = {}
+    for _, s, a in picked:
+        if s is None:
+            continue
+        flags = (jload(a.meta_json, {}).get("tech") or {}).get("flags") or []
+        hard = [f for f in ffmpeg.TECH_HARD_FLAGS if f in flags]
+        if hard and s.idx not in tech_failed:
+            tech_failed[s.idx] = hard
+    blocked = sorted(set(failed) | set(tech_failed))
+    if blocked and not ctx.confirm_override and not preview:
+        reasons = (f"镜头 {'、'.join(str(i) for i in failed)} 的检查结论为不合格" if failed else "") \
+            + ("；" if failed and tech_failed else "") \
+            + (f"镜头 {'、'.join(str(i) for i in tech_failed)} 的产物技术检测不合格（"
+               + "；".join(f"镜头 {i}：{'、'.join(ffmpeg.tech_labels(v))}" for i, v in tech_failed.items()) + "）"
+               if tech_failed else "")
         if args.get("force"):
             raise ConfirmationRequired("review_override", {
                 "unreviewed_shots": failed,
-                "question": "有镜头检查不合格，仍要强制合成吗？",
-                "message": f"镜头 {'、'.join(str(i) for i in failed)} 的检查结论为不合格，强制合成需要你确认。",
+                "tech_failed_shots": tech_failed,
+                "question": ("有镜头检查或技术检测不合格，仍要强制合成吗？" if tech_failed
+                             else "有镜头检查不合格，仍要强制合成吗？"),
+                "message": reasons + "，强制合成需要你确认。",
                 "options": [
                     {"label": "仍要强制合成", "approve": True},
                     {"label": "先不合成，处理这些镜头", "approve": False},
                 ],
                 "hint": "想先怎么处理这些镜头？写在这里",
             })
-        return {"error": f"合成闸门：镜头 {failed} 的检查结论为不合格。"
+        return {"error": f"合成闸门：{reasons}。"
                          "请向用户说明并等用户决定（重做该镜或确认强制合成）；确需强制合成传 force=true（将触发用户确认）。",
-                "blocked_shots": failed}
+                "blocked_shots": blocked, "tech_failed_shots": tech_failed}
 
     audio_path = None
     if args.get("audio_asset_id"):
@@ -189,6 +206,18 @@ async def compose_video(ctx, args):
             fades_sum += float(s.get("fade_sec") or 0) if s.get("transition") == "xfade" else 0.0
         if est > fades_sum:
             info = {**info, "duration_sec": round(est - fades_sum, 2), "duration_estimated": True}
+    # 成片后再跑一次自动技术检测（每条生成后、成片后各一次），结论随成片入库。成片已经生成，这里不拦，
+    # 只把整条不可用级别的标记写进说明交用户定夺；检测失败不影响入库
+    tech_note = ""
+    try:
+        tech = await ffmpeg.tech_check(out)
+    except Exception:
+        tech = None
+    if tech:
+        info = {**info, "tech": tech}
+        hard = [f for f in ffmpeg.TECH_HARD_FLAGS if f in tech.get("flags", [])]
+        if hard:
+            tech_note = "注意：成片技术检测发现" + "、".join(ffmpeg.tech_labels(hard)) + "，建议检查后再发布。"
     asset = archive.register_local(
         ctx.db, ctx.project.id, out, "video", source="composed",
         description=args.get("description", f"成片：{sb.spec_json[:60]}"),
@@ -202,14 +231,16 @@ async def compose_video(ctx, args):
         out.with_name(f"preview_{plan.id}.mp4").unlink(missing_ok=True)
     return {"asset_id": asset.id, "path": str(out), "shots": len(clips),
             "edit_plan_id": plan.id if plan else None,
-            "note": "成片已入库，可在素材面板播放/下载。" + plan_note}
+            "note": "成片已入库，可在素材面板播放/下载。" + plan_note + tech_note}
 
 
 registry.register(
     "compose_video", "按分镜顺序把各镜头已选产物拼接为成片，输出 MP4 并入库。"
     "长视频传 edit_plan_id 执行剪辑计划（逐缝转场/裁剪/调色/字幕烧录/J-cut/BGM）；直接模式可配乐/全局叠化。"
     "剪辑计划 order 里可混排素材片段（\"a:<asset_id>\"，上传/生成的任意视频）。"
-    "合成闸门只拦被检查明确判为不合格的入片镜头（pass=false），未检查的镜头不拦；拦截时向用户说明并等用户决定，不要自行重生成。",
+    "合成闸门拦两类入片镜头：检查结论为不合格（pass=false），或产物自动技术检测判为整条不可用（整条大部分是黑帧/冻结帧）；"
+    "未检查、没有硬性技术问题的镜头不拦。拦截时向用户说明并等用户决定，不要自行重生成。"
+    "成片入库后会再跑一次技术检测，结果在返回的 note 里提示。",
     {"type": "object", "properties": {
         "storyboard_id": {"type": "string"},
         "edit_plan_id": {"type": "string", "description": "剪辑计划 ID（长视频必传，执行逐缝转场/裁剪/调色/声音计划）"},
@@ -218,7 +249,7 @@ registry.register(
                        "description": "成片分辨率；不传用项目设定的分辨率"},
         "crossfade_sec": {"type": "number", "minimum": 0, "maximum": 1,
                           "description": "接缝叠化秒数，0=硬切（默认）；分镜接缝预设为 bridge 的缝可用 0.3-0.5"},
-        "force": {"type": "boolean", "description": "对检查结论为不合格的入片镜头强制合成（触发用户确认）"},
+        "force": {"type": "boolean", "description": "对检查不合格或技术检测不合格的入片镜头强制合成（触发用户确认）"},
         "description": {"type": "string"},
     }, "required": ["storyboard_id"]},
     compose_video,

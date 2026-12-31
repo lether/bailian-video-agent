@@ -26,7 +26,8 @@ async def test_schema_type_validation(db, session):
 
 
 async def test_compose_review_gate(db, project, session):
-    """合成闸门只拦「检查结论明确为不合格」的入片镜头：未检查不拦（审查在生成前，产物由用户预览定夺）。"""
+    """合成闸门只拦「检查结论明确为不合格」的入片镜头：未检查不拦（生成后的检查只在用户明确要求时做，
+    未检查的产物由用户预览定夺）。"""
     sb = Storyboard(project_id=project.id, version=1, status="confirmed")
     db.add(sb)
     db.flush()
@@ -58,6 +59,46 @@ async def test_compose_review_gate(db, project, session):
     r = await registry.dispatch(db, session, {
         "id": "c2", "name": "compose_video", "arguments": json.dumps({"storyboard_id": sb.id})})
     assert "合成闸门" not in str(r.get("error", ""))
+
+
+async def test_compose_tech_gate(db, project, session):
+    """自动技术检测接入合成闸门：产物被检测判为整条不可用（大部分是黑帧 / 冻结帧）的入片镜头拦下并逐镜说明；
+    只标记类问题（无音轨 / 爆音 / 开头黑帧 / 结尾冻结 / 几乎静音）与没检测过的旧产物不拦；
+    force 挂起等用户确认（带 tech_failed_shots），拦截不驱动自动重生成。"""
+    sb = Storyboard(project_id=project.id, version=1, status="confirmed")
+    db.add(sb)
+    db.flush()
+    db.add_all([
+        Asset(id="clip-ok", project_id=project.id, kind="video", source="generated", path="/nonexistent-ok.mp4",
+              meta_json=jdump({"tech": {"flags": ["no_audio", "clipping"]}})),
+        Asset(id="clip-frozen", project_id=project.id, kind="video", source="generated",
+              path="/nonexistent-frozen.mp4", meta_json=jdump({"tech": {"flags": ["frozen_total"]}})),
+    ])                        # 两条分镜：未到长视频规模，合成不走剪辑计划闸门（只验合成闸门本身）
+    db.flush()
+    db.add_all([Shot(storyboard_id=sb.id, idx=0, prompt="镜头零", chosen_asset_id="clip-ok", status="done"),
+                Shot(storyboard_id=sb.id, idx=1, prompt="镜头一", chosen_asset_id="clip-frozen", status="done")])
+    db.flush()
+
+    call = {"id": "c1", "name": "compose_video", "arguments": json.dumps({"storyboard_id": sb.id})}
+    r = await registry.dispatch(db, session, call)
+    assert r.get("blocked_shots") == [1] and r.get("tech_failed_shots") == {1: ["frozen_total"]}
+    assert "镜头 1 的产物技术检测不合格（镜头 1：整条大部分是冻结帧）" in r["error"]
+    assert "镜头 0" not in r["error"]                          # 只标记类问题（无音轨 / 爆音）不拦
+    assert "重生成" not in r["error"]                          # 拦截只呈报并等用户决定
+
+    call["arguments"] = json.dumps({"storyboard_id": sb.id, "force": True})
+    with pytest.raises(ConfirmationRequired) as ei:
+        await registry.dispatch(db, session, call)
+    assert ei.value.reason == "review_override"
+    assert ei.value.detail["tech_failed_shots"] == {1: ["frozen_total"]} and ei.value.detail["unreviewed_shots"] == []
+    assert ei.value.detail["question"] == "有镜头检查或技术检测不合格，仍要强制合成吗？"
+
+    # 硬性标记摘掉后闸门放行：只标记类问题（镜头 0 的无音轨 / 爆音）与没检测过的产物（归档时检测失败的旧产物）不拦
+    db.get(Asset, "clip-frozen").meta_json = jdump({})
+    db.flush()
+    r = await registry.dispatch(db, session, {
+        "id": "c2", "name": "compose_video", "arguments": json.dumps({"storyboard_id": sb.id})})
+    assert "合成闸门" not in str(r.get("error", "")) and "blocked_shots" not in r
 
 
 async def test_single_call_deferral(db, session, monkeypatch):

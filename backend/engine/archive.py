@@ -67,6 +67,13 @@ async def archive_url(db, project_id: str, url: str, kind: str, source: str = "g
             extra = await ffmpeg.probe_info(dest)
         except Exception:
             pass
+        try:
+            # 自动技术检测（每条视频归档后跑一次）：黑帧 / 冻结帧 / 静音 / 爆音的结论随素材入库
+            # （meta.tech.flags，合成闸门与 Supervisor 快照都读它）。检测失败不影响归档：
+            # 产物已落盘并通过可解码校验，不能因为探测出错把已付费的产物丢掉
+            extra["tech"] = await ffmpeg.tech_check(dest)
+        except Exception:
+            pass
     asset = Asset(
         id=aid, project_id=project_id, kind=kind, source=source,
         path=str(dest), thumb_path=str(thumb) if thumb else None,

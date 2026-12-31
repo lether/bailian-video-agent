@@ -387,7 +387,7 @@ textarea.sp-in { display: block; resize: none; overflow: hidden; min-height: 1.8
 .desc-edit:empty:before { content: attr(data-ph); color: var(--faint) }
 .desc-edit .mc { user-select: none }
 .sb-row .desc .meta { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 6px; color: var(--dim); font-size: 11px }
-/* 音色参考提示：「音色参考」句由系统按角色音色绑定写进提示词素材绑定块末尾（分镜段之前）、生成时附带声音样本（只借音色），不是手写的引用 */
+/* 音色参考提示：「音色参考」句由系统按角色音色绑定写进提示词素材绑定块、紧跟角色外观绑定行、生成时附带声音样本（只借音色），不是手写的引用 */
 .sb-row .desc .meta .vnote { color: var(--lime-ink); cursor: help }
 .sb-row .refs { display: flex; gap: 8px; flex-wrap: wrap }
 /* 引用素材按行换排：一行三张，多出的往下排（右束内宽 184 = 3×56 + 2×8），不横滚不挤占提示词 */

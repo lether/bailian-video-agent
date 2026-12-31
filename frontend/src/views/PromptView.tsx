@@ -188,7 +188,7 @@ function PromptBody() {
           achip(
             v.asset_id,
             v.character,
-            `${v.character}的固定音色 · 素材绑定之后音色参考句里的 @音频${v.num}，只借用音色；点击试听，再点暂停`,
+            `${v.character}的固定音色 · 角色外观绑定后音色参考句里的 @音频${v.num}，只借用音色；点击试听，再点暂停`,
             "v" + v.asset_id,
           ),
         ),
@@ -205,9 +205,9 @@ function PromptBody() {
           </span>
         )),
     );
-    // 框下说明：音色参考句是系统按角色音色绑定写进提示词素材绑定块末尾（分镜段之前）的，换音色后提示词随之更新
+    // 框下说明：音色参考句是系统按角色音色绑定写进提示词素材绑定块、紧跟角色外观绑定行的，换音色后提示词随之更新
     const vnote = (s.voice_refs || []).length ? (
-      <span className="vnote" title={"已写在素材绑定之后：\n" + (s.voice_note || "")}>
+      <span className="vnote" title={"已写在角色外观绑定之后：\n" + (s.voice_note || "")}>
         音色参考：{s.voice_refs.map((v: any) => `${v.character} @音频${v.num}`).join("、")} · 已写入提示词，生成时附带声音样本
       </span>
     ) : null;

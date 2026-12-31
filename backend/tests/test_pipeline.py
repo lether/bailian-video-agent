@@ -106,7 +106,7 @@ async def test_multi_character_voice_refs_in_one_entry(db, session, project):
     line = "的说话音色参考 @音频{}，不使用原台词、音乐或其他声音。"
     tail = ("甲" + line).format(1, 1) + "\n" + ("乙" + line).format(2, 2)
     both_head, both_rest = both.split("\n", 1)
-    assert s_both.prompt == both_head + "\n" + tail + "\n" + both_rest   # 逐人一句、按绑定顺序编号，写在素材绑定之后、分镜段之前
+    assert s_both.prompt == both_head + "\n" + tail + "\n" + both_rest   # 逐人一句、按绑定顺序编号，接在该条绑定行之后（按角色成组）
     assert generation.strip_voice_note(s_both.prompt) == both   # 正文（条首设定 + 一镜一段）原样还原
     assert s_a.prompt == only_a + "\n" + ("甲" + line).format(1, 1)   # 单行正文：音色参考句接在该行之后
     assert "乙" not in s_a.prompt.split("\n")[-1]      # 没出镜的已绑定角色不带音色参考句

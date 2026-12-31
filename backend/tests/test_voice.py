@@ -2,11 +2,11 @@
 
 口径：
 - 绑定是项目级的（Project.voices_json），不写回逐镜 audio_refs：换样本后重新生成即生效
-- 只借用音色：音色参考句由系统按官方句式写进参考素材绑定块末尾（分镜段之前），台词仍按分镜所写
+- 只借用音色：音色参考句由系统按官方句式写进参考素材绑定块、紧跟该角色的外观绑定行，台词仍按分镜所写
 - 显式 audio_refs 在前（分镜已按数组顺序写好 @音频N），自动附带的音色样本排在其后；
   已绑定的音色样本被挂进逐镜 audio_refs 时不重复加，音色参考句照写（编号沿用它在数组里的位置）
 - 提示词页「引用音频」与生成实际提交同源：分镜接口按当前绑定与本镜提示词给出将附带的样本和追加句（voice_refs / voice_note）
-- 「音色参考」句由系统写进分镜提示词的参考素材绑定块末尾（角色先绑图片、再绑音色；落库/改稿/界面直改时按当前绑定重写，生成前再对齐一次）：
+- 「音色参考」句由系统写进分镜提示词的参考素材绑定块、按角色成组紧跟该角色的外观绑定行（角色先绑图片、再绑音色；落库/改稿/界面直改时按当前绑定重写，生成前再对齐一次）：
   提示词师不用逐镜挂音频，提示词页看到的就是提交给模型的
 - 官方接口规定首帧与参考音频互斥：普通首帧镜头改参考模式，首尾帧咬合镜头保持严格首帧、不附带音频
 """
@@ -238,7 +238,7 @@ async def test_storyboard_view_exposes_voice_refs(db, project, session, monkeypa
 
 
 async def test_voice_note_written_into_shot_prompt(db, project, session, monkeypatch):
-    """「音色参考」句写进分镜提示词（提示词师不用逐镜挂音频）：已绑定音色的角色出镜的镜头，落库时系统就在提示词的素材绑定块末尾写好这一句
+    """「音色参考」句写进分镜提示词（提示词师不用逐镜挂音频）：已绑定音色的角色出镜的镜头，落库时系统就在提示词的素材绑定块里按角色写好这一句
     （没出镜的镜头不带；逐镜 audio_refs 不变，仍是项目级绑定）；改稿带回旧句不重复；换绑后改稿/界面直改/生成前都按当前绑定重写，
     编号跟着音频数组走；提示词页展示的提示词就是提交给模型的正文加这一句。"""
     await _fake_resolve(monkeypatch)
@@ -298,9 +298,9 @@ async def test_voice_note_written_into_shot_prompt(db, project, session, monkeyp
 
 
 async def test_voice_note_after_binding_block_and_legacy_tail(db, project, session, monkeypatch):
-    """音色参考句写在参考素材绑定块末尾（角色先绑图片、再绑音色）：多行正文放在概要句、素材绑定之后、第一段分镜之前，
-    生成时拼上全局块后仍落在绑定块末尾而不是全局块之后；旧版写在末尾的产线句式（「[声音参考] …只借用音色…」）
-    落库/改稿时照样被认出，并按当前绑定重写到绑定块末尾，不重复。"""
+    """音色参考句按角色写进参考素材绑定块（角色先绑图片、再绑音色）：多行正文里紧跟该角色的外观绑定行，没有外观绑定行时接在绑定块末尾、第一段分镜之前，
+    生成时拼上全局块后仍在绑定块里而不是全局块之后；旧版写在末尾的产线句式（「[声音参考] …只借用音色…」）
+    落库/改稿时照样被认出，并按当前绑定重写到绑定块里，不重复。"""
     await _fake_resolve(monkeypatch)
     v1 = _mk_asset(db, project, "/tmp/liniao.mp3")
     assert (await _bind(db, session, "林小满", v1.id, "v1"))["ok"]
@@ -313,12 +313,26 @@ async def test_voice_note_after_binding_block_and_legacy_tail(db, project, sessi
     shot = db.get(Shot, r["shots"][0]["shot_id"])
     note = "林小满的说话音色参考 @音频1，不使用原台词、音乐或其他声音。"
     head, binding, shots = body.split("\n", 2)          # 概要 / 素材绑定 / 两段分镜
-    assert shot.prompt == f"{head}\n{binding}\n{note}\n{shots}"   # 素材绑定之后、第一段分镜之前：图片在前、音色在后
+    assert shot.prompt == f"{head}\n{binding}\n{note}\n{shots}"   # 紧跟外观绑定行：图在前、音色在后
     assert generation.place_voice_note("0–4 秒：林小满低头搅动咖啡。", note) == f"{note}\n0–4 秒：林小满低头搅动咖啡。"   # 没有绑定块的条：写在分镜段之前
+
+    # 按角色成组（用户裁定）：两个角色各有一行外观绑定 → 各自的音色句紧跟自己的那一行（图在前、音色在后）；
+    # 没有外观绑定行的角色接在绑定块末尾；还原后正文原样
+    grouped = ("一段剧情短片，雨夜茶馆里阿满把怀表还给栓伯。\n阿满的五官、发型与配色参考 @图3，只取外观。\n栓伯的五官参考 @图4，只取外观。\n"
+               "茶馆参考 @图5。\n【声音参考】@音频1｜雨声。\n0–4 秒：阿满坐下。")
+    n_am, n_sb = ("阿满的说话音色参考 @音频2，不使用原台词、音乐或其他声音。", "栓伯的说话音色参考 @音频3，不使用原台词、音乐或其他声音。")
+    placed = generation.place_voice_note(grouped, n_am + "\n" + n_sb)
+    assert placed == ("一段剧情短片，雨夜茶馆里阿满把怀表还给栓伯。\n阿满的五官、发型与配色参考 @图3，只取外观。\n" + n_am
+                      + "\n栓伯的五官参考 @图4，只取外观。\n" + n_sb + "\n茶馆参考 @图5。\n【声音参考】@音频1｜雨声。\n0–4 秒：阿满坐下。")
+    assert generation.strip_voice_note(placed) == grouped
+    no_img = grouped.replace("栓伯的五官参考 @图4，只取外观。\n", "")
+    assert generation.place_voice_note(no_img, n_am + "\n" + n_sb) == (
+        "一段剧情短片，雨夜茶馆里阿满把怀表还给栓伯。\n阿满的五官、发型与配色参考 @图3，只取外观。\n" + n_am
+        + "\n茶馆参考 @图5。\n【声音参考】@音频1｜雨声。\n" + n_sb + "\n0–4 秒：阿满坐下。")   # 栓伯没有外观绑定行：接在绑定块末尾
     assert generation.strip_voice_note(shot.prompt) == body
     assert generation.place_voice_note("林小满低头搅动咖啡", "") == "林小满低头搅动咖啡"   # 没有音色参考句：原样返回
 
-    # 生成：全局块在前、本镜正文在后，音色参考句仍落在素材绑定之后、分镜段之前，而不是全局块之后
+    # 生成：全局块在前、本镜正文在后，音色参考句仍落在素材绑定里、分镜段之前，而不是全局块之后
     await registry.dispatch(db, session, _call("storyboard_confirm", {"storyboard_id": r["storyboard_id"]}, "c2"))
     sb = db.get(Storyboard, r["storyboard_id"])
     sb.spec_json = jdump({"style": "写实电影感，低饱和", "characters": "林小满：二十多岁女孩，黑色短发"})
@@ -328,7 +342,7 @@ async def test_voice_note_after_binding_block_and_legacy_tail(db, project, sessi
     assert sent.index("[全局风格]") < sent.index("林小满外观参考@图1") < sent.index("林小满的说话音色参考 @音频1") < sent.index("0–4 秒：")
     assert sent.endswith(f"{note}\n{shots}") and sent.count("说话音色参考") == 1
 
-    # 旧数据：音色参考句还是产线句式、写在末尾 → 落库时被认出，按当前绑定重写到绑定块末尾，旧句不残留
+    # 旧数据：音色参考句还是产线句式、写在末尾 → 落库时被认出，按当前绑定重写到绑定块里，旧句不残留
     legacy = body + "\n[声音参考] 林小满的说话音色参考@音频1，只借用音色，不使用@音频1 的原台词、背景音乐或其他声音；台词按本镜所写。"
     r2 = await registry.dispatch(db, session, _call("storyboard_create", {"shots": [{"prompt": legacy}]}))
     shot2 = db.get(Shot, r2["shots"][0]["shot_id"])

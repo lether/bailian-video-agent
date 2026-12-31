@@ -91,8 +91,8 @@ def with_voices(audio_ids: list[str], voice_of: dict[str, str]) -> list[str]:
 
 def voice_ref_note(voice_of: dict[str, str], audio_ids: list[str]) -> str:
     """系统写入的音色参考句（官方「音色参考」写法）：只借音色，不使用原台词、音乐或其他声音。编号 = 音频数组里的序号。
-    写在参考素材绑定块末尾（第一段分镜之前，排在图片绑定与音频绑定之后：角色先绑图片、再绑音色），
-    每个出镜的已绑定角色一句；没有出镜的已绑定角色不带。"""
+    写进参考素材绑定块、按角色成组：紧跟该角色的外观绑定行（含角色名与 @图N 的行）之后，图在前、音色在后；
+    没有外观绑定行的角色接在绑定块末尾（第一段分镜之前），每个出镜的已绑定角色一句；没有出镜的已绑定角色不带。"""
     if not voice_of:
         return ""
     num = {aid: i for i, aid in enumerate(audio_ids, 1)}
@@ -125,9 +125,10 @@ _SHOT_LINE_RE = re.compile(
 
 
 def place_voice_note(prompt: str, note: str) -> str:
-    """把音色参考句写进参考素材绑定块末尾：正文第一条分镜段（时间戳 / 镜头编号领起的行）之前，
-    即「概要 → 图片绑定 → 声音绑定 → 音色参考句 → 逐镜分镜」（角色先绑图片、再绑音色）；
-    正文没有分镜段行（单镜条一段自然语言）时接在第一行之后。没有音色参考句时原样返回。"""
+    """把音色参考句按角色写进参考素材绑定块（用户裁定：按角色成组，图在前、音色在后）：
+    某角色的句子紧跟在绑定块里该角色的外观绑定行（含角色名与 @图N 的行）之后；同一行绑了多个角色时依次接在该行后；
+    没有外观绑定行的角色接在绑定块末尾（正文第一条分镜段之前）；正文没有分镜段行（单镜条一段自然语言）时接在第一行之后。
+    没有音色参考句时原样返回。"""
     if not note:
         return prompt
     lines = prompt.rstrip().split("\n")
@@ -136,13 +137,27 @@ def place_voice_note(prompt: str, note: str) -> str:
         head += 1
     if head >= len(lines):
         return note
+    notes = [ln for ln in note.split("\n") if ln.strip()]
     first_shot = next((i for i in range(head, len(lines)) if _SHOT_LINE_RE.match(lines[i])), None)
-    at = first_shot if first_shot is not None else head + 1
-    return "\n".join([*lines[:at], note, *lines[at:]])
+    has_shot = first_shot is not None
+    start = head if "@图" in lines[head] else head + 1          # 概要行不是绑定行；正文直接以绑定行开头时从它算起
+    bound_end = first_shot if has_shot else len(lines)
+    default_at = first_shot if has_shot else head + 1               # 没有外观绑定行的句子插在哪（行号 = 插在该行之前）
+    at: dict[int, list[str]] = {}
+    for n in notes:
+        name = n.split("的说话音色参考", 1)[0]
+        hit = next((i for i in range(start, bound_end) if "@图" in lines[i] and name in lines[i]), None)
+        at.setdefault(hit + 1 if hit is not None else default_at, []).append(n)
+    out: list[str] = []
+    for i in range(len(lines)):
+        out.extend(at.get(i, []))
+        out.append(lines[i])
+    out.extend(at.get(len(lines), []))
+    return "\n".join(out)
 
 
 def with_voice_note(project, prompt: str, audio_ids: list[str] | None = None) -> str:
-    """按项目当前的角色音色绑定，把音色参考句写进参考素材绑定块末尾（分镜落库/改稿/界面直改/提示词页展示共用）。
+    """按项目当前的角色音色绑定，把音色参考句写进参考素材绑定块、按角色成组（紧跟外观绑定行；分镜落库/改稿/界面直改/提示词页展示共用）。
     正文中出现的已绑定音色的角色各带一句（只借音色）；没有出镜的已绑定角色就不带这一句。
     逐镜显式音频引用排在前面，编号与生成时提交的音频数组一致。"""
     audio_ids = list(audio_ids or [])
@@ -322,7 +337,7 @@ async def generate_video(ctx, args):
         if sb.project_id != ctx.project.id:
             return {"error": "分镜不属于本项目"}
         sp = jload(shot.params_json)
-        # 落库的提示词带着系统写入的音色参考句：先还原成正文，再按当前音色绑定在素材绑定块末尾重写（见 place_voice_note）
+        # 落库的提示词带着系统写入的音色参考句：先还原成正文，再按当前音色绑定写回素材绑定块（见 place_voice_note）
         prompt = strip_voice_note(args.get("prompt") or shot.prompt)
         base_prompt = prompt   # 本镜提示词原文（未拼全局块）：角色固定音色按它匹配出镜的角色
         mode = args.get("mode") or sp.get("mode", "t2v")
@@ -447,8 +462,8 @@ async def generate_video(ctx, args):
 
     ref_urls = await _resolve_refs(ctx, ref_ids, model)
     audio_urls = await _resolve_audio_refs(ctx, audio_ids, model)
-    if voice_of:   # 逐角色写明只借音色：提示词页展示的「音色参考」与这里写入的是同一段文字、同在素材绑定块末尾
-        # 全局块在前、本镜正文在末尾：把正文换成「绑定块 + 音色参考句 + 分镜段」，不让音色句落到全局块之后
+    if voice_of:   # 逐角色写明只借音色：提示词页展示的「音色参考」与这里写入的是同一段文字、同在素材绑定块里
+        # 全局块在前、本镜正文在末尾：把正文换成「绑定块（含音色参考句）+ 分镜段」，不让音色句落到全局块之后
         note = voice_ref_note(voice_of, audio_ids)
         prompt = prompt[: len(prompt) - len(base_prompt)] + place_voice_note(base_prompt, note)
     else:

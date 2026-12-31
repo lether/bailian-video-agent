@@ -416,7 +416,7 @@ async def test_subagent_load_skill_fulltext_and_events(db, project, session, mon
             seen["loaded"] = True
             await kw["on_reasoning"]("先读工艺再核查…")
             return {"text": "", "usage": {}, "tool_calls": [
-                {"id": "s1", "name": "load_skill", "arguments": json.dumps({"name": "happywan-video-prompting"})}]}
+                {"id": "s1", "name": "load_skill", "arguments": json.dumps({"name": "happywan-script-translator"})}]}
         seen["tool"] = messages[-1]["content"]
         return {"text": "核查完成", "tool_calls": [], "usage": {}}
 
@@ -424,9 +424,9 @@ async def test_subagent_load_skill_fulltext_and_events(db, project, session, mon
     r = await subagent.spawn_subagent(ToolContext(db=db, project=project, session=session),
                                       {"task": "读分镜工艺后核查"})
     assert r["summary"] == "核查完成" and r["steps"] == 2
-    assert "可用 Skills" in seen["system"] and "- happywan-video-prompting:" in seen["system"]
+    assert "可用 Skills" in seen["system"] and "- happywan-script-translator:" in seen["system"]
     assert len(seen["tool"]) > config.TOOL_RESULT_CHARS                 # 全文进子代理上下文
-    assert "references/shot-grammar.md" in seen["tool"]               # 末尾参考索引完整
+    assert "references/pipeline-contract.md" in seen["tool"]               # 末尾参考索引完整
     calls = [p for t, p in pushed if t == "worker_call"]
     assert [c["tool"] for c in calls] == ["load_skill"] and calls[0]["role"] == "subagent"
     assert any(t == "worker_thinking" and p["role"] == "subagent" for t, p in pushed)

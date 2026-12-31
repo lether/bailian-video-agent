@@ -10,7 +10,7 @@ description: 剧本创作工艺（故事转剧本/直接写剧本/剧本扩写�
 三层分工（各管一段，不越界）：
 - 故事（story-craft，story-writer）：创作文字故事——人物、情节、章节；故事里不切镜头。
 - 剧本（本 Skill，screenwriter）：把故事变成能拍的制作台本——逐镜四行：标题行（镜头 N — X秒）/机位行（景别/角度/叙事功能/运镜，全中文）/画面（制作级详细描述，台词写在画面里人物开口的动作节点上）/声音（环境、音效各成一段）；一条一条、空行分隔；相邻两镜之间的转场在上一镜末尾用一句文字说明。
-- 提示词（happywan-video-prompting，storyboarder）：据剧本机位行默认采纳并细化——把景别运镜写成 HappyWan 标准、可直接生成的镜头提示词，接缝与最终时长由它定。
+- 提示词（happywan-script-translator，storyboarder）：据剧本机位行默认采纳并细化——把景别运镜写成 HappyWan 标准、可直接生成的镜头提示词，接缝与最终时长由它定。
 
 阶段顺序与闸门以工具闸门报错（missing_stage）与 pipeline_get 阶段推导为准。
 工艺来源：有机融合 novel-to-drama 改编法则（高密度/强情绪/强钩子）+ screenplay-writer 剧本写作工艺

@@ -38,46 +38,47 @@ def test_builtin_skills_all_bound():
     assert not unbound, f"未被任何 Worker 使用的内置 Skill: {unbound}"
 
 
-def test_prompt_recipes_merged_into_happywan_video_prompting():
-    """提示词师的两个 Skill 已合并为一个（用户裁定）：原按需加载的官方写法模式库 happywan-prompt-recipes 并入主 Skill
-    happywan-video-prompting——常用写法（逐要素写作标准、官方参考图片 9 模式与参考音频 5 任务、空间移动与道具变化、同一物品命名）
-    进主 Skill 正文，六份参考文件随之迁为主 Skill 的 L3 参考；不再有「动笔前先加载模式库全文」这一步。"""
+def test_script_translator_skill_contract():
+    """提示词师主 Skill 更换为 happywan-script-translator（剧本→提示词的翻译工艺，用户裁定）：
+    主文件常驻三段翻译法、组条、逐镜时间戳成段、声音标记、身份锁、接缝与自检；官方公式全文与常见问题等细则在七份参考里按需加载；
+    原 happywan-video-prompting 与更早的模式库 happywan-prompt-recipes 均已删除，不再出现。"""
     from backend.harness import workers
 
-    assert "happywan-prompt-recipes" not in {s["name"] for s in skills.list_skills()}
-    main = skills.load("happywan-video-prompting")
-    for needle in ("逐要素写作标准", "官方两条公式", "官方参考图片 9 模式", "官方参考音频 5 任务",
-                   "起点→路径→终点→朝向", "同一物品全片同一名称", "每个音效都有画面内或明确的画外声源"):
+    names = {s["name"] for s in skills.list_skills()}
+    assert "happywan-prompt-recipes" not in names and "happywan-video-prompting" not in names
+    main = skills.load("happywan-script-translator")
+    for needle in ("三段翻译法", "时间戳是唯一镜头标题", "四要素是内容清单，不是段落标签",
+                   "翻译不创作", "一条 = 一次 HappyWan 生成"):
         assert needle in main, needle
-    refs = skills.list_refs("happywan-video-prompting")
-    for ref in ("advanced-craft", "editing-and-fixes", "example-recipes", "prompt-elements",
-                "reference-materials", "sound-craft"):
-        path = f"references/{ref}.md"
-        assert path in refs and path in main and skills.load("happywan-video-prompting", ref=path), ref
-    assert workers.WORKERS["storyboarder"]["skills"] == ["happywan-video-prompting"]
-    assert "happywan-prompt-recipes" not in workers.WORKERS["storyboarder"]["system"]
+    refs = skills.list_refs("happywan-script-translator")
+    for ref in ("references/advanced-formula.md", "references/translation-expansion.md",
+                "references/pipeline-contract.md", "references/seam-craft.md",
+                "references/translation-examples.md", "references/tuning-and-fixes.md",
+                "templates/storyboard-template.md"):
+        assert ref in refs and ref in main and skills.load("happywan-script-translator", ref=ref), ref
+    assert workers.WORKERS["storyboarder"]["skills"] == ["happywan-script-translator"]
     assert "load_skill" in workers.WORKERS["storyboarder"]["system"] and "按需加载" in workers.WORKERS["storyboarder"]["system"]
-    assert "happywan-prompt-recipes" not in workers.STORYBOARD_CRITIQUE_PROMPT
-    assert "references/editing-and-fixes.md" in workers.STORYBOARD_CRITIQUE_PROMPT
+    assert "happywan-video-prompting" not in workers.STORYBOARD_CRITIQUE_PROMPT
+    assert "references/tuning-and-fixes.md" in workers.STORYBOARD_CRITIQUE_PROMPT
 
 
 def test_consistency_principles_merged_into_craft_skills():
     """原独立 Skill long-video-consistency 已删除（用户裁定：一致性原则并入其他 Skill，不单独成册）：
-    逐缝裁决表、首尾帧咬合、选片与重试纪律归 happywan-video-prompting（提示词师据此填 seam_to_next），审查口径归 review-craft。
+    逐缝裁决表、首尾帧咬合、选片与重试纪律归 happywan-script-translator（提示词师据此填 seam_to_next），审查口径归 review-craft。
     生成督导与剪辑师不写提示词，不绑主 Skill：主 Skill 每次派发都全文重注入，不为它们预付一整份提示词工艺，
     改写提示词时再按需 load_skill。"""
     from backend.harness import workers
 
-    prompt_craft = skills.load("happywan-video-prompting")
-    for needle in ("逐缝裁决表", "chain 续写", "cut 硬切", "match cut", "bridge 桥接",
-                   "主体大小差≤20%", "原参数重试会被幂等键拦截"):
+    prompt_craft = skills.load("happywan-script-translator")
+    for needle in ("逐缝裁决", "seam_to_next", "chain", "cut", "match", "bridge",
+                   "主体大小差≤20%", "原参数重试被幂等键拦截"):
         assert needle in prompt_craft, needle
     review = skills.load("review-craft")
     assert "接缝预设逐缝合理" in review and "跨镜连续" in review
     assert "long-video-consistency" not in skills.summary()
     assert workers.WORKERS["gen-supervisor"]["skills"] == [] and workers.WORKERS["editor"]["skills"] == []
     assert workers.WORKERS["reviewer"]["skills"] == ["review-craft"]
-    assert "load_skill happywan-video-prompting" in workers.WORKERS["gen-supervisor"]["system"]
+    assert "load_skill happywan-script-translator" in workers.WORKERS["gen-supervisor"]["system"]
 
 
 def test_l2_appends_ref_index():
@@ -85,8 +86,8 @@ def test_l2_appends_ref_index():
     assert "参考文件" in text
     assert "references/chapter-craft.md" in text         # 索引含相对路径
     assert "references/ideation.md" in text
-    refs = skills.list_refs("happywan-video-prompting")
-    assert "references/shot-grammar.md" in refs
+    refs = skills.list_refs("happywan-script-translator")
+    assert "references/pipeline-contract.md" in refs
     assert "templates/storyboard-template.md" in refs    # templates 也在 L3
     plain = skills.load("bailian-pitfalls")
     assert "参考文件（L3" not in plain                    # 无资源不附索引
@@ -112,7 +113,7 @@ def test_builtin_skills_state_stop_conditions():
     Supervisor；工具报错的兜底是「同一报错仍未解决→报错原文写进交接摘要交回」。篇幅吃紧时精简别处，
     不删这一段换余量（它约束的是任务怎么收尾）。"""
     texts = {s["name"]: skills.load(s["name"]) for s in skills.list_skills() if not s["custom"]}
-    for name in ("story-craft", "screenwriting-craft", "happywan-video-prompting", "review-craft"):
+    for name in ("story-craft", "screenwriting-craft", "happywan-script-translator", "review-craft"):
         assert "## 停止条件（STOP" in texts[name] and "交回 Supervisor" in texts[name], name
     assert "出错处理顺序（STOP" in texts["bailian-pitfalls"] and "禁止原参数重试" in texts["bailian-pitfalls"]
 
@@ -163,9 +164,9 @@ def test_load_skill_fulltext_not_truncated():
     # 超过豁免上限的巨长 Skill 仍是可恢复截断，不是无限入上下文
     huge = "x" * (config.FULLTEXT_TOOL_CHARS["load_skill"] + 10)
     assert loop._truncate(huge, "load_skill").endswith("...(上下文截断，全文已落消息库可恢复)")
-    # 内置最长 Skill（happywan-video-prompting 正文远超 4000）：末尾参考索引完整进 Worker 上下文
-    r = {"name": "happywan-video-prompting", "content": skills.load("happywan-video-prompting")}
-    assert "references/shot-grammar.md" in workers._result_message("t3", r, "load_skill")["content"]
+    # 内置最长 Skill（happywan-script-translator 正文远超 4000）：末尾参考索引完整进 Worker 上下文
+    r = {"name": "happywan-script-translator", "content": skills.load("happywan-script-translator")}
+    assert "references/pipeline-contract.md" in workers._result_message("t3", r, "load_skill")["content"]
 
 
 async def test_load_skill_tool_ref(db, session, project):

@@ -2,11 +2,11 @@
 
 口径：
 - 绑定是项目级的（Project.voices_json），不写回逐镜 audio_refs：换样本后重新生成即生效
-- 只借用音色：绑定句由系统追加，台词仍按分镜所写
+- 只借用音色：音色参考句由系统按官方句式写进参考素材绑定块末尾（分镜段之前），台词仍按分镜所写
 - 显式 audio_refs 在前（分镜已按数组顺序写好 @音频N），自动附带的音色样本排在其后；
   已绑定的音色样本被挂进逐镜 audio_refs 时不重复加，音色参考句照写（编号沿用它在数组里的位置）
 - 提示词页「引用音频」与生成实际提交同源：分镜接口按当前绑定与本镜提示词给出将附带的样本和追加句（voice_refs / voice_note）
-- 「音色参考」句由系统写进分镜提示词末尾（落库/改稿/界面直改时按当前绑定重写，生成前再对齐一次）：
+- 「音色参考」句由系统写进分镜提示词的参考素材绑定块末尾（角色先绑图片、再绑音色；落库/改稿/界面直改时按当前绑定重写，生成前再对齐一次）：
   提示词师不用逐镜挂音频，提示词页看到的就是提交给模型的
 - 官方接口规定首帧与参考音频互斥：普通首帧镜头改参考模式，首尾帧咬合镜头保持严格首帧、不附带音频
 """
@@ -28,7 +28,7 @@ from backend.media import ffmpeg
 from backend.models import Asset, Event, Project, Shot, Storyboard, Task, jdump, jload
 from backend.providers import llm, upload, voice
 from backend.providers.errors import ProviderError
-from backend.tools import registry
+from backend.tools import generation, registry
 
 
 def _call(name, args, cid="c1"):
@@ -112,18 +112,18 @@ async def test_voice_auto_attached_to_character_shots(db, project, session, monk
     r, p = await _gen(db, session, shots[0]["shot_id"], "g1")
     inp = p["input"]
     assert len(inp["ref_audios_url"]) == 1                          # 该角色出镜的镜头自动附带其声音样本
-    assert "[声音参考] 林小满的说话音色参考@音频1，只借用音色" in inp["prompt"]
-    assert "台词按本镜所写" in inp["prompt"] and "warnings" not in r
+    assert "林小满的说话音色参考 @音频1，不使用原台词、音乐或其他声音。" in inp["prompt"]   # 官方句式
+    assert inp["prompt"].count("说话音色参考") == 1 and "warnings" not in r
     assert p["audio_refs"] == [v1.id]
 
     r, p = await _gen(db, session, both[0]["shot_id"], "g2")
     inp = p["input"]
     assert len(inp["ref_audios_url"]) == 2                          # 两个说话角色各带一段样本，按绑定顺序编号
-    assert "林小满的说话音色参考@音频1" in inp["prompt"]
-    assert "母亲的说话音色参考@音频2" in inp["prompt"]
+    assert "林小满的说话音色参考 @音频1" in inp["prompt"]
+    assert "母亲的说话音色参考 @音频2" in inp["prompt"]
 
     r, p = await _gen(db, session, shots[1]["shot_id"], "g3")
-    assert "ref_audios_url" not in p["input"] and "[声音参考]" not in p["input"]["prompt"]   # 无绑定角色的镜头不带
+    assert "ref_audios_url" not in p["input"] and "说话音色参考" not in p["input"]["prompt"]   # 无绑定角色的镜头不带
 
     # 绑定不写回逐镜 audio_refs（动态绑定）：换样本后重新生成即用新声音，且属于新的生成请求
     assert jload(db.get(Shot, shots[0]["shot_id"]).audio_refs_json) == []
@@ -144,10 +144,10 @@ async def test_explicit_audio_refs_number_before_voices(db, project, session, mo
     ])
     _, p = await _gen(db, session, shots[0]["shot_id"], "g1")
     assert p["input"]["ref_audios_url"][0].endswith("bgm.mp3")
-    assert "林小满的说话音色参考@音频2" in p["input"]["prompt"]        # 显式在前，自动附带的编号排在其后
+    assert "林小满的说话音色参考 @音频2" in p["input"]["prompt"]        # 显式在前，自动附带的编号排在其后
     _, p = await _gen(db, session, shots[1]["shot_id"], "g2")
     assert len(p["input"]["ref_audios_url"]) == 1                              # 样本只上传一次
-    assert "林小满的说话音色参考@音频1，只借用音色" in p["input"]["prompt"]      # 显式挂的样本同样写明是谁的音色
+    assert "林小满的说话音色参考 @音频1，不使用原台词、音乐或其他声音" in p["input"]["prompt"]   # 显式挂的样本同样写明是谁的音色
 
     # 不带分镜的直接生成：调用方传的音频参考同样排在前，已绑定音色的角色照常自动附带
     r = await registry.dispatch(db, session, _call("generate_video", {
@@ -155,11 +155,11 @@ async def test_explicit_audio_refs_number_before_voices(db, project, session, mo
     assert "task_id" in r, r
     p = jload(db.get(Task, r["task_id"]).params_json)
     assert len(p["input"]["ref_audios_url"]) == 2
-    assert "林小满的说话音色参考@音频2" in p["input"]["prompt"]
+    assert "林小满的说话音色参考 @音频2" in p["input"]["prompt"]
 
 
 async def test_voice_sample_hung_on_shot_still_noted(db, project, session, monkeypatch):
-    """提示词师把已绑定的音色样本挂进了逐镜 audio_refs：样本只上传一次，提示词末尾照样写明它是哪个角色的音色
+    """提示词师把已绑定的音色样本挂进了逐镜 audio_refs：样本只上传一次，提示词条首照样写明它是哪个角色的音色
     （编号 = 它在音频数组里的位置），落库、提示词页展示与生成提交三处同一句——不会出现「音频上传了、提示词里却没有音色说明」。"""
     await _fake_resolve(monkeypatch)
     bgm = _mk_asset(db, project, "/tmp/bgm.mp3")
@@ -170,7 +170,7 @@ async def test_voice_sample_hung_on_shot_still_noted(db, project, session, monke
         {"prompt": body, "audio_refs": [voice.id, bgm.id]},                   # 音色样本排在音频数组第 1 位
         {"prompt": "林小满说：「走吧。」", "audio_refs": [bgm.id, voice.id]},  # 排在第 2 位
     ])
-    note1 = "[声音参考] 林小满的说话音色参考@音频1，只借用音色，不使用@音频1 的原台词、背景音乐或其他声音；台词按本镜所写。"
+    note1 = "林小满的说话音色参考 @音频1，不使用原台词、音乐或其他声音。"
     note2 = note1.replace("@音频1", "@音频2")
     assert db.get(Shot, shots[0]["shot_id"]).prompt == f"{body}\n{note1}"
     assert db.get(Shot, shots[1]["shot_id"]).prompt.endswith("\n" + note2)
@@ -213,8 +213,8 @@ async def test_storyboard_view_exposes_voice_refs(db, project, session, monkeypa
     assert s0["audio_refs"] == [bgm.id]                                 # 手写的音频引用照常列出
     nums = {v["character"]: v["num"] for v in s0["voice_refs"]}
     assert nums == {"林小满": 2, "母亲": 3} and {v["asset_id"] for v in s0["voice_refs"]} == {v1.id, v2.id}
-    assert s0["voice_note"].startswith("[声音参考] ")                 # 自动附带的样本排在显式引用之后
-    assert f"林小满的说话音色参考@音频{nums['林小满']}" in s0["voice_note"] and f"母亲的说话音色参考@音频{nums['母亲']}" in s0["voice_note"]
+    assert "说话音色参考 @" in s0["voice_note"]                     # 自动附带的样本排在显式引用之后
+    assert f"林小满的说话音色参考 @音频{nums['林小满']}" in s0["voice_note"] and f"母亲的说话音色参考 @音频{nums['母亲']}" in s0["voice_note"]
     assert s0["audio_order"] == [bgm.id, v1.id, v2.id]                     # @音频N 对应的音频数组：显式引用在前，附带的样本按编号排在其后
     assert s1["audio_refs"] == [] and s1["voice_refs"] == [] and s1["voice_note"] == ""   # 无绑定角色出镜的镜头不带
     assert s1["audio_order"] == []
@@ -234,11 +234,11 @@ async def test_storyboard_view_exposes_voice_refs(db, project, session, monkeypa
     # 编号 = 生成时音频数组里的位置：本镜显式引用（bgm=音频1）在前，新样本接着排（旧样本不在数组里）
     assert view()[0]["voice_refs"] == [{"asset_id": v3.id, "character": "林小满", "num": 2}]
     _, p = await _gen(db, session, shots[0]["shot_id"], "g2")
-    assert "林小满的说话音色参考@音频2" in p["input"]["prompt"]       # 展示的编号与实际提交一致
+    assert "林小满的说话音色参考 @音频2" in p["input"]["prompt"]       # 展示的编号与实际提交一致
 
 
 async def test_voice_note_written_into_shot_prompt(db, project, session, monkeypatch):
-    """「音色参考」句写进分镜提示词（提示词师不用逐镜挂音频）：已绑定音色的角色出镜的镜头，落库时系统就在提示词末尾写好这一句
+    """「音色参考」句写进分镜提示词（提示词师不用逐镜挂音频）：已绑定音色的角色出镜的镜头，落库时系统就在提示词的素材绑定块末尾写好这一句
     （没出镜的镜头不带；逐镜 audio_refs 不变，仍是项目级绑定）；改稿带回旧句不重复；换绑后改稿/界面直改/生成前都按当前绑定重写，
     编号跟着音频数组走；提示词页展示的提示词就是提交给模型的正文加这一句。"""
     await _fake_resolve(monkeypatch)
@@ -251,7 +251,7 @@ async def test_voice_note_written_into_shot_prompt(db, project, session, monkeyp
     ]}))
     assert "storyboard_id" in r, r
     s0, s1 = db.get(Shot, r["shots"][0]["shot_id"]), db.get(Shot, r["shots"][1]["shot_id"])
-    line = "[声音参考] 林小满的说话音色参考@音频1，只借用音色，不使用@音频1 的原台词、背景音乐或其他声音；台词按本镜所写。"
+    line = "林小满的说话音色参考 @音频1，不使用原台词、音乐或其他声音。"
     assert s0.prompt == f"{body0}\n{line}"                     # 落库即带上：提示词页与提交给模型的都有这一句
     assert s1.prompt == "空镜：雨点打在窗玻璃上。"              # 没有已绑定音色的角色出镜：不带
     assert jload(s0.audio_refs_json) == []                       # 仍是项目级绑定，不写回逐镜音频引用
@@ -266,7 +266,7 @@ async def test_voice_note_written_into_shot_prompt(db, project, session, monkeyp
     assert "storyboard_id" in r and r["version"] == 2, r
     s0 = db.get(Shot, [x for x in r["shots"] if x["idx"] == 0][0]["shot_id"])
     line2 = line.replace("@音频1", "@音频2")
-    assert s0.prompt == f"{body0}\n{line2}" and s0.prompt.count("[声音参考]") == 1
+    assert s0.prompt == f"{body0}\n{line2}" and s0.prompt.count("说话音色参考") == 1
     assert jload(s0.audio_refs_json) == [bgm.id]
 
     # 界面直改（生成前）：用户把音色参考句删了再保存，系统按当前绑定补回并回填
@@ -282,10 +282,10 @@ async def test_voice_note_written_into_shot_prompt(db, project, session, monkeyp
     assert row["prompt"] == d["prompt"] and row["voice_note"] == line2   # 提示词页展示的 = 落库的 = 提交的
     db.expire_all()                              # 直改走的是另一个连接：丢掉本会话里的旧镜头对象
 
-    # 生成：提交给模型的提示词末尾就是展示的这一句，音频数组顺序与编号一致（显式引用在前，新样本在后，旧样本不残留）
+    # 生成：提交给模型的提示词条首就是展示的这一句，音频数组顺序与编号一致（显式引用在前，新样本在后，旧样本不残留）
     await registry.dispatch(db, session, _call("storyboard_confirm", {"storyboard_id": r["storyboard_id"]}, "c3"))
     _, p = await _gen(db, session, s0.id, "g1")
-    assert p["input"]["prompt"].endswith(f"{new_body}\n{line2}") and p["input"]["prompt"].count("[声音参考]") == 1
+    assert p["input"]["prompt"].endswith(f"{new_body}\n{line2}") and p["input"]["prompt"].count("说话音色参考") == 1
     assert [u.rsplit("/", 1)[-1] for u in p["input"]["ref_audios_url"]] == ["bgm.mp3", "liniao-new.mp3"]
 
     # 解绑：已落库的旧句不再起作用——提示词页立即不显示这一句，生成也不附带音频
@@ -294,7 +294,45 @@ async def test_voice_note_written_into_shot_prompt(db, project, session, monkeyp
     row = {s["idx"]: s for s in client.get(f"/api/projects/{project.id}/storyboards").json()[0]["shots"]}[0]
     assert row["prompt"] == new_body and row["voice_note"] == "" and row["voice_refs"] == []
     _, p = await _gen(db, session, s0.id, "g2")
-    assert "[声音参考]" not in p["input"]["prompt"] and "liniao" not in " ".join(p["input"]["ref_audios_url"])
+    assert "说话音色参考" not in p["input"]["prompt"] and "liniao" not in " ".join(p["input"]["ref_audios_url"])
+
+
+async def test_voice_note_after_binding_block_and_legacy_tail(db, project, session, monkeypatch):
+    """音色参考句写在参考素材绑定块末尾（角色先绑图片、再绑音色）：多行正文放在概要句、素材绑定之后、第一段分镜之前，
+    生成时拼上全局块后仍落在绑定块末尾而不是全局块之后；旧版写在末尾的产线句式（「[声音参考] …只借用音色…」）
+    落库/改稿时照样被认出，并按当前绑定重写到绑定块末尾，不重复。"""
+    await _fake_resolve(monkeypatch)
+    v1 = _mk_asset(db, project, "/tmp/liniao.mp3")
+    assert (await _bind(db, session, "林小满", v1.id, "v1"))["ok"]
+    summary = "一段写实生活流短片，雨天的小饭馆里，林小满与母亲隔着一张桌子沉默相对，最后母亲先开了口。"
+    body = (f"{summary}\n林小满外观参考@图1，只取人物外观；小饭馆参考@图2，只取场景布局。\n"
+            "0–4 秒：林小满坐在桌旁低头搅动杯里的咖啡。中景固定机位。\n"
+            "4–8 秒：硬切。林小满抬眼轻声说：「我不饿。」近景固定机位。")
+    r = await registry.dispatch(db, session, _call("storyboard_create", {"shots": [{"prompt": body, "duration": 8}]}))
+    assert "storyboard_id" in r, r
+    shot = db.get(Shot, r["shots"][0]["shot_id"])
+    note = "林小满的说话音色参考 @音频1，不使用原台词、音乐或其他声音。"
+    head, binding, shots = body.split("\n", 2)          # 概要 / 素材绑定 / 两段分镜
+    assert shot.prompt == f"{head}\n{binding}\n{note}\n{shots}"   # 素材绑定之后、第一段分镜之前：图片在前、音色在后
+    assert generation.place_voice_note("0–4 秒：林小满低头搅动咖啡。", note) == f"{note}\n0–4 秒：林小满低头搅动咖啡。"   # 没有绑定块的条：写在分镜段之前
+    assert generation.strip_voice_note(shot.prompt) == body
+    assert generation.place_voice_note("林小满低头搅动咖啡", "") == "林小满低头搅动咖啡"   # 没有音色参考句：原样返回
+
+    # 生成：全局块在前、本镜正文在后，音色参考句仍落在素材绑定之后、分镜段之前，而不是全局块之后
+    await registry.dispatch(db, session, _call("storyboard_confirm", {"storyboard_id": r["storyboard_id"]}, "c2"))
+    sb = db.get(Storyboard, r["storyboard_id"])
+    sb.spec_json = jdump({"style": "写实电影感，低饱和", "characters": "林小满：二十多岁女孩，黑色短发"})
+    db.flush()
+    _, p = await _gen(db, session, shot.id, "g1")
+    sent = p["input"]["prompt"]
+    assert sent.index("[全局风格]") < sent.index("林小满外观参考@图1") < sent.index("林小满的说话音色参考 @音频1") < sent.index("0–4 秒：")
+    assert sent.endswith(f"{note}\n{shots}") and sent.count("说话音色参考") == 1
+
+    # 旧数据：音色参考句还是产线句式、写在末尾 → 落库时被认出，按当前绑定重写到绑定块末尾，旧句不残留
+    legacy = body + "\n[声音参考] 林小满的说话音色参考@音频1，只借用音色，不使用@音频1 的原台词、背景音乐或其他声音；台词按本镜所写。"
+    r2 = await registry.dispatch(db, session, _call("storyboard_create", {"shots": [{"prompt": legacy}]}))
+    shot2 = db.get(Shot, r2["shots"][0]["shot_id"])
+    assert shot2.prompt == f"{head}\n{binding}\n{note}\n{shots}" and shot2.prompt.count("说话音色参考") == 1
 
 
 async def test_first_frame_shot_with_voice_switches_to_reference(db, project, session, monkeypatch):
@@ -308,7 +346,7 @@ async def test_first_frame_shot_with_voice_switches_to_reference(db, project, se
     inp = p["input"]
     assert p["mode"] == "r2v" and "img_url" not in inp              # 首帧与参考音频互斥：首帧图改作图1
     assert len(inp["ref_images_url"]) == 1 and len(inp["ref_audios_url"]) == 1
-    assert "林小满的说话音色参考@音频1" in inp["prompt"]             # 图片与音频分别编号（图1 / 音频1）
+    assert "林小满的说话音色参考 @音频1" in inp["prompt"]             # 图片与音频分别编号（图1 / 音频1）
     assert any("改为参考模式" in w for w in r["warnings"])
     assert jload(shot.params_json)["mode"] == "r2v"                  # 回写：分镜面板与实际生成同源
 
@@ -328,7 +366,7 @@ async def test_chained_shot_keeps_strict_first_frame(db, project, session, monke
     db.flush()
     r, p = await _gen(db, session, s1.id, "g1", chain_from_shot_id=s0.id)
     assert p["mode"] == "i2v" and "img_url" in p["input"]           # 首尾帧咬合：严格首帧优先于音色
-    assert "ref_audios_url" not in p["input"] and "[声音参考]" not in p["input"]["prompt"]
+    assert "ref_audios_url" not in p["input"] and "说话音色参考" not in p["input"]["prompt"]
     assert any("首尾帧咬合" in w for w in r["warnings"])
     assert jload(db.get(Shot, s1.id).params_json)["mode"] == "i2v"
 

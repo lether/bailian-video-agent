@@ -90,42 +90,66 @@ def with_voices(audio_ids: list[str], voice_of: dict[str, str]) -> list[str]:
 
 
 def voice_ref_note(voice_of: dict[str, str], audio_ids: list[str]) -> str:
-    """自动附带音色样本的提示词追加块（官方「音色参考」写法）：只借音色，台词仍按本镜所写。编号 = 音频数组里的序号。"""
+    """系统写入的音色参考句（官方「音色参考」写法）：只借音色，不使用原台词、音乐或其他声音。编号 = 音频数组里的序号。
+    写在参考素材绑定块末尾（第一段分镜之前，排在图片绑定与音频绑定之后：角色先绑图片、再绑音色），
+    每个出镜的已绑定角色一句；没有出镜的已绑定角色不带。"""
     if not voice_of:
         return ""
     num = {aid: i for i, aid in enumerate(audio_ids, 1)}
-    return "[声音参考] " + "\n".join(
-        f"{name}的说话音色参考@音频{num[aid]}，只借用音色，不使用@音频{num[aid]} 的原台词、背景音乐或其他声音；"
-        f"台词按本镜所写。" for aid, name in voice_of.items())
+    return "\n".join(
+        f"{name}的说话音色参考 @音频{num[aid]}，不使用原台词、音乐或其他声音。" for aid, name in voice_of.items())
 
 
-# 系统写入的音色参考句（voice_ref_note 的逐行形态）：改稿/换绑/生成前据此认出并还原成正文
+# 系统写入的音色参考句（voice_ref_note 的逐行形态；兼容旧版产线句式「[声音参考] …只借用音色…台词按本镜所写。」）：
+# 改稿/换绑/生成前据此认出并还原成正文——现在写在绑定块末尾，旧数据还可能留在条首或末尾，所以整行匹配、不限位置
 _AUTO_VOICE_LINE_RE = re.compile(
-    r"^(?:\[声音参考\] )?.{1,40}?的说话音色参考@音频\d+，只借用音色，"
-    r"不使用@音频\d+ 的原台词、背景音乐或其他声音；台词按本镜所写。$")
+    r"^(?:\[声音参考\] )?.{1,40}?的说话音色参考 ?@音频\d+，"
+    r"(?:不使用原台词、音乐或其他声音[。；]?|只借用音色，不使用@音频\d+ 的原台词、背景音乐或其他声音；台词按本镜所写。?)$")
 
 
 def strip_voice_note(prompt: str) -> str:
-    """去掉提示词末尾由系统写入的音色参考块，还原成正文；没有这一块时原样返回。
+    """去掉提示词里由系统写入的音色参考句（现在写在绑定块末尾，旧数据在条首或末尾），还原成正文；没有这一句时原样返回。
     落库/改稿/界面直改/生成前都先还原，再按当前音色绑定重写：换绑、解绑后不会残留旧样本的编号，
     也不会把一句没有对应音频的「音色参考」提交给模型。"""
     text = str(prompt or "")
     lines = text.split("\n")
-    n = len(lines)
-    while lines and _AUTO_VOICE_LINE_RE.match(lines[-1].strip()):
-        lines.pop()
-    return text if len(lines) == n else "\n".join(lines).rstrip()
+    kept = [ln for ln in lines if not _AUTO_VOICE_LINE_RE.match(ln.strip())]
+    return text if len(kept) == len(lines) else "\n".join(kept).rstrip()
+
+
+# 分镜段的起始行：时间戳领起（「0–4 秒：」「4–9.5 秒:」）或镜头编号领起（「镜头一｜…」「镜头 2：」「第 3 镜」）；
+# 参考素材绑定块里的句子不以这些开头（音频取用区间写在句中，如「取 0–30 秒」）
+_SHOT_LINE_RE = re.compile(
+    r"^\s*(?:\d+(?:\.\d+)?\s*(?:秒|s)?\s*[–\-—~～至到]\s*\d+(?:\.\d+)?\s*(?:秒|s)?\s*[：:｜|]"
+    r"|镜头\s*[一二三四五六七八九十\d]+\s*[｜|：:]|第\s*[一二三四五六七八九十\d]+\s*镜)")
+
+
+def place_voice_note(prompt: str, note: str) -> str:
+    """把音色参考句写进参考素材绑定块末尾：正文第一条分镜段（时间戳 / 镜头编号领起的行）之前，
+    即「概要 → 图片绑定 → 声音绑定 → 音色参考句 → 逐镜分镜」（角色先绑图片、再绑音色）；
+    正文没有分镜段行（单镜条一段自然语言）时接在第一行之后。没有音色参考句时原样返回。"""
+    if not note:
+        return prompt
+    lines = prompt.rstrip().split("\n")
+    head = 0
+    while head < len(lines) and not lines[head].strip():
+        head += 1
+    if head >= len(lines):
+        return note
+    first_shot = next((i for i in range(head, len(lines)) if _SHOT_LINE_RE.match(lines[i])), None)
+    at = first_shot if first_shot is not None else head + 1
+    return "\n".join([*lines[:at], note, *lines[at:]])
 
 
 def with_voice_note(project, prompt: str, audio_ids: list[str] | None = None) -> str:
-    """按项目当前的角色音色绑定，把「音色参考」块写进提示词末尾（分镜落库/改稿/界面直改/提示词页展示共用）。
-    正文中出现的已绑定音色的角色各带一句（只借音色）；没有出镜的已绑定角色就不带这一块。
+    """按项目当前的角色音色绑定，把音色参考句写进参考素材绑定块末尾（分镜落库/改稿/界面直改/提示词页展示共用）。
+    正文中出现的已绑定音色的角色各带一句（只借音色）；没有出镜的已绑定角色就不带这一句。
     逐镜显式音频引用排在前面，编号与生成时提交的音频数组一致。"""
     audio_ids = list(audio_ids or [])
     base = strip_voice_note(prompt)
     voice_of = auto_voice_refs(project, base)
     note = voice_ref_note(voice_of, with_voices(audio_ids, voice_of))
-    return f"{base}\n{note}" if note else base
+    return place_voice_note(base, note)
 
 
 def _create_task(ctx, kind: str, model_id: str, params: dict, est: int,
@@ -298,7 +322,7 @@ async def generate_video(ctx, args):
         if sb.project_id != ctx.project.id:
             return {"error": "分镜不属于本项目"}
         sp = jload(shot.params_json)
-        # 落库的提示词末尾带系统写入的音色参考句：先还原成正文，再按当前音色绑定在末尾重写（见下方 voice_ref_note）
+        # 落库的提示词带着系统写入的音色参考句：先还原成正文，再按当前音色绑定在素材绑定块末尾重写（见 place_voice_note）
         prompt = strip_voice_note(args.get("prompt") or shot.prompt)
         base_prompt = prompt   # 本镜提示词原文（未拼全局块）：角色固定音色按它匹配出镜的角色
         mode = args.get("mode") or sp.get("mode", "t2v")
@@ -423,8 +447,10 @@ async def generate_video(ctx, args):
 
     ref_urls = await _resolve_refs(ctx, ref_ids, model)
     audio_urls = await _resolve_audio_refs(ctx, audio_ids, model)
-    if voice_of:   # 逐角色写明只借音色：提示词页展示的「音色参考」与这里追加的是同一段文字
-        prompt += "\n" + voice_ref_note(voice_of, audio_ids)
+    if voice_of:   # 逐角色写明只借音色：提示词页展示的「音色参考」与这里写入的是同一段文字、同在素材绑定块末尾
+        # 全局块在前、本镜正文在末尾：把正文换成「绑定块 + 音色参考句 + 分镜段」，不让音色句落到全局块之后
+        note = voice_ref_note(voice_of, audio_ids)
+        prompt = prompt[: len(prompt) - len(base_prompt)] + place_voice_note(base_prompt, note)
     else:
         prompt = prompt.rstrip()   # 没有附带音色（未绑定/首尾帧咬合）时不留正文末尾的空行
     if mode == "i2v" and ref_ids and is_sheet(ctx.db.get(Asset, ref_ids[0])):

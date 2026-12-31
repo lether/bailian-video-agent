@@ -22,7 +22,7 @@ export async function savePromptDesc(i: number, text: string): Promise<boolean> 
   }
   try {
     const d = await jpost(`/api/shots/${shot.shot_id}/prompt`, { prompt: val });
-    // 回填服务端落库的提示词（末尾的音色参考句按当前角色音色绑定重写）、随之更新的引用音频与引用素材
+    // 回填服务端落库的提示词（素材绑定之后的音色参考句按当前角色音色绑定重写）、随之更新的引用音频与引用素材
     // （正文改了，按名字附带的设定图跟着变：refs 为合并口径，auto_refs 标出其中按需附带的部分）；
     // audio_order = 提示词里 @音频N 对应的音频数组（悬停试听按它找到素材），后端没给时沿用已有的
     const cur = store.get().sb;

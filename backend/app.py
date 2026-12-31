@@ -1192,7 +1192,7 @@ def _shot_audio_view(prj, s, used_audio=()) -> tuple:
     """提示词页「引用音频」与生成实际提交同源。返回 (引用列, 将附带的音色样本, 音色参考句, 展示用提示词, 生成时提交的音频数组)。
     引用列 = 本镜显式音频引用 + 上次生成实际用到的音频；音色样本按当前绑定与本镜提示词正文判定（与生成同一判定，
     不看系统写入的旧「音色参考」句），编号 = 生成时音频数组里的位置（本镜显式引用在前）；
-    展示用提示词按当前绑定补齐末尾的「音色参考」句：换绑/解绑后不必等改稿，看到的就是生成时提交的。
+    展示用提示词按当前绑定补齐素材绑定之后的「音色参考」句：换绑/解绑后不必等改稿，看到的就是生成时提交的。
     音频数组随提示词一起给界面：提示词里的 @音频N 按它对到音频素材（悬停查看、点击试听）。"""
     own = list(dict.fromkeys(jload(s.audio_refs_json, [])))
     body = strip_voice_note(s.prompt)
@@ -1282,7 +1282,7 @@ def list_storyboards(pid: str):
                                  "auto_refs": auto_refs,
                                  "audio_refs": audio_refs,
                                  "voice_refs": voice_refs,
-                                 "voice_note": voice_note,   # 写在提示词末尾的音色参考句（生成时提交的原句）
+                                 "voice_note": voice_note,   # 写在素材绑定之后的音色参考句（生成时提交的原句）
                                  "audio_order": audio_order, # 生成时提交的音频数组：提示词里的 @音频N 按序号对应
                                  "attempts": s.attempts,
                                  "last_review": jload(s.last_review_json, {})})
@@ -1734,7 +1734,7 @@ def save_shot_prompt(shot_id: str, body: ShotPromptIn):
             raise HTTPException(404, "镜头不存在")
         if shot.status == "generating":
             raise HTTPException(409, "该镜正在生成，完成后再改提示词")
-        # 落库前按当前角色音色绑定重写提示词末尾的「音色参考」句（用户带回的旧句或删掉的句子都以当前绑定为准）
+        # 落库前按当前角色音色绑定重写素材绑定之后的「音色参考」句（用户带回的旧句或删掉的句子都以当前绑定为准）
         sb = db.get(Storyboard, shot.storyboard_id)
         prj = db.get(Project, sb.project_id) if sb is not None else None
         text = with_voice_note(prj, text, jload(shot.audio_refs_json, []))

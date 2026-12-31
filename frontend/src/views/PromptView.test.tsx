@@ -193,7 +193,7 @@ describe("PromptView", () => {
   it("提示词里的 @音频N：着色成音频芯片，悬停浮出声音说明；点击芯片试听、再点暂停，引用音频列同样点击试听", async () => {
     const au = { id: "au1", kind: "audio", description: "音色·阿满｜沉稳", character: "阿满", duration_sec: 8.5 };
     const note =
-      "[声音参考] 阿满的说话音色参考@音频1，只借用音色，不使用@音频1 的原台词、背景音乐或其他声音；台词按本镜所写。";
+      "阿满的说话音色参考 @音频1，不使用原台词、音乐或其他声音。";
     const prompt = `图1：@阿满 推门进来\n${note}`;
     reset({
       sb: {
@@ -216,9 +216,9 @@ describe("PromptView", () => {
     );
     const box = document.getElementById("prompt-list") as HTMLElement;
     const edit = box.querySelector("#pw-row-0 .desc-edit") as HTMLElement;
-    // 音色参考句里的两处 @音频1 都按本镜音频数组对到音色样本；芯片文字不变（失焦保存读的就是编辑框文字）
+    // 音色参考句里的 @音频1 按本镜音频数组对到音色样本；芯片文字不变（失焦保存读的就是编辑框文字）
     const chips = edit.querySelectorAll(".mc-audio");
-    expect(chips).toHaveLength(2);
+    expect(chips).toHaveLength(1);
     expect(chips[0].getAttribute("data-maid")).toBe("au1");
     expect(chips[0]).toHaveAttribute("data-kind", "audio");
     expect(edit.textContent).toBe(prompt);

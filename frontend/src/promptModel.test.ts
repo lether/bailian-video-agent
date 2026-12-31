@@ -98,11 +98,11 @@ describe("promptModel · 提及与引用着色", () => {
     const au = { id: "au1", kind: "audio", description: "音色·阿满", character: "阿满" };
     const all = [...ASSETS, au];
     const note =
-      "[声音参考] 阿满的说话音色参考@音频2，只借用音色，不使用@音频2 的原台词、背景音乐或其他声音；台词按本镜所写。";
+      "阿满的说话音色参考 @音频2，不使用原台词、音乐或其他声音。";
     const html = richPromptHtml(note, mentions, ["c1"], all, ["bgm1", "au1"]);
-    // 同一句里的两处 @音频2 都对到第 2 段音频；芯片文字不变（编辑框失焦保存读的就是它）
+    // 句里的 @音频2 对到第 2 段音频；芯片文字不变（编辑框失焦保存读的就是它）
     const chip = '<span class="mc mc-audio mc-ref" data-maid="au1" data-kind="audio" contenteditable="false">@音频2</span>';
-    expect(html.split(chip)).toHaveLength(3);
+    expect(html.split(chip)).toHaveLength(2);
     expect(html.replace(/<[^>]+>/g, "")).toBe(note);
     // 参考句里的角色名仍是提及芯片，不受影响
     expect(html).toContain('data-maid="c1" contenteditable="false">阿满</span>');
